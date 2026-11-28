@@ -2064,7 +2064,8 @@ class SmartEnergyPlannerMiniCardEditor extends SmartEnergyPlannerCardEditor {
     if (!this.querySelector('ha-entity-picker')) {
       this.innerHTML = `<div style="display:grid;gap:16px">${fields.map(([key,label]) => `<ha-entity-picker data-key="${key}" label="${label}" allow-custom-entity></ha-entity-picker>`).join('')}
         <label><input data-key="rolling_window" type="checkbox"> Rollend venster van 24 uur</label>
-        <label data-history-hours>Uren geschiedenis <input data-key="history_hours" type="number" min="0" max="24" step="1" required></label>
+        <label data-history-hours>Uren geschiedenis <select data-key="history_hours">${Array.from({length:25}, (_, hours) =>
+          `<option value="${hours}">${hours} uur</option>`).join('')}</select></label>
         <p>Zonder rollend venster toont de grafiek de kalenderdag. Gebruik vermogenssensoren of oplopende energietellers met Recorder-geschiedenis.</p></div>`;
       this.querySelectorAll('ha-entity-picker').forEach(picker => {
         picker.includeDomains = ['sensor'];
@@ -2075,13 +2076,13 @@ class SmartEnergyPlannerMiniCardEditor extends SmartEnergyPlannerCardEditor {
         });
       });
       this.querySelector('[data-key="rolling_window"]').addEventListener('change', event => {
-        this.querySelector('[data-history-hours]').hidden = !event.target.checked;
+        event.stopPropagation();
         this.updateConfig({rolling_window:event.target.checked});
+        this.render();
       });
       this.querySelector('[data-key="history_hours"]').addEventListener('change', event => {
-        const hours = miniHistoryHours(event.target.value);
-        event.target.value = String(hours);
-        this.updateConfig({history_hours:hours});
+        event.stopPropagation();
+        this.updateConfig({history_hours:miniHistoryHours(event.target.value)});
       });
     }
     this.querySelectorAll('ha-entity-picker').forEach(picker => {
@@ -2093,7 +2094,8 @@ class SmartEnergyPlannerMiniCardEditor extends SmartEnergyPlannerCardEditor {
     this.querySelector('[data-key="rolling_window"]').checked = rolling;
     this.querySelector('[data-history-hours]').hidden = !rolling;
     const hours = this.querySelector('[data-key="history_hours"]');
-    if (hours !== this.ownerDocument.activeElement) hours.value = String(miniHistoryHours(this.config.history_hours));
+    const value = String(miniHistoryHours(this.config.history_hours));
+    if (hours.value !== value) hours.value = value;
   }
   updateConfig(changes) {
     this.config = plannerOnlyConfig({...this.config, ...changes});

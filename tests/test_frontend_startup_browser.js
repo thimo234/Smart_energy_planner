@@ -118,8 +118,12 @@ async function main() {
     assert.equal((await mini.boundingBox()).height, 105);
     await page.clock.runFor(5 * 60000);
     assert.deepEqual(await labels(), ['18:12','06:12','18:12']);
-    await hours.fill('0');
-    await hours.dispatchEvent('change');
+    assert.equal(await hours.locator('option').count(), 25);
+    await hours.selectOption('8');
+    assert.deepEqual(await labels(), ['16:12','04:12','16:12']);
+    await hours.selectOption('24');
+    assert.deepEqual(await labels(), ['00:12','12:12','00:12']);
+    await hours.selectOption('0');
     assert.deepEqual(await labels(), ['00:12','12:12','00:12']);
     assert.equal(await mini.locator('clipPath[id$="-past"] rect').getAttribute('width'), '0');
     const historyCallCount = await page.evaluate(() => historyCalls.length);

@@ -98,7 +98,50 @@ rolling.setConfig({planner_entity:'sensor.planner', rolling_window:true, history
 assert.equal(+rolling.miniSlots({attributes:{}},midnightNow).start, +midnightNow);
 rolling.setConfig({planner_entity:'sensor.planner', rolling_window:true, history_hours:24});
 assert.equal(+rolling.miniSlots({attributes:{}},midnightNow).end, +midnightNow);
-assert.ok(registered.get('smart-energy-planner-mini-card-editor'));
+const MiniEditor = registered.get('smart-energy-planner-mini-card-editor');
+const editor = new MiniEditor();
+const picker = new EventTarget();
+const toggle = new EventTarget();
+const historySelect = new EventTarget();
+const historyLabel = {};
+const editorNodes = {
+  'ha-entity-picker': picker,
+  '[data-key="rolling_window"]': toggle,
+  '[data-key="history_hours"]': historySelect,
+  '[data-history-hours]': historyLabel,
+};
+editor.querySelector = key => editor.innerHTML ? editorNodes[key] : null;
+editor.querySelectorAll = () => [picker];
+editor.ownerDocument = {activeElement: historySelect};
+picker.dataset = {key: 'planner_entity'};
+const changes = [];
+editor.dispatchEvent = event => {
+  assert.equal(event.type, 'config-changed');
+  changes.push(event.detail.config);
+  // The dashboard can immediately feed the saved config back to the editor.
+  editor.setConfig({...event.detail.config});
+};
+editor.setConfig({planner_entity:'sensor.planner', consumption_entity:'sensor.house'});
+editor.hass = {states:{}};
+assert.match(editor.innerHTML, /<select data-key="history_hours">/);
+assert.deepEqual([...editor.innerHTML.matchAll(/<option value="(\d+)">/g)].map(match => Number(match[1])),
+  Array.from({length:25}, (_, value) => value));
+assert.equal(historyLabel.hidden, true);
+toggle.checked = true;
+toggle.dispatchEvent(new Event('change'));
+assert.equal(historyLabel.hidden, false);
+assert.equal(historySelect.value, '6');
+for (const value of [8, 24, 0]) {
+  historySelect.value = String(value);
+  historySelect.dispatchEvent(new Event('change'));
+  editor.hass = {states:{}};
+  assert.equal(historySelect.value, String(value));
+  assert.equal(changes.at(-1).history_hours, value);
+}
+assert.equal(changes.length, 4);
+assert.equal(changes.at(-1).consumption_entity, 'sensor.house');
+editor.setConfig({...editor.config, history_hours: 8});
+assert.equal(historySelect.value, '8', 'a focused select must reflect the saved config');
 mini._hass.states['sensor.energy'] = {attributes:{unit_of_measurement:'kWh',state_class:'total_increasing'}};
 mini._history['sensor.energy'] = [
   {state:'100',last_changed:'2026-08-07T10:00:00Z'},
