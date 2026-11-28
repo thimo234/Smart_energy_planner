@@ -381,7 +381,15 @@ class DemandForecastSensor(PlannerSensor):
                                        for key, rows in data.demand_components.items()} if ready else {},
                     demand_accuracy=getattr(data, 'demand_accuracy', None) if ready else {},
                     demand_weather_sources=getattr(data, 'demand_weather_sources', None),
+                    source_entities={
+                        'total_energy_sensor': _configured_source_entity(self.coordinator, 'total_energy_sensor'),
+                    },
                     source_status=data.source_status, source_errors=data.source_errors)
+
+
+def _configured_source_entity(coordinator, key):
+    value = getattr(coordinator, '_config', {}).get(key)
+    return value.get('entity_id') if isinstance(value, dict) else value
 
 
 class BatteryStrategySensor(BatteryPlannerSensor):
@@ -392,15 +400,15 @@ class BatteryStrategySensor(BatteryPlannerSensor):
 
     @property
     def extra_state_attributes(self):
-        attributes = super().extra_state_attributes
-        config = getattr(self.coordinator, '_config', {})
         keys = ('price_sensor', 'export_price_sensor', 'solcast_today_sensor',
                 'solcast_tomorrow_sensor', 'total_energy_sensor', 'demand_forecast_sensor',
                 'battery_soc_sensor')
-        sources = {key: (value.get('entity_id') if isinstance(value, dict) else value)
-                   for key in keys if (value := config.get(key))}
-        attributes.update(status=getattr(self.coordinator.data, 'status', None),
-                          source_entities=sources)
+        sources = {key: value for key in keys
+                   if (value := _configured_source_entity(self.coordinator, key))}
+        attributes = super().extra_state_attributes | {
+            'status': getattr(self.coordinator.data, 'status', None),
+            'source_entities': sources,
+        }
         source = sources.get('demand_forecast_sensor')
         hass = getattr(self.coordinator, 'hass', None)
         state = hass.states.get(source) if source and hass else None

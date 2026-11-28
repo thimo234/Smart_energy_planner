@@ -313,8 +313,9 @@ type: module
 
 Then add the card:
 
-For a single-source dashboard, select only Battery Strategy. Configure the
-consumption forecast and both solar forecast sources in the battery planner.
+In either visual card editor, choose your battery planner device under
+**Smart Energy Planner**. You do not need to select the Battery Strategy sensor
+or individual forecast sensors. Configure those sources in the battery planner.
 Battery Strategy exposes the complete price, solar and demand series used by the
 plan, plus `status`, `source_entities` and `demand_forecast_source` diagnostics.
 Copy its full state and attributes when sharing a planning problem.
@@ -322,13 +323,12 @@ Copy its full state and attributes when sharing a planning problem.
 ```yaml
 type: custom:smart-energy-planner-card
 title: Energieprijs planning
-planner_entity: sensor.smart_energy_planner_battery_strategy
+planner_device: YOUR_BATTERY_PLANNER_DEVICE_ID
 ```
 
-Both visual card editors use Battery Strategy (`planner_entity`) as the single
-source for prices and forecasts. Old separate price/forecast selections are
-ignored on load and removed when saving the editor. The mini card retains its
-actual consumption, solar and SOC meters for measured history. The card reads
+The cards find the Battery Strategy sensor on `planner_device` using Home
+Assistant's entity registry. Existing cards using `planner_entity` still work
+without changes. Old separate price/forecast selections are ignored. The card reads
 `upcoming_energy_price_windows`, `estimated_hourly_home_demand`, and
 `planned_battery_mode_schedule` from that selected planner entity. By default
 the graph starts one hour before the current hour and continues to the last
@@ -361,16 +361,18 @@ Assistant and refresh the browser or reopen the app if an old placeholder remain
 ## Compacte kaart voor NSPanel Pro
 
 Kies **Smart Energy Planner Mini** bij het toevoegen van een dashboardkaart.
-In de visuele configuratie kies je de planner, werkelijk huisverbruik en werkelijk
-zonnevermogen (sensoren in W/kW of oplopende Wh/kWh-tellers met Recorder-geschiedenis). Een aparte prijssensor
-is optioneel. De bestaande frontendresource bevat ook deze kaart.
+In de visuele configuratie kies je alleen je accuplanner bij **Smart Energy
+Planner**. De kaart gebruikt voor de geschiedenis de gekoppelde verbruiksmeter
+(zo nodig via de verbruiksplanner) en de ingestelde accupercentagesensor. Een
+zonneprognose geldt niet als meting: zonder meter blijft de historische zonnelijn
+leeg. Bestaande YAML met `planner_entity`, `consumption_entity`, `solar_entity`
+of `soc_entity` blijft werken. Bij een nieuwe apparaatkeuze vervangt de editor
+die losse entiteitsinstellingen; desgewenst kun je een meter zoals `solar_entity`
+via YAML blijven opgeven.
 
 ```yaml
 type: custom:smart-energy-planner-mini-card
-planner_entity: sensor.smart_energy_planner_battery_strategy
-consumption_entity: sensor.huisvermogen
-solar_entity: sensor.zonnevermogen
-soc_entity: sensor.accupercentage
+planner_device: YOUR_BATTERY_PLANNER_DEVICE_ID
 ```
 
 De grafiek is 150 px hoog en toont de lokale kalenderdag van 00:00 tot 23:59.

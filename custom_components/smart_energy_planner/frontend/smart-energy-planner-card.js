@@ -4,12 +4,36 @@ function plannerOnlyConfig(config) {
   return result;
 }
 
+const PLANNER_DOMAIN = 'smart_energy_planner';
+const HISTORY_ENTITY_KEYS = ['consumption_entity', 'solar_entity', 'soc_entity'];
+const PLANNER_DEVICE_FIELD = '<label>Smart Energy Planner <select data-planner-device></select></label>';
+
+function isBatteryStrategy(state) {
+  const attrs = state?.attributes;
+  return typeof attrs?.battery_strategy === 'string' && !!attrs.source_entities;
+}
+
+function plannerDevices(hass) {
+  return Object.entries(hass?.devices || {}).filter(([, device]) =>
+    device.model === 'battery' && device.identifiers?.some(([domain]) => domain === PLANNER_DOMAIN));
+}
+
+function strategyEntity(hass, deviceId) {
+  return Object.keys(hass?.entities || {}).find(id => {
+    const entry = hass.entities[id];
+    return entry.device_id === deviceId && entry.platform === PLANNER_DOMAIN
+      && id.startsWith('sensor.') && isBatteryStrategy(hass.states?.[id]);
+  });
+}
+
 class SmartEnergyPlannerCard extends HTMLElement {
   static getConfigElement() {
     return document.createElement("smart-energy-planner-card-editor");
   }
 
   static getStubConfig(hass) {
+    const [device] = plannerDevices(hass);
+    if (device) return {planner_device: device[0]};
     const states = Object.keys(hass?.states || {});
     const plannerEntity = states.find((entityId) => {
       const attributes = hass.states[entityId]?.attributes || {};
@@ -25,8 +49,8 @@ class SmartEnergyPlannerCard extends HTMLElement {
   }
 
   setConfig(config) {
-    if (!config.planner_entity) {
-      throw new Error("planner_entity is required");
+    if (!config.planner_device && !config.planner_entity) {
+      throw new Error("Selecteer een Smart Energy Planner-apparaat");
     }
     // These cards render into light DOM, so :host would not constrain the grid item.
     Object.assign(this.style, {display:'block', width:'100%', minWidth:'0', maxWidth:'100%', contain:'inline-size'});
@@ -51,8 +75,14 @@ class SmartEnergyPlannerCard extends HTMLElement {
     return 4;
   }
 
+  get plannerEntity() {
+    return this.config?.planner_device
+      ? strategyEntity(this._hass, this.config.planner_device)
+      : this.config?.planner_entity;
+  }
+
   readyPlannerState() {
-    const state = this._hass?.states?.[this.config?.planner_entity];
+    const state = this._hass?.states?.[this.plannerEntity];
     return state?.attributes && !['unknown', 'unavailable'].includes(state.state) ? state : undefined;
   }
 
@@ -1091,7 +1121,7 @@ class SmartEnergyPlannerCard extends HTMLElement {
 
   renderWaiting() {
     return `<ha-card style="display:block;background:transparent;border:0;box-shadow:none">
-      <div role="status" style="padding:7px;overflow-wrap:anywhere">Wachten op plannerdata: ${this.escape(this.config.planner_entity)}</div>
+      <div role="status" style="padding:7px;overflow-wrap:anywhere">Wachten op plannerdata: ${this.escape(this.plannerEntity || 'Smart Energy Planner')}</div>
     </ha-card>`;
   }
 
@@ -1650,27 +1680,54 @@ class SmartEnergyPlannerCardEditor extends HTMLElement {
 
   render() {
     if (!this._hass || !this.config) return;
-    const fields = [['planner_entity', 'Battery Strategy']];
-    if (!this.querySelector('ha-entity-picker')) {
-      this.innerHTML = `<div style="display:grid;gap:16px">${fields.map(([key,label]) =>
-        `<ha-entity-picker data-key="${key}" label="${label}"></ha-entity-picker>`).join('')}
+    if (!this.querySelector('[data-planner-device]')) {
+      this.innerHTML = `<div style="display:grid;gap:16px">${PLANNER_DEVICE_FIELD}
         <ha-textfield label="Titel"></ha-textfield><ha-formfield label="Titel tonen"><ha-switch></ha-switch></ha-formfield></div>`;
-      this.querySelectorAll('ha-entity-picker').forEach(picker => {
-        picker.includeDomains = ['sensor'];
-        picker.addEventListener('value-changed', event => {
-          event.stopPropagation();
-          this.updateConfig({[picker.dataset.key]: event.detail.value || ''});
-        });
-      });
+      this.bindPlannerDeviceField();
       this.querySelector('ha-textfield').addEventListener('input', event => this.updateConfig({title: event.target.value}));
       this.querySelector('ha-switch').addEventListener('change', event => this.updateConfig({show_title: event.target.checked}));
     }
-    this.querySelectorAll('ha-entity-picker').forEach(picker => {
-      picker.hass = this._hass;
-      picker.value = this.config[picker.dataset.key] || '';
-    });
+    this.syncPlannerDeviceField();
     this.querySelector('ha-textfield').value = this.config.title ?? '';
     this.querySelector('ha-switch').checked = this.config.show_title !== false;
+  }
+
+  bindPlannerDeviceField() {
+    this.querySelector('[data-planner-device]').addEventListener('change', event => {
+      event.stopPropagation();
+      const device = event.target.value;
+      if (!device) return;
+      const config = {...this.config};
+      delete config.planner_entity;
+      for (const key of HISTORY_ENTITY_KEYS) delete config[key];
+      this.config = config;
+      this.updateConfig({planner_device: device});
+    });
+  }
+
+  syncPlannerDeviceField() {
+    const select = this.querySelector('[data-planner-device]');
+    const devices = plannerDevices(this._hass).map(([id, device]) => [id, device.name_by_user || device.name || id]);
+    devices.sort((a, b) => a[1].localeCompare(b[1]));
+    const legacy = this.config.planner_entity;
+    const selected = this.config.planner_device || '';
+    const entries = [['', legacy ? `Bestaande entiteit: ${legacy}` : 'Kies een planner'], ...devices];
+    if (this.config.planner_device && !devices.some(([id]) => id === selected)) {
+      entries.push([selected, 'Geselecteerde planner niet beschikbaar']);
+    }
+    const optionsKey = JSON.stringify(entries);
+    if (this._plannerOptionsKey !== optionsKey) {
+      select.replaceChildren(...entries.map(([value, label]) => {
+        const option = this.ownerDocument.createElement('option');
+        option.value = value;
+        option.textContent = label;
+        option.disabled = !value;
+        return option;
+      }));
+      this._plannerOptionsKey = optionsKey;
+    }
+    const value = entries.some(([id]) => id === selected) ? selected : '';
+    if (select.value !== value) select.value = value;
   }
 
   updateConfig(changedConfig) {
@@ -1738,9 +1795,20 @@ class SmartEnergyPlannerMiniCard extends SmartEnergyPlannerCard {
   set hass(hass) {
     const first = !this._hass;
     const previous = this.readyPlannerState();
+    const previousSources = this.historyEntityIds().join(',');
     this._hass = hass;
     if (!this._miniConnected) return;
     const current = this.readyPlannerState();
+    if (previousSources !== this.historyEntityIds().join(',')) {
+      this._historyKey = undefined;
+      this._historyGeneration = (this._historyGeneration || 0) + 1;
+      this._history = {};
+      this._historyError = false;
+      this._powerCache?.clear();
+      this.render();
+      this.refreshMini();
+      return;
+    }
     if (first || previous !== current) this.render();
     if (!previous && current) this.refreshMini();
   }
@@ -1774,12 +1842,30 @@ class SmartEnergyPlannerMiniCard extends SmartEnergyPlannerCard {
     }
   }
 
+  historyEntities() {
+    const config = this.config || {};
+    const planner = this.plannerEntity;
+    const sources = config.planner_device ? this._hass?.states?.[planner]?.attributes?.source_entities : undefined;
+    const demand = this._hass?.states?.[sources?.demand_forecast_sensor]?.attributes;
+    return {
+      planner,
+      consumption: config.consumption_entity || sources?.total_energy_sensor || demand?.source_entities?.total_energy_sensor,
+      solar: config.solar_entity,
+      soc: config.soc_entity || sources?.battery_soc_sensor,
+    };
+  }
+
+  historyEntityIds() {
+    return [...new Set(Object.values(this.historyEntities()).filter(id => typeof id === 'string' && id.includes('.')))];
+  }
+
   async loadHistory(now = new Date()) {
     if (!this._hass || !this.config || (this.config.rolling_window === true && !this.config.history_hours)) return false;
     const generation = this._historyGeneration;
     if (this._loadingGeneration === generation) return false;
     const {start} = this.miniRange(now);
-    const ids = [this.config.consumption_entity, this.config.solar_entity, this.config.planner_entity, this.config.soc_entity].filter(Boolean);
+    const ids = this.historyEntityIds();
+    if (!ids.length) return false;
     const key = `${this.config.rolling_window === true ? 'rolling' : start.toISOString()}:${ids.join(',')}`;
     if (key === this._historyKey && +now - this._lastHistoryRequest < MINI_REFRESH) return false;
     this._historyKey = key;
@@ -1800,8 +1886,9 @@ class SmartEnergyPlannerMiniCard extends SmartEnergyPlannerCard {
   }
 
   historicalSoc(time) {
-    if (!this.config.soc_entity) return undefined;
-    const rows = this._history[this.config.soc_entity] || [];
+    const {soc} = this.historyEntities();
+    if (!soc) return undefined;
+    const rows = this._history[soc] || [];
     let latest;
     for (const row of rows) {
       const at = +new Date(row.last_changed || row.last_updated);
@@ -1893,6 +1980,9 @@ class SmartEnergyPlannerMiniCard extends SmartEnergyPlannerCard {
     const sensorPrices = priceState ? this.extractAllPriceWindows(undefined, priceState) : [];
     const prices = sensorPrices.length ? sensorPrices : this.extractAllPriceWindows(state);
     const schedule = this.modeBands(this.extractModeSchedule(state, start, end), start, end);
+    const {planner, consumption, solar} = this.historyEntities();
+    const demandForecast = this.forecastRows(state, 'demand');
+    const solarForecast = this.forecastRows(state, 'solar');
     const slots = [];
     for (const [a, b] of this.miniIntervals(start, end, 15)) {
       // Split the current column exactly at now, keeping history and forecast separate.
@@ -1901,12 +1991,11 @@ class SmartEnergyPlannerMiniCard extends SmartEnergyPlannerCard {
       for (let i = 0; i < boundaries.length - 1; i++) {
         const a = new Date(boundaries[i]), b = new Date(boundaries[i + 1]);
         const future = +a >= +now;
-        const history = (this._history[this.config.planner_entity] || []).filter(r => +new Date(r.last_changed || r.last_updated) <= +a).at(-1);
-        const demand = this.forecastRows(state, 'demand');
+        const history = !future && (this._history[planner] || []).filter(r => +new Date(r.last_changed || r.last_updated) <= +a).at(-1);
         slots.push({start: a, end: b, future,
           price: this.weightedAveragePrice(a, b, prices),
-          demand: future ? this.forecastPower(demand, a, b) : this.recordedPower(this.config.consumption_entity, a, b),
-          solar: future ? this.forecastPower(this.forecastRows(state, 'solar'), a, b, true) : this.recordedPower(this.config.solar_entity, a, b),
+          demand: future ? this.forecastPower(demandForecast, a, b) : this.recordedPower(consumption, a, b),
+          solar: future ? this.forecastPower(solarForecast, a, b, true) : this.recordedPower(solar, a, b),
           mode: future ? schedule.find(s => s.start <= a && s.end > a)?.mode : history?.state});
       }
     }
@@ -1916,14 +2005,16 @@ class SmartEnergyPlannerMiniCard extends SmartEnergyPlannerCard {
   miniHourlyPower(state, now, start, end) {
     const points = [];
     const demand = this.forecastRows(state, 'demand');
+    const solarForecast = this.forecastRows(state, 'solar');
+    const {consumption, solar} = this.historyEntities();
     for (const [a, b] of this.miniIntervals(start, end, 60)) {
       const boundaries = [a, b];
       if (+now > a && +now < b) boundaries.splice(1,0,+now);
       for (let i=0;i<boundaries.length-1;i++) {
         const a = new Date(boundaries[i]), b = new Date(boundaries[i+1]), future = a>=now;
         points.push({start:a,end:b,future,
-          demand:future ? this.forecastPower(demand,a,b) : this.recordedPower(this.config.consumption_entity,a,b),
-          solar:future ? this.forecastPower(this.forecastRows(state, 'solar'),a,b,true) : this.recordedPower(this.config.solar_entity,a,b)});
+          demand:future ? this.forecastPower(demand,a,b) : this.recordedPower(consumption,a,b),
+          solar:future ? this.forecastPower(solarForecast,a,b,true) : this.recordedPower(solar,a,b)});
       }
     }
     return points;
@@ -2058,23 +2149,13 @@ class SmartEnergyPlannerMiniCard extends SmartEnergyPlannerCard {
 class SmartEnergyPlannerMiniCardEditor extends SmartEnergyPlannerCardEditor {
   render() {
     if (!this._hass || !this.config) return;
-    const fields = [['planner_entity','Battery Strategy'], ['consumption_entity','Huisverbruik (W, kW, Wh of kWh)'], ['solar_entity','Zon (W, kW, Wh of kWh)'], ['soc_entity','Accupercentage (%)']];
-    // Home Assistant replaces hass frequently, also while a picker is open.
-    // Keep the elements mounted so updates preserve the search and focus.
-    if (!this.querySelector('ha-entity-picker')) {
-      this.innerHTML = `<div style="display:grid;gap:16px">${fields.map(([key,label]) => `<ha-entity-picker data-key="${key}" label="${label}" allow-custom-entity></ha-entity-picker>`).join('')}
+    if (!this.querySelector('[data-planner-device]')) {
+      this.innerHTML = `<div style="display:grid;gap:16px">${PLANNER_DEVICE_FIELD}
         <label><input data-key="rolling_window" type="checkbox"> Rollend venster van 24 uur</label>
         <label data-history-hours>Uren geschiedenis <select data-key="history_hours">${Array.from({length:25}, (_, hours) =>
           `<option value="${hours}">${hours} uur</option>`).join('')}</select></label>
-        <p>Zonder rollend venster toont de grafiek de kalenderdag. Gebruik vermogenssensoren of oplopende energietellers met Recorder-geschiedenis.</p></div>`;
-      this.querySelectorAll('ha-entity-picker').forEach(picker => {
-        picker.includeDomains = ['sensor'];
-        picker.allowCustomEntity = true;
-        picker.addEventListener('value-changed', event => {
-          event.stopPropagation();
-          this.updateConfig({[picker.dataset.key]: event.detail.value});
-        });
-      });
+        <p>Zonder rollend venster toont de grafiek de kalenderdag. Historische gegevens komen alleen uit metingen die Recorder heeft opgeslagen.</p></div>`;
+      this.bindPlannerDeviceField();
       this.querySelector('[data-key="rolling_window"]').addEventListener('change', event => {
         event.stopPropagation();
         this.updateConfig({rolling_window:event.target.checked});
@@ -2085,11 +2166,7 @@ class SmartEnergyPlannerMiniCardEditor extends SmartEnergyPlannerCardEditor {
         this.updateConfig({history_hours:miniHistoryHours(event.target.value)});
       });
     }
-    this.querySelectorAll('ha-entity-picker').forEach(picker => {
-      picker.hass = this._hass;
-      const value = this.config[picker.dataset.key] || '';
-      if (picker.value !== value) picker.value = value;
-    });
+    this.syncPlannerDeviceField();
     const rolling = this.config.rolling_window === true;
     this.querySelector('[data-key="rolling_window"]').checked = rolling;
     this.querySelector('[data-history-hours]').hidden = !rolling;

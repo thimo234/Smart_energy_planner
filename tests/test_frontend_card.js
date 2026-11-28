@@ -101,19 +101,18 @@ assert.equal(+rolling.miniSlots({attributes:{}},midnightNow).end, +midnightNow);
 const MiniEditor = registered.get('smart-energy-planner-mini-card-editor');
 const editor = new MiniEditor();
 const picker = new EventTarget();
+picker.replaceChildren = (...options) => { picker.options = options; };
 const toggle = new EventTarget();
 const historySelect = new EventTarget();
 const historyLabel = {};
 const editorNodes = {
-  'ha-entity-picker': picker,
+  '[data-planner-device]': picker,
   '[data-key="rolling_window"]': toggle,
   '[data-key="history_hours"]': historySelect,
   '[data-history-hours]': historyLabel,
 };
 editor.querySelector = key => editor.innerHTML ? editorNodes[key] : null;
-editor.querySelectorAll = () => [picker];
-editor.ownerDocument = {activeElement: historySelect};
-picker.dataset = {key: 'planner_entity'};
+editor.ownerDocument = {activeElement: historySelect, createElement: () => ({})};
 const changes = [];
 editor.dispatchEvent = event => {
   assert.equal(event.type, 'config-changed');

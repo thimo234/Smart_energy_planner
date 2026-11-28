@@ -131,6 +131,55 @@ async function main() {
     assert.equal(await page.evaluate(() => historyCalls.length), historyCallCount, 'no Recorder requests in forecast-only mode');
     assert.deepEqual(errors, []);
     console.log('Chromium rolling mini: visual settings, history across midnight, automatic time advance, and compact markup verified.');
+
+    await page.evaluate(() => {
+      const platform = 'smart_energy_planner';
+      const devices = {a:{name:'Accuplanner A',model:'battery',identifiers:[[platform,'a']]},
+        b:{name:'Accuplanner B',model:'battery',identifiers:[[platform,'b']]},
+        demand:{name:'Verbruiksplanner',model:'demand',identifiers:[[platform,'demand']]}};
+      const entities = {'sensor.renamed_a':{device_id:'a',platform}, 'sensor.renamed_b':{device_id:'b',platform},
+        'sensor.b_profit':{device_id:'b',platform}, 'sensor.forecast':{device_id:'demand',platform}};
+      const base = document.querySelector('smart-energy-planner-mini-card').readyPlannerState().attributes;
+      const strategy = sources => ({state:'accu_uit',attributes:{...base, battery_strategy:'accu_uit',source_entities:sources}});
+      const states = {'sensor.renamed_a':strategy({total_energy_sensor:'sensor.a_meter'}),
+        'sensor.renamed_b':strategy({demand_forecast_sensor:'sensor.forecast',battery_soc_sensor:'sensor.b_soc',solcast_today_sensor:'sensor.solcast'}),
+        'sensor.b_profit':{state:'1',attributes:base}, 'sensor.forecast':{state:'2',attributes:{source_entities:{total_energy_sensor:'sensor.b_meter'}}}};
+      window.deviceHass = {devices, entities, states, async callApi(method, path) { historyCalls.push(path); return []; }};
+      window.deviceConfigs = [];
+      for (const suffix of ['', '-mini']) {
+        const card = document.querySelector(`smart-energy-planner${suffix}-card`);
+        const editor = card.constructor.getConfigElement();
+        editor.id = `device-editor${suffix}`;
+        editor.setConfig({planner_entity:'sensor.renamed_a', ...(suffix ? {consumption_entity:'sensor.old_meter',solar_entity:'sensor.old_solar'} : {})});
+        editor.hass = card.hass = deviceHass;
+        editor.addEventListener('config-changed', event => {
+          deviceConfigs.push(event.detail.config);
+          card.setConfig(event.detail.config);
+        });
+        document.body.append(editor);
+      }
+    });
+    for (const suffix of ['', '-mini']) {
+      const picker = page.locator(`#device-editor${suffix}`).getByLabel('Smart Energy Planner');
+      assert.deepEqual((await picker.locator('option').allTextContents()).filter(name => name.startsWith('Accu')), ['Accuplanner A','Accuplanner B']);
+      assert.equal(await picker.locator('option', {hasText:'Verbruiksplanner'}).count(), 0);
+      assert.equal(await picker.inputValue(), '');
+      await picker.selectOption('a');
+      assert.deepEqual(await page.evaluate(() => deviceConfigs.at(-1)), {planner_device:'a'});
+      await picker.selectOption('b');
+      assert.deepEqual(await page.evaluate(() => deviceConfigs.at(-1)), {planner_device:'b'});
+      assert.ok(await page.locator(`smart-energy-planner${suffix}-card`).evaluate(card => card.readyPlannerState() === deviceHass.states['sensor.renamed_b']));
+    }
+    const historyIds = () => page.evaluate(() => new URL(historyCalls.at(-1), 'http://localhost/').searchParams.get('filter_entity_id').split(',').sort());
+    assert.deepEqual(await historyIds(), ['sensor.b_meter','sensor.b_soc','sensor.renamed_b']);
+    await page.evaluate(() => {
+      const card = document.querySelector('smart-energy-planner-mini-card');
+      const {states} = deviceHass;
+      card.hass = {...deviceHass, states:{...states, 'sensor.forecast':{...states['sensor.forecast'],attributes:{source_entities:{total_energy_sensor:'sensor.new_meter'}}}}};
+    });
+    assert.deepEqual(await historyIds(), ['sensor.b_soc','sensor.new_meter','sensor.renamed_b']);
+    assert.deepEqual(errors, []);
+    console.log('Chromium device selection: both visual editors select only battery planner devices; mini Recorder follows the selected planner.');
   } finally {
     await browser.close();
   }

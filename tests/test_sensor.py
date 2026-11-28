@@ -246,13 +246,15 @@ class IndependentDemandSensorTest(unittest.TestCase):
         data = types.SimpleNamespace(status='ready', estimated_total_home_demand_kwh=12,
             estimated_hourly_home_demand=rows, demand_components={'pump':rows},
             forecast_generated_at='2026-10-18T12:00:00+02:00', source_status={},source_errors=[])
-        entity = DemandForecastSensor(types.SimpleNamespace(data=data),types.SimpleNamespace(entry_id='a',title='Vraag'))
+        coordinator = types.SimpleNamespace(data=data, _config={'total_energy_sensor': {'entity_id': 'sensor.house'}})
+        entity = DemandForecastSensor(coordinator, types.SimpleNamespace(entry_id='a',title='Vraag'))
         self.assertTrue(entity.available)
         self.assertEqual(entity.native_value,12)
         attrs = entity.extra_state_attributes
         self.assertEqual(attrs['estimated_hourly_home_demand'], [dict(rows[0], end='2026-10-19T13:00:00+02:00')])
         self.assertEqual(attrs['demand_components']['pump'], attrs['estimated_hourly_home_demand'])
         self.assertEqual(attrs['demand_forecast_intervals'], rows)
+        self.assertEqual(attrs['source_entities'], {'total_energy_sensor': 'sensor.house'})
         self.assertEqual(entity.extra_state_attributes['forecast_version'],1)
         self.assertIn('demand_components',entity._unrecorded_attributes)
         data.status='waiting_for_demand_sources'
