@@ -200,6 +200,13 @@ class DemandForecastTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'stale'):
             read_forecast(state, now=now+timedelta(hours=3), horizon_end=now+timedelta(days=2))
 
+        state.attributes = {**attrs, 'estimated_hourly_home_demand': [],
+                            'demand_forecast_intervals': forecast}
+        self.assertEqual(read_forecast(state, now=now, horizon_end=now+timedelta(days=2)), forecast)
+        state.attributes = {**attrs, 'demand_forecast_intervals': []}
+        with self.assertRaisesRegex(ValueError, 'incomplete_forecast'):
+            read_forecast(state, now=now, horizon_end=now+timedelta(days=2))
+
     def test_signed_corrections_and_unit_conversion(self):
         now = datetime(2026,10,18,tzinfo=timezone.utc)
         states = [SimpleNamespace(state=v, last_updated=now+timedelta(minutes=m),

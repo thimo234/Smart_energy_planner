@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 
 from homeassistant.components.sensor import SensorDeviceClass, SensorEntity
 from homeassistant.config_entries import ConfigEntry
@@ -51,6 +51,31 @@ def _parse_datetime(value) -> datetime | None:
     except ValueError:
         return None
     return parsed if parsed.tzinfo is not None else parsed.astimezone()
+
+
+def _hourly_demand(intervals):
+    """Aggregate published kWh by local clock hour, keeping repeated hours distinct."""
+    hour = timedelta(hours=1)
+    totals = {}
+    for row in intervals:
+        start = _parse_datetime(row.get('start'))
+        end = _parse_datetime(row.get('end'))
+        if start is None or end is None:
+            continue
+        local_start = dt_util.as_local(start)
+        bucket = local_start.replace(minute=0, second=0, microsecond=0).astimezone(timezone.utc)
+        start, end = start.astimezone(timezone.utc), end.astimezone(timezone.utc)
+        duration = (end - start).total_seconds()
+        if duration <= 0:
+            continue
+        while bucket < end:
+            next_bucket = bucket + hour
+            overlap = (min(end, next_bucket) - max(start, bucket)).total_seconds()
+            totals[bucket] = totals.get(bucket, 0.) + row['estimated_kwh'] * overlap / duration
+            bucket = next_bucket
+    return [dict(start=dt_util.as_local(start).isoformat(),
+                 end=dt_util.as_local(start + hour).isoformat(), estimated_kwh=round(kwh, 6))
+            for start, kwh in sorted(totals.items())]
 
 
 async def async_setup_entry(
@@ -270,7 +295,7 @@ class BatteryPlannerSensor(PlannerSensor):
             "current_export_price": getattr(data, "current_export_price", None),
             "upcoming_export_price_windows": getattr(data, "upcoming_export_price_windows", None) or [],
             "estimated_battery_mode_windows": getattr(data, "estimated_battery_mode_windows", None) or [],
-            "estimated_hourly_home_demand": getattr(data, "estimated_hourly_home_demand", []),
+            "estimated_hourly_home_demand": _hourly_demand(getattr(data, "estimated_hourly_home_demand", [])),
             "estimated_hourly_solar_forecast": getattr(data, "estimated_hourly_solar_forecast", []),
             "planned_battery_mode_schedule": getattr(data, "planned_battery_mode_schedule", []),
             "planned_battery_mode_windows": getattr(data, "planned_battery_mode_windows", []),
@@ -310,9 +335,8 @@ class HomeDemandSensor(PlannerSensor):
         return {
             "estimated_total_home_demand_kwh": self.native_value,
             "forecast_date": today.isoformat(),
-            "estimated_hourly_home_demand": [w for w in data.estimated_hourly_home_demand
-                if (start := _parse_datetime(w.get("start"))) is not None
-                and dt_util.as_local(start).date() == today],
+            "estimated_hourly_home_demand": [w for w in _hourly_demand(data.estimated_hourly_home_demand)
+                if datetime.fromisoformat(w['start']).date() == today],
             "source_status": {k: v for k, v in data.source_status.items()
                               if k in ("total_energy_sensor", "demand_forecast_sensor")},
             "source_errors": [error for error in data.source_errors
@@ -323,7 +347,8 @@ class HomeDemandSensor(PlannerSensor):
 class DemandForecastSensor(PlannerSensor):
     """Full-horizon, versioned demand input for a separately configured battery."""
 
-    _unrecorded_attributes = frozenset({'estimated_hourly_home_demand', 'demand_components'})
+    _unrecorded_attributes = frozenset({'estimated_hourly_home_demand', 'demand_components',
+                                        'demand_forecast_intervals'})
 
     def __init__(self, coordinator, entry):
         super().__init__(coordinator, entry, 'demand_forecast', 'Forecast',
@@ -347,10 +372,13 @@ class DemandForecastSensor(PlannerSensor):
     def extra_state_attributes(self):
         data = self.coordinator.data
         ready = data.status in ('ready', 'ready_with_warnings')
+        intervals = data.estimated_hourly_home_demand if ready else []
         return dict(status=data.status, forecast_version=1,
                     forecast_generated_at=data.forecast_generated_at if ready else None,
-                    estimated_hourly_home_demand=data.estimated_hourly_home_demand if ready else [],
-                    demand_components=data.demand_components if ready else {},
+                    estimated_hourly_home_demand=_hourly_demand(intervals),
+                    demand_forecast_intervals=intervals,
+                    demand_components={key: _hourly_demand(rows)
+                                       for key, rows in data.demand_components.items()} if ready else {},
                     demand_accuracy=getattr(data, 'demand_accuracy', None) if ready else {},
                     demand_weather_sources=getattr(data, 'demand_weather_sources', None),
                     source_status=data.source_status, source_errors=data.source_errors)

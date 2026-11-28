@@ -5,6 +5,7 @@ import types
 import unittest
 from unittest.mock import Mock, patch
 from datetime import datetime
+from zoneinfo import ZoneInfo
 
 from test_support import install_package_stub
 
@@ -58,6 +59,7 @@ def _install_homeassistant_stubs() -> None:
 
     util = sys.modules.setdefault("homeassistant.util", types.ModuleType("homeassistant.util"))
     dt_module = sys.modules.setdefault("homeassistant.util.dt", types.ModuleType("homeassistant.util.dt"))
+    dt_module.as_local = lambda value: value.astimezone(ZoneInfo('Europe/Amsterdam'))
     util.dt = dt_module
 
     coordinator_module = types.ModuleType("custom_components.smart_energy_planner.coordinator")
@@ -115,8 +117,10 @@ class BatteryRecorderAttributesTest(unittest.TestCase):
                 self.assertEqual(live['status'],'ready')
                 self.assertEqual(live['source_entities']['solcast_tomorrow_sensor'],'sensor.sun_tomorrow')
                 self.assertEqual(live['demand_forecast_source']['status'],'ready')
-                for key in ('upcoming_energy_price_windows','estimated_hourly_home_demand','estimated_hourly_solar_forecast'):
+                for key in ('upcoming_energy_price_windows','estimated_hourly_solar_forecast'):
                     self.assertEqual(live[key],forecast[key])
+                self.assertAlmostEqual(sum(w['estimated_kwh'] for w in live['estimated_hourly_home_demand']),
+                                       sum(w['estimated_kwh'] for w in forecast['estimated_hourly_home_demand']))
                 source.state='unknown'
                 source.attributes.update(status='waiting_for_demand_sources',source_errors=['dishwasher: insufficient_history'])
                 self.assertEqual(entity.extra_state_attributes['demand_forecast_source']['source_errors'],
@@ -132,7 +136,7 @@ class BatteryRecorderAttributesTest(unittest.TestCase):
                 self.assertEqual(recorded[entity._value_key], entity.native_value)
                 self.assertEqual(recorded["current_price"], 0.30)
                 for key in entity._unrecorded_attributes:
-                    self.assertEqual(live[key], getattr(data, key))
+                    self.assertIn(key, live)
 
 
 
@@ -197,14 +201,14 @@ class HomeDemandDetailsTest(unittest.TestCase):
     def test_only_today_demand_and_its_source_are_exposed(self):
         from custom_components.smart_energy_planner import sensor
         now=datetime.fromisoformat('2026-10-18T12:00:00+02:00')
-        today=dict(start='2026-10-18T14:00:00+02:00',estimated_kwh=1.2)
-        tomorrow=dict(start='2026-10-19T14:00:00+02:00',estimated_kwh=1.5)
+        today=dict(start='2026-10-18T14:00:00+02:00',end='2026-10-18T15:00:00+02:00',estimated_kwh=1.2)
+        tomorrow=dict(start='2026-10-19T14:00:00+02:00',end='2026-10-19T15:00:00+02:00',estimated_kwh=1.5)
         data=types.SimpleNamespace(estimated_total_home_demand_kwh=12,
             estimated_hourly_home_demand=[today,tomorrow],battery_soc_percent=80,
             source_status={'total_energy_sensor':'ok','battery_soc_sensor':'ok'},
             source_errors=['price_sensor: missing','total_energy_sensor: warning'])
         entity=HomeDemandSensor(types.SimpleNamespace(data=data),types.SimpleNamespace(entry_id='a',title='Accu'))
-        with patch.object(sensor.dt_util,'now',return_value=now,create=True), patch.object(sensor.dt_util,'as_local',side_effect=lambda x:x,create=True):
+        with patch.object(sensor.dt_util,'now',return_value=now,create=True):
             attrs=entity.extra_state_attributes
         self.assertEqual(entity.native_value,12)
         self.assertEqual(set(attrs),{'estimated_total_home_demand_kwh','forecast_date','estimated_hourly_home_demand','source_status','source_errors'})
@@ -215,6 +219,27 @@ class HomeDemandDetailsTest(unittest.TestCase):
 
 
 class IndependentDemandSensorTest(unittest.TestCase):
+    def test_hourly_totals_keep_both_fall_back_hours_separate(self):
+        from datetime import timedelta, timezone
+
+        from custom_components.smart_energy_planner import sensor
+
+        zone = ZoneInfo('Europe/Amsterdam')
+        for day, hours in ((datetime(2026, 3, 29), 23), (datetime(2026, 10, 25), 25),
+                           (datetime(2026, 11, 28), 24)):
+            with self.subTest(day=day):
+                start = day.replace(tzinfo=zone).astimezone(timezone.utc)
+                boundaries = [(start + timedelta(minutes=15*i)).astimezone(zone).isoformat()
+                              for i in range(hours*4+1)]
+                rows = [dict(start=a,end=b,estimated_kwh=.25)
+                        for a,b in zip(boundaries,boundaries[1:])]
+                with patch.object(sensor.dt_util, 'as_local', side_effect=lambda t:t.astimezone(zone), create=True):
+                    result = sensor._hourly_demand(rows)
+                self.assertEqual(len(result), hours)
+                self.assertEqual(sum(r['estimated_kwh'] for r in result), hours)
+                self.assertEqual([r['start'] for r in result], boundaries[:-1:4])
+                self.assertEqual([r['end'] for r in result], boundaries[4::4])
+
     def test_full_horizon_components_stay_live_but_unrecorded(self):
         from custom_components.smart_energy_planner.sensor import DemandForecastSensor
         rows = [{'start': '2026-10-19T12:00:00+02:00', 'end': '2026-10-19T12:15:00+02:00', 'estimated_kwh': .3}]
@@ -224,7 +249,10 @@ class IndependentDemandSensorTest(unittest.TestCase):
         entity = DemandForecastSensor(types.SimpleNamespace(data=data),types.SimpleNamespace(entry_id='a',title='Vraag'))
         self.assertTrue(entity.available)
         self.assertEqual(entity.native_value,12)
-        self.assertEqual(entity.extra_state_attributes['estimated_hourly_home_demand'],rows)
+        attrs = entity.extra_state_attributes
+        self.assertEqual(attrs['estimated_hourly_home_demand'], [dict(rows[0], end='2026-10-19T13:00:00+02:00')])
+        self.assertEqual(attrs['demand_components']['pump'], attrs['estimated_hourly_home_demand'])
+        self.assertEqual(attrs['demand_forecast_intervals'], rows)
         self.assertEqual(entity.extra_state_attributes['forecast_version'],1)
         self.assertIn('demand_components',entity._unrecorded_attributes)
         data.status='waiting_for_demand_sources'
@@ -235,6 +263,7 @@ class IndependentDemandSensorTest(unittest.TestCase):
         self.assertEqual(attrs['status'],'waiting_for_demand_sources')
         self.assertEqual(attrs['source_errors'],['pump: insufficient_history'])
         self.assertEqual(attrs['estimated_hourly_home_demand'],[])
+        self.assertEqual(attrs['demand_forecast_intervals'],[])
         self.assertIsNone(attrs['forecast_generated_at'])
         entity.coordinator.last_update_success=False
         self.assertFalse(entity.available)

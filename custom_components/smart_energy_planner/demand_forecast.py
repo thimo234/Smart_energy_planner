@@ -308,7 +308,11 @@ def read_forecast(state, *, now, horizon_end):
         if generated.tzinfo is None or not -60 <= (now-generated).total_seconds() <= 7200:
             raise ValueError('stale_forecast')
         rows = []
-        for row in attrs['estimated_hourly_home_demand']:
+        # Keep the planner's original interval resolution; older producers only
+        # have the legacy field, which may contain hourly or sub-hourly rows.
+        intervals = (attrs['demand_forecast_intervals'] if 'demand_forecast_intervals' in attrs
+                     else attrs['estimated_hourly_home_demand'])
+        for row in intervals:
             a, b = datetime.fromisoformat(row['start']), datetime.fromisoformat(row['end'])
             value = float(row['estimated_kwh'])
             if a.tzinfo is None or b.tzinfo is None or b <= a or value < 0 or not math.isfinite(value):
