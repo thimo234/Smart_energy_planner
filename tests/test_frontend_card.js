@@ -60,8 +60,9 @@ for (const [windows, reason, notice] of [
 ]) {
   mini._hass.states['sensor.planner'] = {attributes:{battery_planner_engine:'v2',
     battery_planner_engine_reason:reason, planned_battery_mode_windows:windows}};
+  assert.match(Card.prototype.plannerEngineNotice(mini._hass.states['sensor.planner']), notice);
   mini.render();
-  assert.match(mini.innerHTML, notice);
+  assert.doesNotMatch(mini.innerHTML, notice);
 }
 mini._history = {'sensor.house':[
   {state:'1000', last_changed:'2026-08-07T10:00:00Z', attributes:{unit_of_measurement:'W'}},
@@ -172,11 +173,16 @@ assert.deepEqual(winterBars.map(bar => iso(bar.start)), ['2026-10-25T00:00:00.00
 assert.deepEqual(winterBars.map(bar => card.priceWindowTone(bar,[winterBars[1]])), ['muted','emphasized']);
 const miniPriceCard = new Mini();
 miniPriceCard.setConfig({planner_entity:'sensor.planner'});
-miniPriceCard._hass = {states:{...windowStates,'sensor.planner':{attributes:{}}}};
+const miniPlannerState = {attributes:{battery_planner_engine:'v2',battery_planner_engine_reason:'feedback_search_timeout'}};
+miniPriceCard._hass = {states:{...windowStates,'sensor.planner':miniPlannerState}};
+miniPriceCard._historyError = true;
 miniPriceCard.miniSlots = () => ({start:horizonStart,end:horizonEnd,slots:priceBars});
 miniPriceCard.miniHourlyPower = () => [];
 miniPriceCard.querySelector = () => ({addEventListener(){}});
+assert.match(miniPriceCard.plannerEngineNotice(miniPlannerState), /Planner v2/);
 miniPriceCard.render();
+assert.match(miniPriceCard.innerHTML, /^<ha-card[^>]*><svg\b[\s\S]*<\/svg><\/ha-card>$/,
+  'Mini card should render only the chart, even when diagnostic notices are available');
 assert.deepEqual([...miniPriceCard.innerHTML.matchAll(/data-price-bar="future"[^>]*opacity="([^"]+)"/g)].map(m => m[1]), ['0.38','0.19']);
 
 const scrollCard = new Card();
