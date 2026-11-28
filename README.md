@@ -374,6 +374,10 @@ soc_entity: sensor.accupercentage
 ```
 
 De grafiek is 150 px hoog en toont de lokale kalenderdag van 00:00 tot 23:59.
+Zet in de kaartbewerker **Rollend venster van 24 uur** aan en kies bij
+**Uren geschiedenis** hoeveel uur vóór nu begint (0–24, standaard 6).
+De rest van het venster toont de beschikbare prognose. In YAML gebruik je
+`rolling_window: true` en bijvoorbeeld `history_hours: 6`.
 Prijs staat in afgeronde kolommen met tijdgewogen uurgemiddelden en dezelfde
 groen/geel/rode prijsindeling als de gewone kaart. Verbruik is een paarse
 stippellijn en zon een gele lijn. Verbruik en zon gebruiken uurgemiddelden met

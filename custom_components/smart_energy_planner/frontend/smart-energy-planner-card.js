@@ -279,9 +279,9 @@ class SmartEnergyPlannerCard extends HTMLElement {
 
   priceWindowFill(category, tone) {
     const colors = {
-      'price-low': ['#00a84f', '#49c182'],
-      'price-mid': ['#f0a000', '#f5ba49'],
-      'price-high': ['#e93648', '#ef6f7c'],
+      'price-low': ['#00a84f', '#55b385'],
+      'price-mid': ['#f0a000', '#dfb358'],
+      'price-high': ['#e93648', '#db7481'],
     };
     return colors[category]?.[tone === 'muted' ? 1 : 0];
   }
@@ -1690,14 +1690,25 @@ class SmartEnergyPlannerCardEditor extends HTMLElement {
   }
 }
 
-// Compact full-day view. Recorded power is averaged over the elapsed part of
+const MINI_HOUR = 3600000;
+const MINI_REFRESH = 300000;
+
+function miniHistoryHours(value) {
+  if (typeof value !== 'number' && (typeof value !== 'string' || !value.trim())) return 6;
+  const hours = Number(value);
+  return Number.isFinite(hours) ? Math.max(0, Math.min(24, Math.round(hours))) : 6;
+}
+
+// Compact day or rolling view. Recorded power is averaged over the elapsed part of
 // each slot; forecasts never substitute for unavailable measurements.
 class SmartEnergyPlannerMiniCard extends SmartEnergyPlannerCard {
   static getConfigElement() { return document.createElement('smart-energy-planner-mini-card-editor'); }
   formatTime(date) { return `${String(date.getHours()).padStart(2,'0')}:${String(date.getMinutes()).padStart(2,'0')}`; }
   setConfig(config) {
     super.setConfig(config);
+    this.config.history_hours = miniHistoryHours(config.history_hours);
     this._history = {};
+    this._historyError = false;
     this._historyKey = undefined;
     this._historyGeneration = (this._historyGeneration || 0) + 1;
     this._powerCache = new Map();
@@ -1711,7 +1722,7 @@ class SmartEnergyPlannerMiniCard extends SmartEnergyPlannerCard {
   connectedCallback() {
     this._miniConnected = true;
     clearInterval(this._timer);
-    this._timer = setInterval(() => this.refreshMini(), 300000);
+    this._timer = setInterval(() => this.refreshMini(), MINI_REFRESH);
     this._visibilityHandler = () => { if (!document.hidden) this.refreshMini(); };
     document.addEventListener('visibilitychange', this._visibilityHandler);
     this.render();
@@ -1735,41 +1746,57 @@ class SmartEnergyPlannerMiniCard extends SmartEnergyPlannerCard {
   }
 
   async refreshMini() {
-    if (!this._miniConnected || document.hidden || !this.readyPlannerState() || this._refreshing) return;
-    if (this._lastMiniRender && Date.now() - this._lastMiniRender < 300000 && this._historyKey) return;
-    this._refreshing = true;
-    try {
-      await this.loadHistory();
-      if (this._miniConnected && !document.hidden) {
-        this.render();
-        this._lastMiniRender = Date.now();
-      }
-    } finally { this._refreshing = false; }
+    if (!this._miniConnected || document.hidden || !this.readyPlannerState()) return;
+    this.render();
+    const generation = this._historyGeneration;
+    if (await this.loadHistory() && this._miniConnected && !document.hidden && generation === this._historyGeneration) this.render();
   }
 
   getCardSize() { return 2; }
 
-  async loadHistory() {
-    if (!this._hass || !this.config || this._loading) return;
-    const start = new Date(); start.setHours(0, 0, 0, 0);
-    const ids = [this.config.consumption_entity, this.config.solar_entity, this.config.planner_entity, this.config.soc_entity].filter(Boolean);
-    const key = `${start.toISOString()}:${ids.join(',')}`;
-    if (key === this._historyKey && Date.now() - this._lastHistoryRequest < 300000) return;
-    this._historyKey = key;
-    this._lastHistoryRequest = Date.now();
-    this._loading = true;
+  miniRange(now) {
+    if (this.config.rolling_window === true) {
+      const start = new Date(+now - this.config.history_hours * MINI_HOUR);
+      return {start, end:new Date(+start + 24 * MINI_HOUR)};
+    }
+    const start = new Date(now); start.setHours(0, 0, 0, 0);
+    const end = new Date(start); end.setDate(end.getDate() + 1);
+    return {start, end};
+  }
+
+  *miniIntervals(start, end, minutes) {
+    const step = minutes * 60000;
+    // Move on the absolute timeline after aligning to a local clock boundary.
+    // Using setHours here could merge the two repeated hours at the DST change.
+    const aligned = +start - (start.getMinutes() % minutes) * 60000 - start.getSeconds() * 1000 - start.getMilliseconds();
+    for (let t = aligned; t < +end; t += step) {
+      yield [Math.max(+start, t), Math.min(+end, t + step)];
+    }
+  }
+
+  async loadHistory(now = new Date()) {
+    if (!this._hass || !this.config || (this.config.rolling_window === true && !this.config.history_hours)) return false;
     const generation = this._historyGeneration;
+    if (this._loadingGeneration === generation) return false;
+    const {start} = this.miniRange(now);
+    const ids = [this.config.consumption_entity, this.config.solar_entity, this.config.planner_entity, this.config.soc_entity].filter(Boolean);
+    const key = `${this.config.rolling_window === true ? 'rolling' : start.toISOString()}:${ids.join(',')}`;
+    if (key === this._historyKey && +now - this._lastHistoryRequest < MINI_REFRESH) return false;
+    this._historyKey = key;
+    this._lastHistoryRequest = +now;
+    this._loadingGeneration = generation;
     try {
       // Energy counters need a preceding reading to calculate the first interval.
-      const historyStart = new Date(+start - 3600000);
-      const result = await this._hass.callApi('GET', `history/period/${encodeURIComponent(historyStart.toISOString())}?filter_entity_id=${encodeURIComponent(ids.join(','))}&end_time=${encodeURIComponent(new Date().toISOString())}&minimal_response`);
+      const historyStart = new Date(+start - MINI_HOUR);
+      const result = await this._hass.callApi('GET', `history/period/${encodeURIComponent(historyStart.toISOString())}?filter_entity_id=${encodeURIComponent(ids.join(','))}&end_time=${encodeURIComponent(now.toISOString())}&minimal_response`);
       if (generation === this._historyGeneration) {
         this._history = Object.fromEntries(result.filter(rows => rows.length).map(rows => [rows[0].entity_id, rows]));
         this._historyKey = key;
         this._historyError = false;
       }
     } catch (_) { if (generation === this._historyGeneration) this._historyError = true; }
-    finally { this._loading = false; }
+    finally { if (this._loadingGeneration === generation) this._loadingGeneration = undefined; }
+    return generation === this._historyGeneration;
   }
 
   historicalSoc(time) {
@@ -1861,17 +1888,16 @@ class SmartEnergyPlannerMiniCard extends SmartEnergyPlannerCard {
   }
 
   miniSlots(state, now) {
-    const start = new Date(now); start.setHours(0, 0, 0, 0);
-    const end = new Date(start); end.setDate(end.getDate() + 1);
+    const {start, end} = this.miniRange(now);
     const priceState = this._hass.states[this.config.price_entity];
     const sensorPrices = priceState ? this.extractAllPriceWindows(undefined, priceState) : [];
     const prices = sensorPrices.length ? sensorPrices : this.extractAllPriceWindows(state);
     const schedule = this.modeBands(this.extractModeSchedule(state, start, end), start, end);
     const slots = [];
-    for (let t = +start; t < +end; t += 900000) {
+    for (const [a, b] of this.miniIntervals(start, end, 15)) {
       // Split the current column exactly at now, keeping history and forecast separate.
-      const boundaries = [t, Math.min(t + 900000, +end)];
-      if (+now > t && +now < boundaries[1]) boundaries.splice(1, 0, +now);
+      const boundaries = [a, b];
+      if (+now > a && +now < b) boundaries.splice(1, 0, +now);
       for (let i = 0; i < boundaries.length - 1; i++) {
         const a = new Date(boundaries[i]), b = new Date(boundaries[i + 1]);
         const future = +a >= +now;
@@ -1890,9 +1916,9 @@ class SmartEnergyPlannerMiniCard extends SmartEnergyPlannerCard {
   miniHourlyPower(state, now, start, end) {
     const points = [];
     const demand = this.forecastRows(state, 'demand');
-    for (let t=+start;t<+end;t+=3600000) {
-      const boundaries = [t,Math.min(t+3600000,+end)];
-      if (+now>t && +now<boundaries[1]) boundaries.splice(1,0,+now);
+    for (const [a, b] of this.miniIntervals(start, end, 60)) {
+      const boundaries = [a, b];
+      if (+now > a && +now < b) boundaries.splice(1,0,+now);
       for (let i=0;i<boundaries.length-1;i++) {
         const a = new Date(boundaries[i]), b = new Date(boundaries[i+1]), future = a>=now;
         points.push({start:a,end:b,future,
@@ -1924,8 +1950,8 @@ class SmartEnergyPlannerMiniCard extends SmartEnergyPlannerCard {
     const colors = {laden_van_net:'#448aff', laden_met_zonne_energie:'#ffc107', ontladen:'#43a047', ontladen_naar_net:'#ab47bc'};
     // All three series use hourly averages; the current hour is split at now.
     const columns = [];
-    for (let t = +start; t < +end; t += 3600000) {
-      const a = new Date(t), b = new Date(Math.min(t + 3600000,+end));
+    for (const [from, to] of this.miniIntervals(start, end, 60)) {
+      const a = new Date(from), b = new Date(to);
       const parts = slots.filter(s => s.start >= a && s.start < b);
       const energy = hourlyPower.filter(s => s.start>=a && s.start<b);
       const average = (key,items=parts) => {
@@ -1975,7 +2001,10 @@ class SmartEnergyPlannerMiniCard extends SmartEnergyPlannerCard {
       else backgrounds.push({start:slot.start,end:slot.end,mode:slot.mode});
     });
     const curvePaths = {demand:curve('demand'),solar:curve('solar')};
-    this.innerHTML = `<ha-card style="display:block;overflow:hidden;background:transparent;border:0;box-shadow:none;color:var(--primary-text-color,#222)"><svg viewBox="0 0 480 150" preserveAspectRatio="none" style="display:block;width:100%;height:${height}px;touch-action:pan-y" role="img" aria-label="Energie vandaag, 00:00 tot 23:59${this._historyError ? ' · Meetgeschiedenis niet beschikbaar' : ''}">
+    const rolling = this.config.rolling_window === true;
+    const middle = new Date((+start + +end) / 2);
+    const label = rolling ? 'Energie in een rollend venster van 24 uur' : 'Energie vandaag, 00:00 tot 23:59';
+    this.innerHTML = `<ha-card style="display:block;overflow:hidden;background:transparent;border:0;box-shadow:none;color:var(--primary-text-color,#222)"><svg viewBox="0 0 480 150" preserveAspectRatio="none" style="display:block;width:100%;height:${height}px;touch-action:pan-y" role="img" aria-label="${label}${this._historyError ? ' · Meetgeschiedenis niet beschikbaar' : ''}">
       <defs><clipPath id="${clipId}-past"><rect x="${left}" y="0" width="${splitX-left}" height="132"/></clipPath><clipPath id="${clipId}-future"><rect x="${splitX}" y="0" width="${right-splitX}" height="132"/></clipPath>
       <linearGradient id="${clipId}-fade" gradientUnits="userSpaceOnUse" x1="${splitX}" x2="${x(new Date(+now+1800000))}"><stop offset="0" stop-color="white"/><stop offset="1" stop-color="white" stop-opacity=".6"/></linearGradient>
       <mask id="${clipId}-blend" maskUnits="userSpaceOnUse" x="0" y="0" width="480" height="150"><rect width="480" height="150" fill="url(#${clipId}-fade)"/></mask></defs>
@@ -1995,7 +2024,7 @@ class SmartEnergyPlannerMiniCard extends SmartEnergyPlannerCard {
       ${['demand','solar'].map(key => ['past','future'].map(part => `<path d="${curvePaths[key]}" clip-path="url(#${clipId}-${part})" fill="none" stroke="${key === 'solar' ? '#ffda37' : '#c25bc9'}" stroke-width="${key === 'solar' ? 3 : 2.8}" stroke-linecap="round" stroke-linejoin="round" ${key === 'demand' ? 'stroke-dasharray="4 4"' : ''} opacity="1" ${part === 'future' ? `mask="url(#${clipId}-blend)"` : ''}/>`).join('')).join('')}
       <path d="M${x(now)} 12V126" stroke="var(--primary-text-color,#222)" stroke-width="1.5" stroke-linecap="round" stroke-dasharray="2 3"/>
       <g fill="var(--primary-text-color,#222)" font-size="9"><text x="${Math.min(right-18,x(now)+4)}" y="20">Nu</text>
-      <text x="${left}" y="145">00:00</text><text x="${x(new Date(+start+(+end-+start)/2))}" y="145" text-anchor="middle">12:00</text><text x="${right}" y="145" text-anchor="end">23:59</text></g>
+      <text x="${left}" y="145">${this.formatTime(start)}</text><text x="${x(middle)}" y="145" text-anchor="middle">${rolling ? this.formatTime(middle) : '12:00'}</text><text x="${right}" y="145" text-anchor="end">${rolling ? this.formatTime(end) : '23:59'}</text></g>
       <g data-selected-column></g>
       ${columns.map((s,i) => `<rect data-slot="${i}" x="${x(s.start)}" y="0" width="${x(s.end)-x(s.start)}" height="132" fill="transparent"/>`).join('')}
       <g data-tooltip style="cursor:pointer"></g>
@@ -2033,7 +2062,10 @@ class SmartEnergyPlannerMiniCardEditor extends SmartEnergyPlannerCardEditor {
     // Home Assistant replaces hass frequently, also while a picker is open.
     // Keep the elements mounted so updates preserve the search and focus.
     if (!this.querySelector('ha-entity-picker')) {
-      this.innerHTML = `<div style="display:grid;gap:16px">${fields.map(([key,label]) => `<ha-entity-picker data-key="${key}" label="${label}" allow-custom-entity></ha-entity-picker>`).join('')}<p>De grafiek toont vandaag van 00:00 tot 23:59, maximaal 150 px hoog. Gebruik vermogenssensoren of oplopende energietellers met Recorder-geschiedenis.</p></div>`;
+      this.innerHTML = `<div style="display:grid;gap:16px">${fields.map(([key,label]) => `<ha-entity-picker data-key="${key}" label="${label}" allow-custom-entity></ha-entity-picker>`).join('')}
+        <label><input data-key="rolling_window" type="checkbox"> Rollend venster van 24 uur</label>
+        <label data-history-hours>Uren geschiedenis <input data-key="history_hours" type="number" min="0" max="24" step="1" required></label>
+        <p>Zonder rollend venster toont de grafiek de kalenderdag. Gebruik vermogenssensoren of oplopende energietellers met Recorder-geschiedenis.</p></div>`;
       this.querySelectorAll('ha-entity-picker').forEach(picker => {
         picker.includeDomains = ['sensor'];
         picker.allowCustomEntity = true;
@@ -2042,12 +2074,26 @@ class SmartEnergyPlannerMiniCardEditor extends SmartEnergyPlannerCardEditor {
           this.updateConfig({[picker.dataset.key]: event.detail.value});
         });
       });
+      this.querySelector('[data-key="rolling_window"]').addEventListener('change', event => {
+        this.querySelector('[data-history-hours]').hidden = !event.target.checked;
+        this.updateConfig({rolling_window:event.target.checked});
+      });
+      this.querySelector('[data-key="history_hours"]').addEventListener('change', event => {
+        const hours = miniHistoryHours(event.target.value);
+        event.target.value = String(hours);
+        this.updateConfig({history_hours:hours});
+      });
     }
     this.querySelectorAll('ha-entity-picker').forEach(picker => {
       picker.hass = this._hass;
       const value = this.config[picker.dataset.key] || '';
       if (picker.value !== value) picker.value = value;
     });
+    const rolling = this.config.rolling_window === true;
+    this.querySelector('[data-key="rolling_window"]').checked = rolling;
+    this.querySelector('[data-history-hours]').hidden = !rolling;
+    const hours = this.querySelector('[data-key="history_hours"]');
+    if (hours !== this.ownerDocument.activeElement) hours.value = String(miniHistoryHours(this.config.history_hours));
   }
   updateConfig(changes) {
     this.config = plannerOnlyConfig({...this.config, ...changes});

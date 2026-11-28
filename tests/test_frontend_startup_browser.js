@@ -76,9 +76,57 @@ async function main() {
     assert.ok(ready.historyPending, 'the chart does not wait on the Recorder response');
     assert.ok(ready.chartScroll > 320, 'only the main chart scrolls, not the dashboard');
     assert.deepEqual(ready.selected,['rgb(0, 168, 79)','rgb(233, 54, 72)']);
-    assert.deepEqual(ready.regular,['rgb(239, 111, 124)']);
+    assert.deepEqual(ready.regular,['rgb(219, 116, 129)']);
     assert.equal(ready.futureFilter,'brightness(0.86)');
     console.log('Chromium startup and recovery: both cards and their sibling stay 320px wide; mini stays 105px and recovers before history resolves.');
+
+    await page.clock.pauseAt(new Date('2026-11-29T00:07:00+01:00'));
+    await page.evaluate(() => {
+      const card = document.querySelector('smart-energy-planner-mini-card');
+      const editor = card.constructor.getConfigElement();
+      document.body.append(editor);
+      const id = 'sensor.rolling_planner';
+      const meter = 'sensor.rolling_meter';
+      const iso = time => new Date(time).toISOString();
+      window.historyCalls = [];
+      const hass = {states:{[id]:{state:'accu_uit',attributes:{upcoming_energy_price_windows:[
+        {start:iso('2026-11-28T23:00:00+01:00'),end:iso('2026-11-29T00:00:00+01:00'),price:.2},
+        {start:iso('2026-11-29T00:00:00+01:00'),end:iso('2026-11-29T01:00:00+01:00'),price:.3},
+      ]}},[meter]:{state:'800',attributes:{unit_of_measurement:'W'}}},async callApi(method,path) {
+        historyCalls.push(path);
+        return [[{entity_id:meter,state:'800',last_changed:iso('2026-11-28T17:00:00+01:00')}]];
+      }};
+      card.hass = editor.hass = hass;
+      const config = {planner_entity:id,consumption_entity:meter,height:105};
+      editor.setConfig(config);
+      editor.addEventListener('config-changed', event => card.setConfig(event.detail.config));
+    });
+    const editor = page.locator('smart-energy-planner-mini-card-editor');
+    const mini = page.locator('smart-energy-planner-mini-card');
+    const hours = editor.getByLabel('Uren geschiedenis');
+    assert.equal(await hours.isVisible(), false);
+    await editor.getByLabel('Rollend venster van 24 uur').check();
+    assert.equal(await hours.inputValue(), '6');
+    const labels = () => mini.locator('text[y="145"]').allTextContents();
+    assert.deepEqual(await labels(), ['18:07','06:07','18:07']);
+    assert.ok((await page.evaluate(() => historyCalls.at(-1))).includes('2026-11-28T16%3A07%3A00.000Z'));
+    assert.equal(await mini.locator('[data-price-bar="past"]').count(), 2);
+    assert.equal(await mini.locator('[data-price-bar="future"]').count(), 2);
+    assert.ok(await mini.evaluate(card => card.miniHourlyPower(card.readyPlannerState(), new Date(), ...Object.values(card.miniRange(new Date())))
+      .some(point => !point.future && point.demand === .8)), 'Recorder power reaches the past portion of the graph');
+    assert.deepEqual(await mini.evaluate(card => [...card.firstElementChild.children].map(el => el.localName)), ['svg']);
+    assert.equal((await mini.boundingBox()).height, 105);
+    await page.clock.runFor(5 * 60000);
+    assert.deepEqual(await labels(), ['18:12','06:12','18:12']);
+    await hours.fill('0');
+    await hours.dispatchEvent('change');
+    assert.deepEqual(await labels(), ['00:12','12:12','00:12']);
+    assert.equal(await mini.locator('clipPath[id$="-past"] rect').getAttribute('width'), '0');
+    const historyCallCount = await page.evaluate(() => historyCalls.length);
+    await page.clock.runFor(5 * 60000);
+    assert.equal(await page.evaluate(() => historyCalls.length), historyCallCount, 'no Recorder requests in forecast-only mode');
+    assert.deepEqual(errors, []);
+    console.log('Chromium rolling mini: visual settings, history across midnight, automatic time advance, and compact markup verified.');
   } finally {
     await browser.close();
   }
