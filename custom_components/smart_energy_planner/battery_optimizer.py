@@ -13,8 +13,8 @@ EXPORT = 'ontladen_naar_net'
 IDLE = 'accu_uit'
 EPSILON = .005
 _SWITCH_COST = .01
-_MAX_CANDIDATES = 8
-_MAX_SECONDS = .15
+_NORMAL_BUDGET = (12, .25)  # candidates, seconds per search
+_MANUAL_BUDGET = (24, .50)
 
 
 @dataclass(frozen=True, slots=True)
@@ -287,13 +287,14 @@ def evaluate_battery_plan(slots, windows, *, now, initial, capacity, max_charge,
 
 def optimize_battery_plan(*, candidates, simulate, settings, clock=monotonic,
                           cloudy_solar_factors=None, feedback=(), topup_target=None,
-                          rejection_reasons=None, candidate_settings=None):
+                          rejection_reasons=None, candidate_settings=None, manual_refresh=False):
     """Return the best validated candidate found within the search budget.
 
     Offline replay can supply a slot-aligned cloud scenario; the live caller
     uses the original fixed factor. Nominal scoring and guards are unchanged.
     """
-    deadline = clock() + _MAX_SECONDS
+    max_candidates, max_seconds = _MANUAL_BUDGET if manual_refresh else _NORMAL_BUDGET
+    deadline = clock() + max_seconds
     votes = {}
     preferences = {}
     latest = {}
@@ -374,7 +375,7 @@ def optimize_battery_plan(*, candidates, simulate, settings, clock=monotonic,
     incumbent_preference = (False, 0)
     timed_out = False
     candidates = iter(candidates)
-    for _ in range(_MAX_CANDIDATES):
+    for _ in range(max_candidates):
         if clock() >= deadline:
             timed_out = True
             break

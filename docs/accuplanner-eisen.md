@@ -40,6 +40,12 @@
   vullen. Vergelijk kandidaten op de gepubliceerde opdrachten, kosten en
   eindvoorraad bij de gewone én 25% lagere zonneprognose, geplande piek-SOC
   en schakelgedrag. De lagere prognose is geen garantie bij live weer.
+- Per zoekronde probeert v2 normaal maximaal 12 kandidaten met een budget van
+  250 ms. Na `Planning afkeuren en vernieuwen` krijgt de eerstvolgende
+  berekening voor die planner maximaal 24 kandidaten en 500 ms per zoekronde.
+  Een kandidaat die al in behandeling is, mag worden afgemaakt. Het budget
+  geldt niet voor de volledige update; de totale duur wordt op debugniveau
+  gelogd. De verversingsfrequentie en publicatievoorwaarden veranderen niet.
 - Bij overschrijding van het rekenbudget behoudt v2 het beste plan dat al
   gevalideerd is. Zonder geldig plan volgen geen nieuwe laad- of
   ontlaadopdrachten. De kaart en Battery Strategy-attributen tonen de reden.

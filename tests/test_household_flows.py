@@ -266,14 +266,17 @@ class PlatformContractTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([good._attr_translation_key, bad._attr_translation_key], ['approve_plan', 'reject_plan'])
         await good.async_press()
         hour.async_request_refresh.assert_not_awaited()
+        self.assertFalse(getattr(hour, '_manual_battery_refresh_pending', False))
         def refresh():
             records = next(iter(storage.values()))['records']
             self.assertEqual([r['vote'] for r in records], ['approved', 'rejected'])
+            self.assertTrue(hour._manual_battery_refresh_pending)
             hour.data.planned_battery_mode_windows[0]['mode'] = 'grid_charge'
         hour.async_request_refresh.side_effect = refresh
         await bad.async_press()
         hour.async_request_refresh.assert_awaited_once()
         quarter.async_request_refresh.assert_not_awaited()
+        self.assertFalse(getattr(quarter, '_manual_battery_refresh_pending', False))
         records = next(iter(storage.values()))['records']
         self.assertEqual(records[-1]['plan']['planned_battery_mode_windows'], [{'mode': 'idle'}])
         self.assertEqual(records[-1]['plan']['price_resolution'], 'hourly')

@@ -8,6 +8,7 @@ from copy import copy
 import asyncio
 import logging
 import statistics
+from time import perf_counter
 from typing import Any, cast
 
 from homeassistant.components.recorder import get_instance as get_recorder_instance, history
@@ -279,6 +280,8 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
 
     async def _async_update_data(self) -> PlannerResult:
         """Fetch data and calculate planner output."""
+        update_start = perf_counter()
+        planner_kind = None
         try:
             now = dt_util.now()
             planner_kind = str(self._config.get(CONF_PLANNER_KIND, PLANNER_KIND_BATTERY))
@@ -662,6 +665,10 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                 self._unknown_source_status(planner_kind),
                 [f"planner_runtime_error: {err!s}"],
             )
+        finally:
+            if planner_kind == PLANNER_KIND_BATTERY:
+                _LOGGER.debug("Battery planner %s update took %.1f ms",
+                              self.planner_entry.entry_id, (perf_counter() - update_start) * 1000)
 
     def _build_pending_result(
         self, status: str, planner_kind: str, source_status: dict[str, str], source_errors: list[str]
@@ -1249,6 +1256,10 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
             )
             return result
 
+        # Consume the request once when real planning starts, not when a
+        # refresh returns early waiting for input. Stored votes are not triggers.
+        inputs['manual_battery_refresh'] = getattr(self, '_manual_battery_refresh_pending', False)
+        self._manual_battery_refresh_pending = False
         now = dt_util.now()
         tomorrow = now.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
         horizon_end = tomorrow + timedelta(days=1)
@@ -1390,6 +1401,7 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
         source_status: dict[str, str],
         source_errors: list[str],
         external_hourly_demand: list[dict] | None = None,
+        manual_battery_refresh: bool = False,
     ) -> PlannerResult:
         now = dt_util.now()
         if not windows:
@@ -1708,6 +1720,7 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
             battery_planner._store_battery_cycle_state_snapshot = lambda timestamp: None
             selected, engine_reason = battery_planner._select_battery_plan(
                 source_args=source_args, diagnostics=diagnostics,
+                manual_refresh=manual_battery_refresh,
                 slots=energy_balance_slots, now=now, initial_usable_energy_kwh=battery_energy_available_kwh,
                 usable_capacity_kwh=usable_battery_capacity_kwh, battery_soc_percent=battery_soc_percent,
                 average_price=average_price,
@@ -2406,7 +2419,7 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
         tomorrow = now.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
         return executable_windows(windows, self._two_cycle_end(windows) or tomorrow)
 
-    def _select_battery_plan(self, *, source_args, diagnostics, **plan):
+    def _select_battery_plan(self, *, source_args, diagnostics, manual_refresh=False, **plan):
         """Search from observed state without persisting rejected trial state."""
         if (plan['battery_soc_percent'] is None or not plan['slots']
                 or min(plan['max_charge_kw'], plan['max_discharge_kw']) <= 0):
@@ -2530,7 +2543,8 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                 candidate_settings=lambda _: {'allow_refill_backed_discharge': assessed[-1][5],
                                                'require_solar_completion': released_solar_fill,
                                                'profit_outlook': assessed[-1][6]},
-                feedback=getattr(self, '_battery_plan_feedback', ()), topup_target=target)
+                feedback=getattr(self, '_battery_plan_feedback', ()), topup_target=target,
+                manual_refresh=manual_refresh)
             if selected is None:
                 if diagnostics:
                     _LOGGER.warning("No executable v2 plan (%s): %s", reason, ', '.join(sorted(diagnostics)))

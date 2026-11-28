@@ -73,6 +73,7 @@ class PlanFeedback:
             await self._store.async_save({"records": records})
             self.coordinator._battery_plan_feedback = tuple(records)
         if reject:
+            self.coordinator._manual_battery_refresh_pending = True
             await self.coordinator.async_request_refresh()
 
 

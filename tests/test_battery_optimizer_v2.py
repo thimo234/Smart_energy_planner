@@ -195,15 +195,34 @@ class OptimizerScoreTest(unittest.TestCase):
                                      self.window(1, 'ontladen')],
             settings=dict(slots=self.slots, now=self.now, initial=0., capacity=2.,
                           max_charge=2., max_discharge=2.),
-            clock=iter([0., .01, .16]).__next__)
+            clock=iter([0., .01, .25]).__next__)
         self.assertEqual(result, (('solar', 1), 'time_budget'))
 
     def test_deadline_without_a_valid_candidate_issues_no_plan(self):
         result = optimize_battery_plan(candidates=[('grid', 1)], simulate=lambda _: None,
             settings=dict(slots=self.slots, now=self.now, initial=0., capacity=2.,
                           max_charge=2., max_discharge=2.),
-            clock=iter([0., .01, .16]).__next__)
+            clock=iter([0., .01, .25]).__next__)
         self.assertEqual(result, (None, 'time_budget'))
+
+    def test_candidate_cap_depends_on_refresh_type(self):
+        for manual, expected in ((False, 12), (True, 24)):
+            with self.subTest(manual=manual):
+                simulate = Mock(return_value=None)
+                optimize_battery_plan(candidates=[('grid', i) for i in range(30)],
+                    simulate=simulate, settings={}, clock=lambda: 0., manual_refresh=manual)
+                self.assertEqual(simulate.call_count, expected)
+
+    def test_manual_deadline_allows_more_work_and_preserves_last_valid_trial(self):
+        options = [('solar', i) for i in range(3)]
+        simulate = Mock(side_effect=[None, [self.window(0, 'laden_met_zonne_energie'),
+                                           self.window(1, 'ontladen')]])
+        result = optimize_battery_plan(candidates=options, simulate=simulate,
+            settings=dict(slots=self.slots, now=self.now, initial=0., capacity=2.,
+                          max_charge=2., max_discharge=2.), manual_refresh=True,
+            clock=iter([0., .01, .25, .49, .50]).__next__)
+        self.assertEqual(result, (options[1], 'time_budget'))
+        self.assertEqual(simulate.call_count, 2)
 
     def test_publication_check_rejects_export_and_tries_next_candidate(self):
         options = [('grid', 1), ('grid', 2)]
@@ -323,7 +342,7 @@ class OptimizerScoreTest(unittest.TestCase):
                 self.assertEqual(result, (incumbent, 'battery_cost_and_cloud_risk'))
 
 
-def solar_scenario():
+def solar_scenario() -> dict[str, Any]:
     now = datetime.fromisoformat('2026-11-25T09:00:00+01:00')
 
     def point(i):
@@ -346,6 +365,20 @@ def solar_scenario():
 
 
 class OptimizerIntegrationTest(unittest.TestCase):
+    def test_manual_budget_is_used_for_one_build_only_even_with_stored_rejection(self):
+        instance = coordinator()
+        instance._manual_battery_refresh_pending = True
+        instance._battery_plan_feedback = [{'vote': 'rejected', 'plan': {}}]
+        instance._charge_session_started = False
+        instance._discharge_session_started = True
+        namespace = instance._build_plan_for_horizon.__globals__
+        search = Mock(wraps=namespace['optimize_battery_plan'])
+        with patch.dict(namespace, optimize_battery_plan=search):
+            replay_full_plan(instance=instance, **solar_scenario())
+            replay_full_plan(instance=instance, **solar_scenario())
+        self.assertEqual([call.kwargs.get('manual_refresh', False) for call in search.call_args_list],
+                         [True, False])
+
     def test_night_topup_is_planned_only_when_it_can_pay_and_leave_room_for_pv(self):
         now = datetime.fromisoformat('2026-11-25T01:00:00+01:00')
 
