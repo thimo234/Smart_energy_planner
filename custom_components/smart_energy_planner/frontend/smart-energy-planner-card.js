@@ -28,6 +28,8 @@ class SmartEnergyPlannerCard extends HTMLElement {
     if (!config.planner_entity) {
       throw new Error("planner_entity is required");
     }
+    // These cards render into light DOM, so :host would not constrain the grid item.
+    Object.assign(this.style, {display:'block', width:'100%', minWidth:'0', maxWidth:'100%', contain:'inline-size'});
     this.config = {
       title: "Energieprijs planning",
       show_title: true,
@@ -49,12 +51,17 @@ class SmartEnergyPlannerCard extends HTMLElement {
     return 4;
   }
 
+  readyPlannerState() {
+    const state = this._hass?.states?.[this.config?.planner_entity];
+    return state?.attributes && !['unknown', 'unavailable'].includes(state.state) ? state : undefined;
+  }
+
   render() {
     if (!this.config || !this._hass) {
       return;
     }
 
-    const plannerState = this._hass.states[this.config.planner_entity];
+    const plannerState = this.readyPlannerState();
     const priceState = this.config.price_entity
       ? this._hass.states[this.config.price_entity]
       : undefined;
@@ -63,7 +70,7 @@ class SmartEnergyPlannerCard extends HTMLElement {
       : undefined;
 
     if (!plannerState) {
-      this.updateHtml(this.renderError(`Planner entity not found: ${this.config.planner_entity}`));
+      this.updateHtml(this.renderWaiting());
       return;
     }
 
@@ -272,9 +279,9 @@ class SmartEnergyPlannerCard extends HTMLElement {
 
   priceWindowFill(category, tone) {
     const colors = {
-      'price-low': ['#00a84f', '#1fb264'],
-      'price-mid': ['#f0a000', '#f2ab1f'],
-      'price-high': ['#e93648', '#ec4e5e'],
+      'price-low': ['#00a84f', '#49c182'],
+      'price-mid': ['#f0a000', '#f5ba49'],
+      'price-high': ['#e93648', '#ef6f7c'],
     };
     return colors[category]?.[tone === 'muted' ? 1 : 0];
   }
@@ -1082,13 +1089,10 @@ class SmartEnergyPlannerCard extends HTMLElement {
       .replaceAll('"', "&quot;");
   }
 
-  renderError(message) {
-    return `
-      <ha-card>
-        <div class="card error">${this.escape(message)}</div>
-      </ha-card>
-      ${this.renderStyles()}
-    `;
+  renderWaiting() {
+    return `<ha-card style="display:block;background:transparent;border:0;box-shadow:none">
+      <div role="status" style="padding:7px;overflow-wrap:anywhere">Wachten op plannerdata: ${this.escape(this.config.planner_entity)}</div>
+    </ha-card>`;
   }
 
   updateHtml(html) {
@@ -1310,9 +1314,6 @@ class SmartEnergyPlannerCard extends HTMLElement {
   renderStyles() {
     return `
       <style>
-        :host {
-          display: block;
-        }
         ha-card {
           background: transparent;
           border: 0;
@@ -1616,9 +1617,6 @@ class SmartEnergyPlannerCard extends HTMLElement {
         .legend-line.now {
           border-top: 3px dashed var(--primary-text-color);
         }
-        .error {
-          color: var(--error-color);
-        }
         @media (max-width: 520px) {
           .summary {
             grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -1704,7 +1702,10 @@ class SmartEnergyPlannerMiniCard extends SmartEnergyPlannerCard {
     this._historyGeneration = (this._historyGeneration || 0) + 1;
     this._powerCache = new Map();
     this._miniSelected = undefined;
-    if (this._miniConnected) this.refreshMini();
+    if (this._miniConnected) {
+      this.render();
+      this.refreshMini();
+    }
   }
 
   connectedCallback() {
@@ -1713,6 +1714,7 @@ class SmartEnergyPlannerMiniCard extends SmartEnergyPlannerCard {
     this._timer = setInterval(() => this.refreshMini(), 300000);
     this._visibilityHandler = () => { if (!document.hidden) this.refreshMini(); };
     document.addEventListener('visibilitychange', this._visibilityHandler);
+    this.render();
     this.refreshMini();
   }
 
@@ -1724,12 +1726,16 @@ class SmartEnergyPlannerMiniCard extends SmartEnergyPlannerCard {
 
   set hass(hass) {
     const first = !this._hass;
+    const previous = this.readyPlannerState();
     this._hass = hass;
-    if (first && this._miniConnected) this.refreshMini();
+    if (!this._miniConnected) return;
+    const current = this.readyPlannerState();
+    if (first || previous !== current) this.render();
+    if (!previous && current) this.refreshMini();
   }
 
   async refreshMini() {
-    if (!this._miniConnected || document.hidden || !this._hass || !this.config || this._refreshing) return;
+    if (!this._miniConnected || document.hidden || !this.readyPlannerState() || this._refreshing) return;
     if (this._lastMiniRender && Date.now() - this._lastMiniRender < 300000 && this._historyKey) return;
     this._refreshing = true;
     try {
@@ -1898,9 +1904,13 @@ class SmartEnergyPlannerMiniCard extends SmartEnergyPlannerCard {
   }
 
   render() {
-    if (!this._hass || !this.config) return;
-    const state = this._hass.states[this.config.planner_entity];
-    if (!state) { this.innerHTML = this.renderError('Planner niet gevonden'); return; }
+    if (!this.config) return;
+    const height = Math.min(150, Math.max(80, Number(this.config.height) || 150));
+    const state = this.readyPlannerState();
+    if (!state) {
+      this.innerHTML = `<ha-card aria-busy="true" style="display:block;height:${height}px;box-sizing:border-box;background:transparent;border:0;box-shadow:none"></ha-card>`;
+      return;
+    }
     const now = new Date(), {start, end, slots} = this.miniSlots(state, now);
     const selectedWindows = this.selectedPriceWindows();
     const left = 8, right = 470, top = 12, bottom = 126;
@@ -1965,7 +1975,7 @@ class SmartEnergyPlannerMiniCard extends SmartEnergyPlannerCard {
       else backgrounds.push({start:slot.start,end:slot.end,mode:slot.mode});
     });
     const curvePaths = {demand:curve('demand'),solar:curve('solar')};
-    this.innerHTML = `<ha-card style="display:block;overflow:hidden;background:transparent;border:0;box-shadow:none;color:var(--primary-text-color,#222)"><svg viewBox="0 0 480 150" preserveAspectRatio="none" style="display:block;width:100%;height:${Math.min(150, Math.max(80, Number(this.config.height) || 150))}px;touch-action:pan-y" role="img" aria-label="Energie vandaag, 00:00 tot 23:59${this._historyError ? ' · Meetgeschiedenis niet beschikbaar' : ''}">
+    this.innerHTML = `<ha-card style="display:block;overflow:hidden;background:transparent;border:0;box-shadow:none;color:var(--primary-text-color,#222)"><svg viewBox="0 0 480 150" preserveAspectRatio="none" style="display:block;width:100%;height:${height}px;touch-action:pan-y" role="img" aria-label="Energie vandaag, 00:00 tot 23:59${this._historyError ? ' · Meetgeschiedenis niet beschikbaar' : ''}">
       <defs><clipPath id="${clipId}-past"><rect x="${left}" y="0" width="${splitX-left}" height="132"/></clipPath><clipPath id="${clipId}-future"><rect x="${splitX}" y="0" width="${right-splitX}" height="132"/></clipPath>
       <linearGradient id="${clipId}-fade" gradientUnits="userSpaceOnUse" x1="${splitX}" x2="${x(new Date(+now+1800000))}"><stop offset="0" stop-color="white"/><stop offset="1" stop-color="white" stop-opacity=".6"/></linearGradient>
       <mask id="${clipId}-blend" maskUnits="userSpaceOnUse" x="0" y="0" width="480" height="150"><rect width="480" height="150" fill="url(#${clipId}-fade)"/></mask></defs>

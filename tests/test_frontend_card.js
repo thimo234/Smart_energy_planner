@@ -6,7 +6,7 @@ process.env.TZ = 'Europe/Amsterdam';
 const assert = require("node:assert/strict");
 const path = require("node:path");
 
-global.HTMLElement = class {};
+global.HTMLElement = class { style = {}; };
 global.window = {};
 const registered = new Map();
 global.customElements = {
@@ -163,9 +163,9 @@ card.setConfig({planner_entity:'sensor.planner'});
 const priceBars = [{start:horizonStart,end:hourBoundary,price:.2},{start:hourBoundary,end:horizonEnd,price:.4}];
 const chart = card.renderChart(priceBars,[],[],[],{attributes:{}},horizonStart,horizonEnd,new Date(+horizonStart-1),430);
 assert.deepEqual([...chart.matchAll(/class="price-bar [^"]*"/g)].map(([match]) => match.match(/price-window-(\w+)/)?.[1]), ['emphasized','muted']);
-assert.deepEqual([...chart.matchAll(/class="price-bar [^"]*"\s+style="fill:(#[0-9a-f]+)"/g)].map(m => m[1]), ['#00a84f','#ec4e5e']);
+assert.deepEqual([...chart.matchAll(/class="price-bar [^"]*"\s+style="fill:(#[0-9a-f]+)"/g)].map(m => m[1]), ['#00a84f','#ef6f7c']);
 assert.equal(card.priceWindowFill('price-mid', 'emphasized'), '#f0a000');
-assert.equal(card.priceWindowFill('price-mid', 'muted'), '#f2ab1f');
+assert.equal(card.priceWindowFill('price-mid', 'muted'), '#f5ba49');
 assert.doesNotMatch(new Card().renderChart(priceBars,[],[],[],{attributes:{}},horizonStart,horizonEnd,new Date(+horizonStart-1),430), /price-window-muted/);
 const repeatedHour = new Date('2026-10-25T02:00:00+02:00');
 const winterQuarters = Array.from({length:8}, (_, i) => ({
@@ -188,14 +188,14 @@ assert.match(miniPriceCard.innerHTML, /^<ha-card[^>]*><svg\b[\s\S]*<\/svg><\/ha-
   'Mini card should render only the chart, even when diagnostic notices are available');
 const miniBarStyles = () => [...miniPriceCard.innerHTML.matchAll(/data-price-bar="(past|future)"[^>]*fill="([^"]+)"([^>]*?)\/>/g)].map(([,part,fill,style]) => [part,fill,style.trim()]);
 const expectedMiniStyles = fills => fills.flatMap(fill => [['past',fill,''],['future',fill,'style="filter:brightness(0.86)"']]);
-assert.deepEqual(miniBarStyles(), expectedMiniStyles(['#00a84f','#ec4e5e']));
+assert.deepEqual(miniBarStyles(), expectedMiniStyles(['#00a84f','#ef6f7c']));
 const expensiveStates = {'binary_sensor.high': {state:'off',attributes:{planner_kind:'price_window',price_window_type:'most_expensive',planned_price_peak_windows:[{start:iso(hourBoundary),end:iso(horizonEnd)}]}}};
 card._hass = {states:expensiveStates};
 const expensiveChart = card.renderChart(priceBars,[],[],[],{attributes:{}},horizonStart,horizonEnd,new Date(+horizonStart-1),430);
-assert.deepEqual([...expensiveChart.matchAll(/class="price-bar [^"]*"\s+style="fill:(#[0-9a-f]+)"/g)].map(m => m[1]), ['#1fb264','#e93648']);
+assert.deepEqual([...expensiveChart.matchAll(/class="price-bar [^"]*"\s+style="fill:(#[0-9a-f]+)"/g)].map(m => m[1]), ['#49c182','#e93648']);
 miniPriceCard._hass.states = {...expensiveStates,'sensor.planner':miniPlannerState};
 miniPriceCard.render();
-assert.deepEqual(miniBarStyles(), expectedMiniStyles(['#1fb264','#e93648']));
+assert.deepEqual(miniBarStyles(), expectedMiniStyles(['#49c182','#e93648']));
 miniPriceCard._hass.states = {'sensor.planner':miniPlannerState};
 miniPriceCard.render();
 assert.deepEqual(miniBarStyles(), expectedMiniStyles(['#369858','#ae454c']));
