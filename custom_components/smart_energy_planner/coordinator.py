@@ -118,7 +118,11 @@ from .const import (
 )
 from .price_models import PlannerWindow
 from .planner_result import PlannerResult
-from .battery_optimizer import executable_windows, instant, night_topup_target, optimize_battery_plan
+from .battery_optimizer import (
+    battery_direction, battery_timing_context, enforce_battery_block_timing,
+    executable_windows, instant, next_battery_timing_state, night_topup_target,
+    optimize_battery_plan,
+)
 
 _LOGGER = logging.getLogger(__name__)
 _HISTORY_LOOKBACK_DAYS = 7
@@ -220,6 +224,7 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
             or self._discharge_session_started
         )
         self._battery_cycle_state_restored_recent = True
+        self._battery_block_timing = cycle_state.get("block_timing") or {}
         self._battery_cycle_discharge_floor_kwh = _coerce_float(cycle_state.get("discharge_floor_kwh"))
         self._battery_solar_reserve_relaxation = bool(cycle_state.get("solar_reserve_relaxation", False))
 
@@ -263,6 +268,7 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
             "initialized": bool(getattr(self, "_battery_cycle_state_initialized", False)),
             "discharge_floor_kwh": getattr(self, "_battery_cycle_discharge_floor_kwh", None),
             "solar_reserve_relaxation": bool(getattr(self, "_battery_solar_reserve_relaxation", False)),
+            "block_timing": getattr(self, "_battery_block_timing", {}),
             "updated_at": dt_util.as_local(now).isoformat(),
         }
         runtime_state["battery_grid_charge_price"] = getattr(self, "_battery_grid_charge_price", None)
@@ -1164,9 +1170,13 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
         end = None
         for window in windows:
             mode = window["mode"]
-            if mode == "accu_uit" or window.get("standby"):
+            next_family = battery_direction(mode)
+            if next_family is None:
                 continue
-            next_family = "charge" if mode in ("laden_van_net", "laden_met_zonne_energie") else "discharge"
+            if window.get("standby"):
+                if family == next_family and end is not None and instant(end) == instant(window["start"]):
+                    end = datetime.fromisoformat(window["end"])
+                continue
             if next_family != family:
                 cycles += 1
                 if cycles > 2:
@@ -1316,6 +1326,8 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
         result.planned_battery_mode_schedule = [w for w in result.planned_battery_mode_schedule
                                                if instant(w["at"]) < instant(cutoff)]
         result.planned_battery_mode_schedule.append({"at": cutoff.isoformat(), "mode": "accu_uit"})
+        self._battery_block_timing = next_battery_timing_state(
+            result.planned_battery_mode_windows, now, self._battery_block_context(now))
 
         # These complete series are presentation inputs only. They are attached
         # after all live decisions, summaries and persistent cycle state updates.
@@ -1338,7 +1350,7 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                 result.planned_battery_mode_windows, slots,
                 float(self._config.get(CONF_BATTERY_MAX_CHARGE_KW, DEFAULT_BATTERY_MAX_CHARGE_KW)),
                 float(self._config.get(CONF_BATTERY_MAX_DISCHARGE_KW, DEFAULT_BATTERY_MAX_DISCHARGE_KW)))}
-            self._store_battery_cycle_state_snapshot(now)
+        self._store_battery_cycle_state_snapshot(now)
         for key in ("planned_solar_charge_windows", "planned_grid_charge_windows"):
             setattr(result, key, [w for w in getattr(result, key)
                                   if datetime.fromisoformat(w["end"]) <= cutoff])
@@ -3879,6 +3891,10 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
         self._battery_cycle_discharge_floor_kwh = self._select_cycle_discharge_floor(**plan)
         return self._simulate_bound_mode_windows(**plan)
 
+    def _battery_block_context(self, now):
+        state = getattr(self, '_battery_block_timing', {})
+        return battery_timing_context(state.get('windows', ()), now, state.get('wait_until'))
+
     def _simulate_bound_mode_windows(
         self,
         *,
@@ -3988,6 +4004,7 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
         if charge_session_started:
             discharge_session_started = False
             self._discharge_session_started = False
+        initial_phase = charge_session_started, discharge_session_started
         charge_phase_clusters, active_charge_phase_mode = self._resolve_charge_phase_bounds(
             charge_windows=charge_windows,
             now=now,
@@ -4897,6 +4914,18 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
 
             slot_index = execution_end_index
 
+        complete_modes = enforce_battery_block_timing(
+            self._complete_battery_mode_windows(hourly_modes, slots, now),
+            now=now, context=self._battery_block_context(now),
+        )
+        executable_mode = _mode_at_time(complete_modes, now) or 'accu_uit'
+        if executable_mode != current_mode:
+            # A simulated command rejected by timing never starts a live phase.
+            charge_session_started, discharge_session_started = initial_phase
+            current_mode = executable_mode
+            if current_mode == 'accu_uit':
+                active_charge_phase = None
+
         self._discharge_session_started = discharge_session_started
         if current_mode == "laden_van_net":
             current_price = next(float(slot["import_price"]) for slot in slots if slot["start"] <= now < slot["end"])
@@ -4910,7 +4939,7 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                 self._battery_cycle_discharge_floor_kwh = no_charge_reserve_kwh
         self._battery_cycle_state_initialized = True
         self._battery_margin_state = {**observed_margin_state,
-            "actions": execution_actions(hourly_modes, slots, max_charge_kw, max_discharge_kw)}
+            "actions": execution_actions(complete_modes, slots, max_charge_kw, max_discharge_kw)}
         self._store_battery_cycle_state_snapshot(now)
 
         self._update_active_charge_phase_state(
@@ -4921,6 +4950,10 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
             active_charge_phase_mode=active_charge_phase_mode,
         )
 
+        return self._merge_mode_windows(complete_modes), current_mode
+
+    @staticmethod
+    def _complete_battery_mode_windows(hourly_modes, slots, now):
         # Explicit idle remainders prevent the start-based mode schedule from
         # extending a partial charge until the next price-slot boundary.
         complete_modes: list[dict[str, str | float]] = []
@@ -4947,7 +4980,7 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                 "price": float(slots[-1]["import_price"]), "mode": "accu_uit",
                 "usable_hours": (slots[-1]["end"] - cursor).total_seconds() / 3600,
             })
-        return self._merge_mode_windows(complete_modes), current_mode
+        return complete_modes
 
     def _estimate_unknown_price_plan(
         self, *, slots, now, actual_windows, initial_energy, capacity,

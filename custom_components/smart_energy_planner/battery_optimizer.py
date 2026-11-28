@@ -15,6 +15,8 @@ EPSILON = .005
 _SWITCH_COST = .01
 _NORMAL_BUDGET = (12, .25)  # candidates, seconds per search
 _MANUAL_BUDGET = (24, .50)
+MIN_BATTERY_BLOCK = timedelta(minutes=30)
+MIN_BATTERY_PAUSE = timedelta(minutes=30)
 
 
 @dataclass(frozen=True, slots=True)
@@ -44,6 +46,119 @@ def instant(value):
     if isinstance(value, str):
         value = datetime.fromisoformat(value)
     return value.astimezone(UTC) if value.tzinfo is not None else value
+
+
+def battery_direction(mode):
+    if mode in (GRID, SOLAR):
+        return 'charge'
+    if mode in (HOME, EXPORT):
+        return 'discharge'
+    return None
+
+
+def _battery_blocks(windows):
+    """Group adjacent commands by physical direction, not source or price."""
+    block = []
+    for window in windows:
+        direction = battery_direction(window['mode'])
+        if direction is None:
+            continue
+        if block and (instant(block[-1]['end']) != instant(window['start'])
+                      or direction != battery_direction(block[-1]['mode'])):
+            yield block
+            block = []
+        block.append(window)
+    if block:
+        yield block
+
+
+def battery_timing_context(previous, now, wait_until=None):
+    """Recover the most recent running block and/or outstanding cooldown."""
+    now = instant(now)
+    wait_until = instant(wait_until) if wait_until else now
+    for block in _battery_blocks(previous):
+        start, end = instant(block[0]['start']), instant(block[-1]['end'])
+        if start >= now:
+            break
+        if end > now:
+            return (battery_direction(block[0]['mode']), start, end), wait_until
+        wait_until = max(wait_until, end + MIN_BATTERY_PAUSE)
+    return None, wait_until
+
+
+def enforce_battery_block_timing(windows, *, now, context):
+    """Only remove command time; the optimizer replays the retained commands."""
+    running, available_at = context
+    current = instant(now)
+    kept = []
+    for block in _battery_blocks(windows):
+        start, end = max(current, instant(block[0]['start'])), instant(block[-1]['end'])
+        continuing = (running is not None and start == current
+                      and running[0] == battery_direction(block[0]['mode']))
+        elapsed = timedelta()
+        if running is not None and continuing:
+            # Don't extend a short tail solely because a prior block ran.
+            if end - start < MIN_BATTERY_BLOCK:
+                end = min(end, running[2])
+            elapsed = current - running[1]
+        else:
+            start = max(start, available_at, current + MIN_BATTERY_PAUSE if running else current)
+        if end <= start or end - start + elapsed < MIN_BATTERY_BLOCK:
+            continue
+        for window in block:
+            begin = max(start, instant(window['start']))
+            finish = min(end, instant(window['end']))
+            if begin < finish:
+                kept.append(_battery_slice(window, begin, finish, now.tzinfo))
+        available_at = end + MIN_BATTERY_PAUSE
+        running = None
+
+    # Return explicit idle intervals so the scheduler cannot hold a preceding
+    # command across a skipped block or until the next tariff boundary.
+    if not windows:
+        return []
+    if kept == [w for w in windows if battery_direction(w['mode'])]:
+        return windows
+    result = []
+    cursor = max(current, instant(windows[0]['start']))
+    for window in kept:
+        start = instant(window['start'])
+        if cursor < start:
+            result.append(_battery_idle(cursor, start, now.tzinfo, window))
+        result.append(window)
+        cursor = instant(window['end'])
+    end = instant(windows[-1]['end'])
+    if cursor < end:
+        result.append(_battery_idle(cursor, end, now.tzinfo, windows[-1]))
+    return result
+
+
+def _battery_slice(window, start, end, tz):
+    if start == instant(window['start']) and end == instant(window['end']):
+        return window
+    return {**window, 'start': start.astimezone(tz).isoformat() if tz else start.isoformat(),
+            'end': end.astimezone(tz).isoformat() if tz else end.isoformat(),
+            'usable_hours': (end - start).total_seconds() / 3600}
+
+
+def _battery_idle(start, end, tz, nearby):
+    return {'start': start.astimezone(tz).isoformat() if tz else start.isoformat(),
+            'end': end.astimezone(tz).isoformat() if tz else end.isoformat(),
+            'mode': IDLE, 'price': nearby.get('price', 0.),
+            'usable_hours': (end - start).total_seconds() / 3600}
+
+
+def next_battery_timing_state(windows, now, context):
+    """Remember elapsed time only for commands that were actually published."""
+    running, wait_until = context
+    previous = [w for w in windows if battery_direction(w['mode'])]
+    if running:
+        active = previous[0] if previous and instant(previous[0]['start']) == instant(now) else None
+        if active and battery_direction(active['mode']) == running[0]:
+            previous[0] = {**active, 'start': running[1].isoformat()}
+        else:
+            wait_until = max(wait_until, instant(now) + MIN_BATTERY_PAUSE)
+    return {'windows': previous, 'wait_until': wait_until.isoformat()}
 
 
 def executable_windows(windows, cutoff):
