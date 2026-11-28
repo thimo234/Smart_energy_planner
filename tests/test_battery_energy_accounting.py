@@ -292,7 +292,7 @@ class EnergyAccountingTest(unittest.TestCase):
         c._reconcile_elapsed_battery_phase(stationary, now, 98.5)
         self.assertTrue(c._charge_session_started)
 
-    def test_charge_start_between_refreshes_keeps_fill_direction(self):
+    def test_partial_solar_release_between_refreshes_keeps_reserve(self):
         c = coordinator()
         c._charge_session_started = False
         c._discharge_session_started = True
@@ -309,12 +309,21 @@ class EnergyAccountingTest(unittest.TestCase):
         self.assertTrue(any(w['mode'].startswith('laden_')
                             and w['start'] < '2026-09-24T16:55:04.999681+02:00'
                             for w in first.planned_battery_mode_windows))
-        _, _, result = replay_full_plan(
+        soc = 62.18605176514447
+        now, slots, result = replay_full_plan(
             "2026_09_23", "2026-09-24T16:55:04.999681+02:00",
-            soc=62.18605176514447, reserve=60, max_charge=2.5, instance=c, isolated_cycles=True,
+            soc=soc, reserve=60, max_charge=2.5, instance=c, isolated_cycles=True,
         )
-        self.assertTrue(c._charge_session_started)
-        self.assertFalse(result.battery_strategy.startswith('ontladen'))
+        # PV-only charging may release the latch below full, but cannot
+        # claim a full-cycle boundary or spend energy below the reserve.
+        self.assertFalse(c._charge_session_started)
+        self.assertTrue(c._discharge_session_started)
+        self.assertEqual(c._battery_charge_source, 'laden_met_zonne_energie')
+        self.assertAlmostEqual(c._battery_cycle_discharge_floor_kwh, 4.)
+        self.assertTrue(result.battery_strategy.startswith('ontladen'))
+        trace = energy_trace(now, slots, result.planned_battery_mode_windows,
+                             initial=soc / 10, max_charge=2.5)
+        self.assertGreaterEqual(min(energy for _, energy, _ in trace), 6. - .005)
 
     def test_complete_charge_keeps_direction_until_boundary_across_updates(self):
         c, history = self.run_feedback_updates(
