@@ -2147,3 +2147,10 @@ gedeeltelijke laadfase of een herlading boven de geldende ondergrens toestonden.
   en opdracht gegeven naar `main` te committen en pushen.
 - Nog open: installatie en live verificatie. De draaiende Home Assistant is
   niet gewijzigd.
+
+### Prijsbalken op de grote kaart en de minikaart
+
+- Door PriceWindow geselecteerde uren behouden hun felle kleur. Overige
+  prijsbalken krijgen een subtiel zachtere tint van dezelfde kleur.
+- De minikaart toont alleen de grafiek. Toekomstige prijsbalken blijven iets
+  donkerder dan historische balken, onafhankelijk van het dashboardthema.

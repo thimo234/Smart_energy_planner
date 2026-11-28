@@ -272,9 +272,9 @@ class SmartEnergyPlannerCard extends HTMLElement {
 
   priceWindowFill(category, tone) {
     const colors = {
-      'price-low': ['#00a84f', '#bde8cb'],
-      'price-mid': ['#f0a000', '#f8dfa3'],
-      'price-high': ['#e93648', '#f6bfc3'],
+      'price-low': ['#00a84f', '#1fb264'],
+      'price-mid': ['#f0a000', '#f2ab1f'],
+      'price-high': ['#e93648', '#ec4e5e'],
     };
     return colors[category]?.[tone === 'muted' ? 1 : 0];
   }
@@ -1975,13 +1975,12 @@ class SmartEnergyPlannerMiniCard extends SmartEnergyPlannerCard {
         if (s.price === undefined) return '';
         const shape = `x="${x(s.start)+1.5}" y="${Math.min(yp(0),yp(s.price))}" rx="5" width="${Math.max(1,x(s.end)-x(s.start)-3)}" height="${Math.max(.5,Math.abs(yp(0)-yp(s.price)))}"`;
         // An opaque dashboard-colored base keeps mode colors behind the bars.
-        // Keep the distinction between history and forecast in either tone.
+        // Darken the forecast directly so it stays darker on light and dark themes.
         const category = this.priceClass(s.price,lowThreshold,highThreshold);
         const fill = selectedWindows.length
           ? this.priceWindowFill(category, this.priceWindowTone(s, selectedWindows))
           : category === 'price-low' ? '#369858' : category === 'price-high' ? '#ae454c' : '#c5a52b';
-        const [pastOpacity, futureOpacity] = selectedWindows.length ? [1, 0.9] : [0.8, 0.38];
-        return `<rect data-price-base ${shape} fill="var(--card-background-color, #fff)"/>` + ['past','future'].map(part => `<rect data-price-bar="${part}" clip-path="url(#${clipId}-${part})" ${shape} fill="${fill}" opacity="${part === 'past' ? pastOpacity : futureOpacity}"/>`).join('');
+        return `<rect data-price-base ${shape} fill="var(--card-background-color, #fff)"/>` + ['past','future'].map(part => `<rect data-price-bar="${part}" clip-path="url(#${clipId}-${part})" ${shape} fill="${fill}"${part === 'future' ? ' style="filter:brightness(0.86)"' : ''}/>`).join('');
       }).join('')}
       ${['demand','solar'].map(key => ['past','future'].map(part => `<path d="${curvePaths[key]}" clip-path="url(#${clipId}-${part})" fill="none" stroke="${key === 'solar' ? '#ffda37' : '#c25bc9'}" stroke-width="${key === 'solar' ? 3 : 2.8}" stroke-linecap="round" stroke-linejoin="round" ${key === 'demand' ? 'stroke-dasharray="4 4"' : ''} opacity="1" ${part === 'future' ? `mask="url(#${clipId}-blend)"` : ''}/>`).join('')).join('')}
       <path d="M${x(now)} 12V126" stroke="var(--primary-text-color,#222)" stroke-width="1.5" stroke-linecap="round" stroke-dasharray="2 3"/>
