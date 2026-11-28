@@ -1,5 +1,8 @@
 "use strict";
 
+// The Dutch price fixtures start at local midnight, regardless of CI timezone.
+process.env.TZ = 'Europe/Amsterdam';
+
 const assert = require("node:assert/strict");
 const path = require("node:path");
 
@@ -134,6 +137,65 @@ assert.ok(Card, "card custom element should be registered");
 const card = new Card();
 const horizonStart = new Date("2026-08-07T12:00:00+02:00");
 const horizonEnd = new Date("2026-08-07T14:00:00+02:00");
+const iso = date => date.toISOString();
+const midHour = new Date(+horizonStart + 1800000);
+const selectedEnd = new Date(+horizonStart + 2700000);
+const hourBoundary = new Date(+horizonStart + 3600000);
+const lowWindow = {start:iso(midHour),end:iso(selectedEnd)};
+const nextDayWindow = {start:iso(horizonEnd),end:iso(new Date(+horizonEnd+3600000))};
+const highWindow = {start:iso(new Date(+horizonEnd+3600000)),end:iso(new Date(+horizonEnd+7200000))};
+const windowStates = {
+  'binary_sensor.low': {state:'off',attributes:{planner_kind:'price_window',price_window_type:'cheapest',...lowWindow,tomorrow_cheapest_price_window:nextDayWindow}},
+  'binary_sensor.high': {state:'off',attributes:{planner_kind:'price_window',price_window_type:'most_expensive',planned_price_peak_windows:[highWindow]}},
+  'binary_sensor.offline': {state:'unavailable',attributes:{planner_kind:'price_window',price_window_type:'cheapest',start:iso(hourBoundary),end:iso(horizonEnd)}},
+  'sensor.unrelated': {state:'on',attributes:{price_window_type:'cheapest',start:iso(hourBoundary),end:iso(horizonEnd)}},
+};
+card._hass = {states:windowStates};
+const selectedWindows = card.selectedPriceWindows();
+assert.deepEqual(selectedWindows.map(w => [w.start.toISOString(),w.end.toISOString()]), [lowWindow,nextDayWindow,highWindow].map(w => [w.start,w.end]));
+assert.equal(card.priceWindowTone({start:horizonStart,end:hourBoundary}, selectedWindows), 'emphasized');
+assert.equal(card.priceWindowTone({start:hourBoundary,end:horizonEnd}, selectedWindows), 'muted');
+assert.equal(card.priceWindowTone({start:horizonStart,end:midHour}, selectedWindows), 'muted');
+card.setConfig({planner_entity:'sensor.planner',price_window_entities:['binary_sensor.high']});
+assert.deepEqual(card.selectedPriceWindows().map(w => iso(w.start)), [highWindow.start]);
+card.setConfig({planner_entity:'sensor.planner'});
+const priceBars = [{start:horizonStart,end:hourBoundary,price:.2},{start:hourBoundary,end:horizonEnd,price:.4}];
+const chart = card.renderChart(priceBars,[],[],[],{attributes:{}},horizonStart,horizonEnd,new Date(+horizonStart-1),430);
+assert.deepEqual([...chart.matchAll(/class="price-bar [^"]*"/g)].map(([match]) => match.match(/price-window-(\w+)/)?.[1]), ['emphasized','muted']);
+assert.doesNotMatch(new Card().renderChart(priceBars,[],[],[],{attributes:{}},horizonStart,horizonEnd,new Date(+horizonStart-1),430), /price-window-muted/);
+const repeatedHour = new Date('2026-10-25T02:00:00+02:00');
+const winterQuarters = Array.from({length:8}, (_, i) => ({
+  start:new Date(+repeatedHour+i*900000),end:new Date(+repeatedHour+(i+1)*900000),price:i < 4 ? .1 : .2,
+}));
+const winterBars = card.displayPriceWindows(winterQuarters,{attributes:{}},repeatedHour,winterQuarters.at(-1).end);
+assert.deepEqual(winterBars.map(bar => iso(bar.start)), ['2026-10-25T00:00:00.000Z','2026-10-25T01:00:00.000Z']);
+assert.deepEqual(winterBars.map(bar => card.priceWindowTone(bar,[winterBars[1]])), ['muted','emphasized']);
+const miniPriceCard = new Mini();
+miniPriceCard.setConfig({planner_entity:'sensor.planner'});
+miniPriceCard._hass = {states:{...windowStates,'sensor.planner':{attributes:{}}}};
+miniPriceCard.miniSlots = () => ({start:horizonStart,end:horizonEnd,slots:priceBars});
+miniPriceCard.miniHourlyPower = () => [];
+miniPriceCard.querySelector = () => ({addEventListener(){}});
+miniPriceCard.render();
+assert.deepEqual([...miniPriceCard.innerHTML.matchAll(/data-price-bar="future"[^>]*opacity="([^"]+)"/g)].map(m => m[1]), ['0.38','0.19']);
+
+const scrollCard = new Card();
+const oldScroll = {scrollLeft:200,dataset:{startMs:'0',endMs:'1000',plotWidth:'560'}};
+const nextScroll = {scrollLeft:0,scrollWidth:658,clientWidth:300,dataset:{startMs:'100',endMs:'1100',plotWidth:'560'}};
+const nextModeScroll = {...nextScroll};
+const activeScroll = {chart:oldScroll};
+scrollCard.querySelector = selector => selector === '.chart-scroll' ? activeScroll.chart : activeScroll.mode;
+Object.defineProperty(scrollCard,'innerHTML',{set(){activeScroll.chart = nextScroll;activeScroll.mode = nextModeScroll;}});
+scrollCard.attachSelectionHandlers = scrollCard.attachScrollSync = scrollCard.restoreSelection = () => {};
+scrollCard.updateHtml('<new chart>');
+assert.equal(nextScroll.scrollLeft,144,'Left-edge timestamp is preserved when the horizon moves');
+assert.equal(nextModeScroll.scrollLeft,144,'Both tracks restore to the same timestamp');
+scrollCard.restoreScrollPosition(1000);
+assert.equal(nextScroll.scrollLeft,358,'Shorter charts clamp the anchor to the end of the scroll range');
+scrollCard.restoreScrollPosition(-1000);
+assert.equal(nextScroll.scrollLeft,0,'Elapsed timestamps clamp to the start of the scroll range');
+assert.equal(scrollCard.captureScrollAnchor(),undefined,'Unscrolled charts keep following the start of the horizon');
+
 const points = card.extractSolarPoints(
   {
     attributes: {

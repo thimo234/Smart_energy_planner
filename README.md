@@ -337,6 +337,13 @@ horizon. The integration registers the Lovelace resource automatically in
 storage mode as `/smart_energy_planner/smart-energy-planner-card.js`. YAML-mode
 dashboards still need a manual resource entry.
 
+Both cards highlight hours overlapping the windows published by Smart Energy
+Planner's cheapest and most-expensive PriceWindow binary sensors. Those bars
+keep their usual color; other price bars are muted. The sensors are discovered
+automatically. If you have separate sets of PriceWindow sensors, you can add
+`price_window_entities` to the card YAML as a list of the binary sensor entity
+IDs to use. If no valid windows are published, the usual palette is retained.
+
 ## HACS
 
 1. Open HACS.

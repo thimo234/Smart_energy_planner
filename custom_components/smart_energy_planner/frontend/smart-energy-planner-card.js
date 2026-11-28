@@ -242,6 +242,34 @@ class SmartEnergyPlannerCard extends HTMLElement {
     `;
   }
 
+  selectedPriceWindows() {
+    const states = this._hass?.states || {};
+    const configured = this.config?.price_window_entities;
+    const entities = Array.isArray(configured) ? configured : Object.keys(states);
+    const windows = [];
+    for (const id of entities) {
+      const entity = states[id];
+      const attrs = entity?.attributes;
+      if (typeof id !== 'string' || !id.startsWith('binary_sensor.') || attrs?.planner_kind !== 'price_window'
+        || !['on', 'off'].includes(entity.state)) continue;
+      // Off means the window is not active now, not that it is absent.
+      if (attrs.price_window_type === 'cheapest') {
+        windows.push(attrs, attrs.tomorrow_cheapest_price_window);
+      } else if (attrs.price_window_type === 'most_expensive') {
+        windows.push(attrs, ...(Array.isArray(attrs.planned_price_peak_windows) ? attrs.planned_price_peak_windows : []));
+      }
+    }
+    return windows.flatMap(window => {
+      if (typeof window?.start !== 'string' || typeof window.end !== 'string') return [];
+      const start = new Date(window.start), end = new Date(window.end);
+      return start < end ? [{start, end}] : [];
+    });
+  }
+
+  priceWindowTone(bar, windows) {
+    return windows.some(window => bar.start < window.end && window.start < bar.end) ? 'emphasized' : 'muted';
+  }
+
   renderChart(priceWindows, demandPoints, solarPoints, modeBands, plannerState, horizonStart, horizonEnd, now, chartWidth) {
     const width = chartWidth;
     const height = 270;
@@ -250,6 +278,7 @@ class SmartEnergyPlannerCard extends HTMLElement {
     const plotWidth = width - pad.left - pad.right;
     const plotHeight = height - pad.top - pad.bottom;
     const displayPriceWindows = this.displayPriceWindows(priceWindows, plannerState, horizonStart, horizonEnd);
+    const selectedWindows = this.selectedPriceWindows();
     const knownPriceValues = displayPriceWindows
       .filter((window) => window.priceKnown !== false)
       .map((window) => window.price);
@@ -292,7 +321,7 @@ class SmartEnergyPlannerCard extends HTMLElement {
 
     return `
       <div class="chart-wrap">
-        <div class="chart-scroll">
+        <div class="chart-scroll" data-start-ms="${+horizonStart}" data-end-ms="${+horizonEnd}" data-plot-width="${plotWidth}">
           <svg
             class="chart"
             style="width:${width}px;min-width:430px;"
@@ -340,7 +369,7 @@ class SmartEnergyPlannerCard extends HTMLElement {
                   width="${barWidth.toFixed(2)}"
                   height="${barHeight.toFixed(2)}"
                   rx="7"
-                  class="price-bar ${this.priceClass(window.price, lowThreshold, highThreshold, window.priceKnown)}${isCurrentWindow ? " selected" : ""}"
+                  class="price-bar ${this.priceClass(window.price, lowThreshold, highThreshold, window.priceKnown)}${isCurrentWindow ? " selected" : ""}${selectedWindows.length && window.priceKnown !== false ? ` price-window-${this.priceWindowTone(window, selectedWindows)}` : ''}"
                   data-selection-time="${this.escape(this.formatTime(selectTime))}"
                   data-selection-ms="${selectTime.getTime()}"
                   data-selection-x="${((xStart + xEnd) / 2).toFixed(2)}"
@@ -514,8 +543,9 @@ class SmartEnergyPlannerCard extends HTMLElement {
     }
 
     const windows = [];
-    const cursor = new Date(horizonStart);
-    cursor.setMinutes(0, 0, 0);
+    // Floor within the same offset, including the second 02:00 in wintertime.
+    let cursor = new Date(+horizonStart - horizonStart.getMinutes() * 60000
+      - horizonStart.getSeconds() * 1000 - horizonStart.getMilliseconds());
 
     while (cursor < horizonEnd) {
       const bucketStart = new Date(Math.max(cursor.getTime(), horizonStart.getTime()));
@@ -534,7 +564,7 @@ class SmartEnergyPlannerCard extends HTMLElement {
             && overlappingWindows.every((window) => window.priceKnown !== false),
         });
       }
-      cursor.setHours(cursor.getHours() + 1);
+      cursor = nextHour;
     }
 
     return windows.length ? windows : priceWindows;
@@ -1052,33 +1082,39 @@ class SmartEnergyPlannerCard extends HTMLElement {
     if (html === this._lastHtml) {
       return;
     }
-    const previousChartScroll = this.querySelector(".chart-scroll")?.scrollLeft;
-    const previousModeScroll = this.querySelector(".mode-scroll")?.scrollLeft;
+    const anchor = this.captureScrollAnchor();
     this._lastHtml = html;
     this.innerHTML = html;
     this.attachSelectionHandlers();
     this.attachScrollSync();
-    this.restoreScrollPosition(previousChartScroll, previousModeScroll);
+    this.restoreScrollPosition(anchor);
     this.restoreSelection();
   }
 
-  restoreScrollPosition(previousChartScroll, previousModeScroll) {
-    const chartScroll = this.querySelector(".chart-scroll");
-    const modeScroll = this.querySelector(".mode-scroll");
-    const scrollLeft = Number.isFinite(previousChartScroll)
-      ? previousChartScroll
-      : previousModeScroll;
+  chartScrollScale(chart) {
+    const start = Number(chart?.dataset.startMs);
+    const span = Number(chart?.dataset.endMs) - start;
+    const width = Number(chart?.dataset.plotWidth);
+    return span > 0 && width > 0 ? {start, pxPerMs: width / span} : undefined;
+  }
 
-    if (!Number.isFinite(scrollLeft)) {
-      return;
-    }
+  captureScrollAnchor() {
+    const chart = this.querySelector(".chart-scroll");
+    const scale = this.chartScrollScale(chart);
+    // Keep the unscrolled default following the beginning of the horizon.
+    if (!scale || chart.scrollLeft <= 0) return undefined;
+    const plotX = chart.scrollLeft - this.chartPadding().left;
+    return scale.start + plotX / scale.pxPerMs;
+  }
 
-    if (chartScroll) {
-      chartScroll.scrollLeft = scrollLeft;
-    }
-    if (modeScroll) {
-      modeScroll.scrollLeft = scrollLeft;
-    }
+  restoreScrollPosition(anchor) {
+    const chart = this.querySelector(".chart-scroll");
+    const scale = this.chartScrollScale(chart);
+    if (!scale || !Number.isFinite(anchor)) return;
+    const wanted = this.chartPadding().left + (anchor - scale.start) * scale.pxPerMs;
+    chart.scrollLeft = Math.max(0, Math.min(wanted, chart.scrollWidth - chart.clientWidth));
+    const mode = this.querySelector(".mode-scroll");
+    if (mode) mode.scrollLeft = chart.scrollLeft;
   }
 
   restoreSelection() {
@@ -1424,6 +1460,9 @@ class SmartEnergyPlannerCard extends HTMLElement {
           opacity: 0.95;
           stroke: var(--primary-text-color);
           stroke-width: 3;
+        }
+        .price-bar.price-window-muted {
+          opacity: 0.29;
         }
         .now-line {
           stroke: var(--primary-text-color);
@@ -1848,6 +1887,7 @@ class SmartEnergyPlannerMiniCard extends SmartEnergyPlannerCard {
     const state = this._hass.states[this.config.planner_entity];
     if (!state) { this.innerHTML = this.renderError('Planner niet gevonden'); return; }
     const now = new Date(), {start, end, slots} = this.miniSlots(state, now);
+    const selectedWindows = this.selectedPriceWindows();
     const left = 8, right = 470, top = 12, bottom = 126;
     const x = t => left + (+t - +start) / (+end - +start) * (right - left);
     const values = slots.map(s => s.price).filter(v => Number.isFinite(v));
@@ -1923,8 +1963,9 @@ class SmartEnergyPlannerMiniCard extends SmartEnergyPlannerCard {
         if (s.price === undefined) return '';
         const shape = `x="${x(s.start)+1.5}" y="${Math.min(yp(0),yp(s.price))}" rx="5" width="${Math.max(1,x(s.end)-x(s.start)-3)}" height="${Math.max(.5,Math.abs(yp(0)-yp(s.price)))}"`;
         // An opaque dashboard-colored base keeps mode colors behind the bars.
-        // The original price opacity still distinguishes history and forecast.
-        return `<rect data-price-base ${shape} fill="var(--card-background-color, #fff)"/>` + ['past','future'].map(part => `<rect data-price-bar="${part}" clip-path="url(#${clipId}-${part})" ${shape} fill="${priceColor(s.price)}" opacity="${part === 'past' ? '.8' : '.38'}"/>`).join('');
+        // Keep the distinction between history and forecast in either tone.
+        const strength = selectedWindows.length && this.priceWindowTone(s, selectedWindows) === 'muted' ? 0.5 : 1;
+        return `<rect data-price-base ${shape} fill="var(--card-background-color, #fff)"/>` + ['past','future'].map(part => `<rect data-price-bar="${part}" clip-path="url(#${clipId}-${part})" ${shape} fill="${priceColor(s.price)}" opacity="${(part === 'past' ? 0.8 : 0.38) * strength}"/>`).join('');
       }).join('')}
       ${['demand','solar'].map(key => ['past','future'].map(part => `<path d="${curvePaths[key]}" clip-path="url(#${clipId}-${part})" fill="none" stroke="${key === 'solar' ? '#ffda37' : '#c25bc9'}" stroke-width="${key === 'solar' ? 3 : 2.8}" stroke-linecap="round" stroke-linejoin="round" ${key === 'demand' ? 'stroke-dasharray="4 4"' : ''} opacity="1" ${part === 'future' ? `mask="url(#${clipId}-blend)"` : ''}/>`).join('')).join('')}
       <path d="M${x(now)} 12V126" stroke="var(--primary-text-color,#222)" stroke-width="1.5" stroke-linecap="round" stroke-dasharray="2 3"/>
