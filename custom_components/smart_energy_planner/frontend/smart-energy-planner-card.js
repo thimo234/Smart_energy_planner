@@ -270,6 +270,15 @@ class SmartEnergyPlannerCard extends HTMLElement {
     return windows.some(window => bar.start < window.end && window.start < bar.end) ? 'emphasized' : 'muted';
   }
 
+  priceWindowFill(category, tone) {
+    const colors = {
+      'price-low': ['#00a84f', '#bde8cb'],
+      'price-mid': ['#f0a000', '#f8dfa3'],
+      'price-high': ['#e93648', '#f6bfc3'],
+    };
+    return colors[category]?.[tone === 'muted' ? 1 : 0];
+  }
+
   renderChart(priceWindows, demandPoints, solarPoints, modeBands, plannerState, horizonStart, horizonEnd, now, chartWidth) {
     const width = chartWidth;
     const height = 270;
@@ -362,6 +371,9 @@ class SmartEnergyPlannerCard extends HTMLElement {
               };
               const selectedMode = this.modeAtTime(modeBands, selectTime) || this.currentMode(plannerState, modeBands, selectTime);
               const isCurrentWindow = window.start <= now && window.end > now;
+              const priceCategory = this.priceClass(window.price, lowThreshold, highThreshold, window.priceKnown);
+              const tone = selectedWindows.length && window.priceKnown !== false ? this.priceWindowTone(window, selectedWindows) : undefined;
+              const fill = tone && this.priceWindowFill(priceCategory, tone);
               return `
                 <rect
                   x="${(xStart + 2).toFixed(2)}"
@@ -369,7 +381,8 @@ class SmartEnergyPlannerCard extends HTMLElement {
                   width="${barWidth.toFixed(2)}"
                   height="${barHeight.toFixed(2)}"
                   rx="7"
-                  class="price-bar ${this.priceClass(window.price, lowThreshold, highThreshold, window.priceKnown)}${isCurrentWindow ? " selected" : ""}${selectedWindows.length && window.priceKnown !== false ? ` price-window-${this.priceWindowTone(window, selectedWindows)}` : ''}"
+                  class="price-bar ${priceCategory}${isCurrentWindow ? " selected" : ""}${tone ? ` price-window-${tone}` : ''}"
+                  ${fill ? `style="fill:${fill}"` : ''}
                   data-selection-time="${this.escape(this.formatTime(selectTime))}"
                   data-selection-ms="${selectTime.getTime()}"
                   data-selection-x="${((xStart + xEnd) / 2).toFixed(2)}"
@@ -1461,8 +1474,10 @@ class SmartEnergyPlannerCard extends HTMLElement {
           stroke: var(--primary-text-color);
           stroke-width: 3;
         }
+        .price-bar.price-window-emphasized,
         .price-bar.price-window-muted {
-          opacity: 0.29;
+          opacity: 1;
+          filter: none;
         }
         .now-line {
           stroke: var(--primary-text-color);
@@ -1916,10 +1931,7 @@ class SmartEnergyPlannerMiniCard extends SmartEnergyPlannerCard {
     min = Math.min(0,...hourlyPrices); max = Math.max(.01,...hourlyPrices);
     const lowThreshold = this.quantileThreshold(hourlyPrices,1/3,min);
     const highThreshold = this.quantileThreshold(hourlyPrices,2/3,max);
-    const priceColor = price => {
-      const category = this.priceClass(price,lowThreshold,highThreshold);
-      return category === 'price-low' ? '#369858' : category === 'price-high' ? '#ae454c' : '#c5a52b';
-    };
+
     const curve = key => {
       const runs = []; let run = [], previous;
       const finish = () => {
@@ -1964,8 +1976,12 @@ class SmartEnergyPlannerMiniCard extends SmartEnergyPlannerCard {
         const shape = `x="${x(s.start)+1.5}" y="${Math.min(yp(0),yp(s.price))}" rx="5" width="${Math.max(1,x(s.end)-x(s.start)-3)}" height="${Math.max(.5,Math.abs(yp(0)-yp(s.price)))}"`;
         // An opaque dashboard-colored base keeps mode colors behind the bars.
         // Keep the distinction between history and forecast in either tone.
-        const strength = selectedWindows.length && this.priceWindowTone(s, selectedWindows) === 'muted' ? 0.5 : 1;
-        return `<rect data-price-base ${shape} fill="var(--card-background-color, #fff)"/>` + ['past','future'].map(part => `<rect data-price-bar="${part}" clip-path="url(#${clipId}-${part})" ${shape} fill="${priceColor(s.price)}" opacity="${(part === 'past' ? 0.8 : 0.38) * strength}"/>`).join('');
+        const category = this.priceClass(s.price,lowThreshold,highThreshold);
+        const fill = selectedWindows.length
+          ? this.priceWindowFill(category, this.priceWindowTone(s, selectedWindows))
+          : category === 'price-low' ? '#369858' : category === 'price-high' ? '#ae454c' : '#c5a52b';
+        const [pastOpacity, futureOpacity] = selectedWindows.length ? [1, 0.9] : [0.8, 0.38];
+        return `<rect data-price-base ${shape} fill="var(--card-background-color, #fff)"/>` + ['past','future'].map(part => `<rect data-price-bar="${part}" clip-path="url(#${clipId}-${part})" ${shape} fill="${fill}" opacity="${part === 'past' ? pastOpacity : futureOpacity}"/>`).join('');
       }).join('')}
       ${['demand','solar'].map(key => ['past','future'].map(part => `<path d="${curvePaths[key]}" clip-path="url(#${clipId}-${part})" fill="none" stroke="${key === 'solar' ? '#ffda37' : '#c25bc9'}" stroke-width="${key === 'solar' ? 3 : 2.8}" stroke-linecap="round" stroke-linejoin="round" ${key === 'demand' ? 'stroke-dasharray="4 4"' : ''} opacity="1" ${part === 'future' ? `mask="url(#${clipId}-blend)"` : ''}/>`).join('')).join('')}
       <path d="M${x(now)} 12V126" stroke="var(--primary-text-color,#222)" stroke-width="1.5" stroke-linecap="round" stroke-dasharray="2 3"/>

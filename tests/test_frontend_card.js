@@ -163,6 +163,7 @@ card.setConfig({planner_entity:'sensor.planner'});
 const priceBars = [{start:horizonStart,end:hourBoundary,price:.2},{start:hourBoundary,end:horizonEnd,price:.4}];
 const chart = card.renderChart(priceBars,[],[],[],{attributes:{}},horizonStart,horizonEnd,new Date(+horizonStart-1),430);
 assert.deepEqual([...chart.matchAll(/class="price-bar [^"]*"/g)].map(([match]) => match.match(/price-window-(\w+)/)?.[1]), ['emphasized','muted']);
+assert.deepEqual([...chart.matchAll(/class="price-bar [^"]*"\s+style="fill:(#[0-9a-f]+)"/g)].map(m => m[1]), ['#00a84f','#f6bfc3']);
 assert.doesNotMatch(new Card().renderChart(priceBars,[],[],[],{attributes:{}},horizonStart,horizonEnd,new Date(+horizonStart-1),430), /price-window-muted/);
 const repeatedHour = new Date('2026-10-25T02:00:00+02:00');
 const winterQuarters = Array.from({length:8}, (_, i) => ({
@@ -183,7 +184,17 @@ assert.match(miniPriceCard.plannerEngineNotice(miniPlannerState), /Planner v2/);
 miniPriceCard.render();
 assert.match(miniPriceCard.innerHTML, /^<ha-card[^>]*><svg\b[\s\S]*<\/svg><\/ha-card>$/,
   'Mini card should render only the chart, even when diagnostic notices are available');
-assert.deepEqual([...miniPriceCard.innerHTML.matchAll(/data-price-bar="future"[^>]*opacity="([^"]+)"/g)].map(m => m[1]), ['0.38','0.19']);
+assert.deepEqual([...miniPriceCard.innerHTML.matchAll(/data-price-bar="future"[^>]*fill="([^"]+)" opacity="([^"]+)"/g)].map(m => m.slice(1)), [['#00a84f','0.9'],['#f6bfc3','0.9']]);
+const expensiveStates = {'binary_sensor.high': {state:'off',attributes:{planner_kind:'price_window',price_window_type:'most_expensive',planned_price_peak_windows:[{start:iso(hourBoundary),end:iso(horizonEnd)}]}}};
+card._hass = {states:expensiveStates};
+const expensiveChart = card.renderChart(priceBars,[],[],[],{attributes:{}},horizonStart,horizonEnd,new Date(+horizonStart-1),430);
+assert.deepEqual([...expensiveChart.matchAll(/class="price-bar [^"]*"\s+style="fill:(#[0-9a-f]+)"/g)].map(m => m[1]), ['#bde8cb','#e93648']);
+miniPriceCard._hass.states = {...expensiveStates,'sensor.planner':miniPlannerState};
+miniPriceCard.render();
+assert.deepEqual([...miniPriceCard.innerHTML.matchAll(/data-price-bar="future"[^>]*fill="([^"]+)"/g)].map(m => m[1]), ['#bde8cb','#e93648']);
+miniPriceCard._hass.states = {'sensor.planner':miniPlannerState};
+miniPriceCard.render();
+assert.deepEqual([...miniPriceCard.innerHTML.matchAll(/data-price-bar="future"[^>]*fill="([^"]+)" opacity="([^"]+)"/g)].map(m => m.slice(1)), [['#369858','0.38'],['#ae454c','0.38']]);
 
 const scrollCard = new Card();
 const oldScroll = {scrollLeft:200,dataset:{startMs:'0',endMs:'1000',plotWidth:'560'}};
