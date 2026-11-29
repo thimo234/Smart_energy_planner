@@ -15,6 +15,7 @@ from test_support import install_package_stub
 install_package_stub()
 
 from custom_components.smart_energy_planner.battery_optimizer import BatteryScore, evaluate_battery_plan, optimize_battery_plan
+from custom_components.smart_energy_planner.battery_planner import build_battery_mode_schedule
 
 
 class OptimizerScoreTest(unittest.TestCase):
@@ -254,22 +255,66 @@ class OptimizerScoreTest(unittest.TestCase):
         self.assertIsNone(evaluate_battery_plan(self.slots, [discharge], **settings))
         self.assertIsNotNone(evaluate_battery_plan(self.slots, [discharge, refill], **settings))
 
-    def test_manual_rejection_tries_different_commands_even_if_original_scores_better(self):
-        options = [('grid', 1), ('reserve_only', None)]
+    def test_next_plan_wraps_deduplicates_and_does_not_replace_valid_work_with_idle(self):
+        options = [('grid', 1), ('grid', 2), ('grid', 3), ('reserve_only', None)]
         original = [self.window(0, 'laden_met_zonne_energie'), self.window(1, 'ontladen')]
+        alternative = [self.window(0, 'laden_met_zonne_energie'), self.window(1, 'ontladen_naar_net')]
+        plans = dict(zip(options, (original, alternative, alternative, [])))
         settings = dict(slots=self.slots, now=self.now, initial=0., capacity=2.,
                         max_charge=2., max_discharge=2.)
         feedback = [{'vote': 'rejected', 'plan': {'planned_battery_mode_windows': original}}]
-        result = optimize_battery_plan(candidates=options,
-            simulate=dict(zip(options, (original, []))).__getitem__, clock=lambda: 0.,
-            settings=settings, feedback=feedback)
-        self.assertEqual(result[0], options[1])
-        self.assertEqual(optimize_battery_plan(candidates=options[:1], simulate=lambda _: original,
-            clock=lambda: 0., settings=settings, feedback=feedback), (None, 'no_feedback_alternative'))
-
+        def select(current=None, *, candidates=options, clock=lambda: 0., **kwargs):
+            return optimize_battery_plan(candidates=candidates, simulate=plans.__getitem__,
+                clock=clock, settings=settings, feedback=feedback, cycle_from=current, **kwargs)[0]
+        self.assertEqual(select(candidates=[options[0], options[-1]]), options[0])
+        self.assertEqual(select(original), options[1])
+        self.assertEqual(select(alternative), options[0])
+        self.assertEqual(select(held_plan=alternative), options[1])
+        self.assertEqual(select(original, candidates=[options[0], options[-1]]), options[0])
         ticks = iter((0., 0., 1.))
-        self.assertEqual(optimize_battery_plan(candidates=options, simulate=lambda _: original,
-            clock=lambda: next(ticks), settings=settings, feedback=feedback), (None, 'feedback_search_timeout'))
+        self.assertEqual(select(original, clock=lambda: next(ticks)), options[0])
+
+        # A third valid command must be reachable before wrapping; a second
+        # source recipe producing the same commands does not add a stop.
+        solar_only = original[:1]
+        third = ('solar', 4)
+        plans[third] = solar_only
+        candidates = [*options, third]
+        middle = select(original, candidates=candidates)
+        last = select(plans[middle], candidates=candidates)
+        self.assertEqual({middle, last}, {options[1], third})
+        self.assertEqual(select(plans[last], candidates=candidates), options[0])
+
+    def test_next_plan_timeout_rejects_changed_or_inadmissible_incumbent(self):
+        recipe = ('grid', None)
+        old = dict(mode='ontladen', start=(self.now - timedelta(hours=1)).isoformat(),
+                   end=self.now.isoformat())
+        current = [self.window(0, 'laden_met_zonne_energie'), self.window(1, 'ontladen_naar_net')]
+        changed = [current[0], self.window(1, 'ontladen')]
+        for windows, allow_export, expected in (
+                (current, True, recipe), (current, False, None), (changed, True, None)):
+            with self.subTest(allow_export=allow_export, changed=windows is changed):
+                ticks = iter((0., 60.))
+                self.assertEqual(optimize_battery_plan(
+                    candidates=[('reserve_only', None)], simulate=lambda _: windows,
+                    replay_incumbent=lambda: recipe, cycle_from=[old, *current],
+                    clock=lambda: next(ticks), settings=dict(slots=self.slots, now=self.now,
+                        initial=0., capacity=2., max_charge=2., max_discharge=2.,
+                        allow_export=allow_export)), (expected, 'time_budget'))
+
+    def test_current_approval_is_preferred_even_when_not_the_default_winner(self):
+        choices = [('grid', 1), ('grid', 2)]
+        home = [self.window(0, 'laden_met_zonne_energie'), self.window(1, 'ontladen')]
+        export = [self.window(0, 'laden_met_zonne_energie'), self.window(1, 'ontladen_naar_net')]
+        settings = dict(slots=self.slots, now=self.now, initial=0., capacity=2.,
+                        max_charge=2., max_discharge=2.)
+        def select(*, approved=export, **overrides):
+            return optimize_battery_plan(candidates=choices, simulate=dict(zip(choices, (home, export))).__getitem__,
+                clock=lambda: 0., settings={**settings, **overrides}, feedback=[
+                    {'vote': 'approved', 'plan': {'planned_battery_mode_windows': approved}}])[0]
+        self.assertEqual(select(), choices[1])
+        self.assertEqual(select(allow_export=False), choices[0])
+        self.assertEqual(select(approved=home), choices[0])
 
     def test_idle_candidate_reports_no_commands(self):
         for standby in (False, True):
@@ -289,6 +334,21 @@ class OptimizerScoreTest(unittest.TestCase):
             self.assertEqual(optimize_battery_plan(candidates=[('reserve_only', None)],
                 simulate=lambda _: windows, clock=lambda: 0., settings={}),
                 (('reserve_only', None), 'battery_cost_and_cloud_risk'))
+
+    def test_next_plan_skips_duplicates_that_only_differ_in_standby(self):
+        current = [self.window(1, 'ontladen')]
+        standby = [{**current[0], 'standby': True}]
+        normal, duplicate = ('grid', 1), ('grid', 2)
+        simulate = dict(zip((normal, duplicate), (current, standby))).__getitem__
+        settings = dict(slots=self.slots, now=self.now, initial=2., capacity=2.,
+                        max_charge=2., max_discharge=2.)
+        self.assertEqual(build_battery_mode_schedule(planning_start=self.now, full_planned_mode_windows=current),
+                         build_battery_mode_schedule(planning_start=self.now, full_planned_mode_windows=standby))
+        self.assertLess(evaluate_battery_plan(windows=current, **settings).end,
+                        evaluate_battery_plan(windows=standby, **settings).end)
+        self.assertEqual(optimize_battery_plan(candidates=[normal, duplicate], simulate=simulate,
+            clock=lambda: 0., settings=settings, cycle_from=current),
+            (normal, 'plan_retained'))
 
     def test_old_feedback_breaks_ties_without_skipping_the_hard_checks(self):
         options = [('grid', 1), ('grid', 2)]
@@ -461,20 +521,75 @@ class OptimizerIntegrationTest(unittest.TestCase):
                 else:
                     self.assertFalse(result.planned_grid_charge_windows)
 
-    def test_rejected_published_plan_is_replaced_with_valid_reserve_plan(self):
+    def test_next_plan_is_published_and_can_be_approved(self):
         args = solar_scenario()
         _, _, initial = replay_full_plan(**args)
         self.assertTrue(initial.planned_solar_charge_windows)
         instance = coordinator()
         instance._charge_session_started = False
         instance._discharge_session_started = True
-        instance._battery_plan_feedback = [{'vote': 'rejected', 'plan': {
-            'planned_battery_mode_windows': initial.planned_battery_mode_windows}}]
+        instance.data = initial
+        instance._manual_battery_refresh_pending = True
         _, slots, alternative = replay_full_plan(instance=instance, **args)
         self.assertNotEqual(alternative.planned_battery_mode_windows, initial.planned_battery_mode_windows)
         self.assertNotIn(alternative.battery_planner_engine_reason,
                          ('no_feedback_alternative', 'publication_mismatch', 'optimizer_error'))
         assert_executable_plan(self, slots, alternative.planned_battery_mode_windows, initial=8., reserve=6.)
+        instance.data = alternative
+        _, _, held = replay_full_plan(instance=instance, **args)
+        self.assertEqual(held.planned_battery_mode_windows, alternative.planned_battery_mode_windows)
+        instance.data = held
+        instance._battery_held_plan = None
+        instance._battery_plan_feedback = [{'vote': 'approved', 'plan': {
+            'planned_battery_mode_windows': held.planned_battery_mode_windows}}]
+        _, _, approved = replay_full_plan(instance=instance, **args)
+        self.assertEqual(approved.battery_planner_engine_reason, 'approved_plan')
+        self.assertEqual(approved.planned_battery_mode_windows, held.planned_battery_mode_windows)
+        instance.data = approved
+        instance._manual_battery_refresh_pending = True
+        _, _, next_plan = replay_full_plan(instance=instance, **args)
+        self.assertEqual(next_plan.battery_planner_engine_reason, 'manual_plan_selected')
+        self.assertNotEqual(next_plan.planned_battery_mode_windows, approved.planned_battery_mode_windows)
+
+    def test_next_plan_timeout_replays_the_current_plan_under_fresh_inputs(self):
+        for variant in ('unchanged', 'lost_solar', 'committed_grid_charge'):
+            with self.subTest(variant=variant):
+                args = solar_scenario()
+                instance = coordinator()
+                instance._charge_session_started = False
+                instance._discharge_session_started = True
+                _, _, initial = replay_full_plan(instance=instance, **args)
+                self.assertTrue(initial.planned_solar_charge_windows)
+                self.assertIsNotNone(instance._published_battery_recipe)
+                instance.data = initial
+                instance._manual_battery_refresh_pending = True
+                # Advance into an idle interval and expire alternative search
+                # before its first trial. The separate incumbent must still run.
+                args['timestamp'] = '2026-11-25T09:05:00+01:00'
+                if variant == 'lost_solar':
+                    args['fixture_data']['estimated_hourly_solar_forecast'] = []
+                elif variant == 'committed_grid_charge':
+                    instance._charge_session_started = True
+                    instance._battery_charge_source = 'laden_van_net'
+                ns = instance._build_plan_for_horizon.__globals__
+                optimizer = ns['optimize_battery_plan']
+
+                def search(**kwargs):
+                    ticks = iter((0.,))
+                    return optimizer(**kwargs, clock=lambda: next(ticks, 60.))
+
+                with patch.dict(ns, optimize_battery_plan=search):
+                    _, slots, result = replay_full_plan(instance=instance, **args)
+                self.assertEqual(result.battery_planner_engine_reason, 'time_budget')
+                key = optimizer.__globals__['command_key']
+                now = datetime.fromisoformat(args['timestamp'])
+                if variant == 'unchanged':
+                    self.assertEqual(key(result.planned_battery_mode_windows, now),
+                                     key(initial.planned_battery_mode_windows, now))
+                    assert_executable_plan(self, slots, result.planned_battery_mode_windows, initial=8., reserve=6.)
+                else:
+                    self.assertFalse(result.planned_battery_mode_windows)
+                    self.assertIsNone(instance._published_battery_recipe)
 
     def test_final_replay_mismatch_never_reaches_the_schedule(self):
         namespace = coordinator()._build_plan_for_horizon.__globals__

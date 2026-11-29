@@ -139,6 +139,9 @@ class SmartEnergyPlannerCard extends HTMLElement {
     if (engine !== 'v2') return '';
     const reasons = {
       battery_cost_and_cloud_risk: 'Accuplan gekozen op kosten, minder zon en schakelgedrag.',
+      manual_plan_selected: 'Handmatig gekozen accuplan.',
+      plan_retained: 'Geen ander geldig plan; het huidige accuplan blijft actief.',
+      approved_plan: 'Goedgekeurd accuplan krijgt voorrang.',
       active_charge: 'De bestaande laadfase blijft leidend.',
       no_valid_plan: 'Geen geldig accuplan gevonden; geen nieuwe accuopdracht.',
       no_battery_action: 'De accu blijft stand-by: geen laad- of ontlaadvenster geselecteerd.',

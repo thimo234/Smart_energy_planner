@@ -2,12 +2,16 @@
 
 ## Handmatige feedback op een planning
 
-- Per accuplanner staan twee Home Assistant-knoppen: `Planning goedkeuren`
-  en `Planning afkeuren en vernieuwen`. Goedkeuren verandert de planning niet.
-  Afkeuren vraagt na het opslaan een verversing aan voor die planner en laat
-  v2 een ander geldig plan proberen. Is er geen geldig alternatief, dan geeft
-  v2 geen nieuwe accuopdracht en vermeldt het dashboard of de rekentijd op was.
-  Een gemeten lopende laadcyclus blijft onder de bestaande cyclusregels vallen.
+- Per accuplanner zijn er twee knoppen: `Planning goedkeuren` en `Volgend plan`.
+  De laatste hergebruikt de entiteit-ID van de vroegere afkeurknop. Hij doorloopt
+  unieke, opnieuw gevalideerde uitvoerbare plannen en begint na het laatste bij
+  het eerste. Er wordt geen afwijzing opgeslagen. Zonder ander geldig plan
+  blijft een gevalideerd huidig plan actief; accu uit is geen keuze in de reeks.
+  Een lopende laadverplichting en alle uitvoeringsregels blijven van toepassing.
+- Goedkeuren wijzigt de huidige opdrachten niet, maar geeft de laatst
+  goedgekeurde planning voorrang zolang dezelfde resterende accuopdrachten
+  opnieuw gevalideerd worden. Een handmatig gekozen alternatief blijft actief
+  bij automatische verversing zolang het opnieuw gevalideerd kan worden.
 - De beoordeling, het tijdstip en een momentopname van het beoordeelde plan
   met tarieven en prognoses worden lokaal in Home Assistant bewaard, maximaal
   50 beoordelingen per planner. Historische feedback helpt bij het rangschikken
@@ -47,8 +51,13 @@
   de inkoop volgens de bestaande winst- en voorraadregels rechtvaardigt.
   De volgende ontlaadfase blijft een vooruitblik tot de nieuwe cyclus begint.
 - Per zoekronde probeert v2 normaal maximaal 12 kandidaten met een budget van
-  250 ms. Na `Planning afkeuren en vernieuwen` krijgt de eerstvolgende
-  berekening voor die planner maximaal 24 kandidaten en 500 ms per zoekronde.
+  250 ms. Bij `Volgend plan` of het opnieuw zoeken naar een geselecteerd of
+  goedgekeurd plan geldt maximaal 24 kandidaten en 500 ms per zoekronde.
+  Bij `Volgend plan` wordt de laatst gepubliceerde bronvariant eerst opnieuw
+  doorgerekend buiten dit zoekbudget. Bij een time-out zonder geldig alternatief
+  blijft die alleen staan als de huidige fase de variant toelaat, alle controles
+  slagen en de uitvoerbare commando's vanaf nu gelijk zijn. Oude tijdvensters
+  worden niet opnieuw gepubliceerd.
   Een kandidaat die al in behandeling is, mag worden afgemaakt. Het budget
   geldt niet voor de volledige update; de totale duur wordt op debugniveau
   gelogd. De verversingsfrequentie en publicatievoorwaarden veranderen niet.

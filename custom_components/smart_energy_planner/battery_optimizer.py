@@ -182,8 +182,8 @@ def executable_windows(windows, cutoff):
     return result
 
 
-def command_key(windows, now):
-    """Identify the remaining executable commands, ignoring idle and segmentation."""
+def command_key(windows, now, *, include_standby=False):
+    """Identify remaining mode transitions; economic replay also matches standby."""
     result = []
     for window in windows:
         if window.get('mode') not in (SOLAR, GRID, HOME, EXPORT) or not {'start', 'end'} <= window.keys():
@@ -191,7 +191,7 @@ def command_key(windows, now):
         start, end = max(instant(now), instant(window['start'])), instant(window['end'])
         if end <= start:
             continue
-        mode = window['mode'], bool(window.get('standby'))
+        mode = window['mode'], include_standby and bool(window.get('standby'))
         if result and result[-1][1:] == (start, mode):
             start = result.pop()[0]
         result.append((start, end, mode))
@@ -412,28 +412,31 @@ def evaluate_battery_plan(slots, windows, *, now, initial, capacity, max_charge,
 
 def optimize_battery_plan(*, candidates, simulate, settings, clock=monotonic,
                           cloudy_solar_factors=None, feedback=(), topup_target=None,
-                          rejection_reasons=None, candidate_settings=None, manual_refresh=False):
+                          rejection_reasons=None, candidate_settings=None, manual_refresh=False,
+                          cycle_from=None, held_plan=None, replay_incumbent=None):
     """Return the best validated candidate found within the search budget.
 
     Offline replay can supply a slot-aligned cloud scenario; the live caller
     uses the original fixed factor. Nominal scoring and guards are unchanged.
     """
-    max_candidates, max_seconds = _MANUAL_BUDGET if manual_refresh else _NORMAL_BUDGET
-    deadline = clock() + max_seconds
-    votes = {}
-    preferences = {}
+    approved = ()
     latest = {}
     for record in feedback:
         windows = record.get('plan', {}).get('planned_battery_mode_windows') or ()
         vote = record.get('vote')
-        if windows and vote in {'approved', 'rejected'} and all({'start', 'end'} <= w.keys() for w in windows):
-            # Voting twice on the same published plan replaces its label.
+        if vote == 'approved' and windows and all({'start', 'end'} <= w.keys() for w in windows):
             fingerprint = tuple((w['start'], w['end'], w.get('mode'), bool(w.get('standby'))) for w in windows)
-            latest[fingerprint] = feedback_pattern(windows), vote
-        if windows and 'end' in windows[-1] and instant(windows[-1]['end']) > instant(settings['now']):
-            votes[command_key(windows, settings['now'])] = vote
-    for pattern, vote in latest.values():
-        preferences[pattern] = preferences.get(pattern, 0) + (1 if vote == 'approved' else -1)
+            latest[fingerprint] = feedback_pattern(windows)
+            approved = command_key(windows, settings['now'])
+    preferences = {}
+    for pattern in latest.values():
+        preferences[pattern] = preferences.get(pattern, 0) + 1
+    current = None if cycle_from is None else command_key(cycle_from, settings['now'])
+    held = command_key(held_plan, settings['now']) if held_plan else ()
+    track_commands = current is not None or bool(held or approved)
+    max_candidates, max_seconds = _MANUAL_BUDGET if manual_refresh or track_commands else _NORMAL_BUDGET
+    check_incumbent = bool(current and replay_incumbent is not None)
+    deadline = None if check_incumbent else clock() + max_seconds
 
     def mark(reason):
         if rejection_reasons is not None:
@@ -474,8 +477,8 @@ def optimize_battery_plan(*, candidates, simulate, settings, clock=monotonic,
             profit = normal
             if profit_outlook != windows:
                 cutoff = datetime.fromisoformat(windows[-1]['end'])
-                if (command_key(executable_windows(profit_outlook, cutoff), policy['now'])
-                        == command_key(windows, policy['now'])):
+                if (command_key(executable_windows(profit_outlook, cutoff), policy['now'], include_standby=True)
+                        == command_key(windows, policy['now'], include_standby=True)):
                     profit = evaluate_battery_plan(windows=profit_outlook, on_reject=mark, **policy)
                 else:
                     profit = None
@@ -495,9 +498,19 @@ def optimize_battery_plan(*, candidates, simulate, settings, clock=monotonic,
         return normal, objective, cloudy
 
     best = incumbent = reserve_only = preferred_topup = None
-    rejected = False
+    validated = {}
+    candidate_keys = {}
+    # Give the published source one fresh, fully assessed replay of its own.
+    # A changed or invalid result is not the current plan and cannot be retained.
+    if check_incumbent:
+        candidate = replay_incumbent()
+        if candidate is not None:
+            windows = simulate(candidate)
+            if assess(candidate, windows) is not None and command_key(windows, settings['now']) == current:
+                validated[current] = candidate
+        deadline = clock() + max_seconds
     best_has_commands = reserve_has_commands = False
-    incumbent_preference = (False, 0)
+    incumbent_preference = 0
     timed_out = False
     candidates = iter(candidates)
     for _ in range(max_candidates):
@@ -511,12 +524,13 @@ def optimize_battery_plan(*, candidates, simulate, settings, clock=monotonic,
         trial = assess(candidate, windows)
         if trial is not None:
             nominal, value, cloudy = trial
-            vote = votes.get(command_key(windows, settings['now'])) if votes else None
-            preference = (vote == 'approved', preferences.get(feedback_pattern(windows), 0) if preferences else 0)
-            if vote == 'rejected' and candidate[0] != 'continuation':
-                mark('manually_rejected')
-                rejected = True
-            elif (candidate[0] == 'night_topup' and nominal.night_topup_completed
+            if track_commands:
+                key = command_key(windows, settings['now'])
+                if key:
+                    validated.setdefault(key, candidate)
+                    candidate_keys[id(candidate)] = key
+            preference = preferences.get(feedback_pattern(windows), 0) if preferences else 0
+            if (candidate[0] == 'night_topup' and nominal.night_topup_completed
                   and (preferred_topup is None or value < preferred_topup[0])):
                 preferred_topup = value, candidate
             elif candidate[0] == 'reserve_only':
@@ -536,6 +550,24 @@ def optimize_battery_plan(*, candidates, simulate, settings, clock=monotonic,
         if clock() >= deadline:
             timed_out = True
             break
+    if current is not None and validated:
+        # Use the automatic winner first, then a stable ordering of distinct
+        # executable commands. Idle is a safety fallback, not a way to cycle.
+        primary = preferred_topup[1] if preferred_topup else (best if best_has_commands else reserve_only)
+        first = candidate_keys.get(id(primary))
+        ordered = sorted(validated)
+        if first is not None:
+            ordered.remove(first)
+            ordered.insert(0, first)
+        if current in validated and timed_out and len(ordered) == 1:
+            return validated[current], 'time_budget'
+        index = (ordered.index(current) + 1) % len(ordered) if current in validated else 0
+        reason = 'plan_retained' if ordered[index] == current else 'manual_plan_selected'
+        return validated[ordered[index]], reason
+    if current is None:
+        for key in (held, approved):
+            if key in validated:
+                return validated[key], 'manual_plan_selected' if key == held else 'approved_plan'
     if preferred_topup is not None:
         return preferred_topup[1], 'time_budget' if timed_out else 'night_topup_with_solar'
     if best is None:
@@ -544,6 +576,4 @@ def optimize_battery_plan(*, candidates, simulate, settings, clock=monotonic,
         if not best_has_commands:
             return best, 'no_battery_action_timeout' if timed_out else 'no_battery_action'
         return best, 'time_budget' if timed_out else 'battery_cost_and_cloud_risk'
-    if rejected:
-        return None, 'feedback_search_timeout' if timed_out else 'no_feedback_alternative'
     return None, 'time_budget' if timed_out else 'no_valid_plan'

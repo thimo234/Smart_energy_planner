@@ -2,9 +2,9 @@
   "entity": {
     "button": {
       "approve_plan": {"name": "Approve plan"},
-      "reject_plan": {"name": "Reject and refresh plan"},
+      "reject_plan": {"name": "Next plan"},
       "approve_plan_standalone": {"name": "{planner}: approve plan"},
-      "reject_plan_standalone": {"name": "{planner}: reject and refresh plan"}
+      "reject_plan_standalone": {"name": "{planner}: next plan"}
     }
   },
   "selector": {

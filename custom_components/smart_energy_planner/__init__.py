@@ -42,6 +42,7 @@ from .const import (
     STORAGE_VERSION,
 )
 from .coordinator import SmartEnergyPlannerCoordinator
+from .plan_feedback import PlanFeedback
 from .const import PLANNER_KIND_HOUSEHOLD
 from .household import (SharedSources, async_adopt_legacy, planner_bindings,
                         consolidate_price_windows, cleanup_removed_price_windows)
@@ -120,7 +121,11 @@ async def _async_setup_planner(hass, entry, shared=None):
 
     coordinator = SmartEnergyPlannerCoordinator(hass, entry)
     coordinator.shared_sources = shared
+    planner_kind = merged.get(CONF_PLANNER_KIND, PLANNER_KIND_BATTERY)
     try:
+        if planner_kind == PLANNER_KIND_BATTERY:
+            coordinator._plan_feedback = PlanFeedback(hass, entry.entry_id, coordinator)
+            await coordinator._plan_feedback.async_load()
         await coordinator.async_refresh()
         if coordinator.data is None and shared is None:
             raise ConfigEntryNotReady("Planner data is not ready yet")
@@ -129,7 +134,6 @@ async def _async_setup_planner(hass, entry, shared=None):
         raise
 
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = coordinator
-    planner_kind = merged.get(CONF_PLANNER_KIND, PLANNER_KIND_BATTERY)
 
     def _entity_id(key: str) -> str | None:
         value = merged.get(key)

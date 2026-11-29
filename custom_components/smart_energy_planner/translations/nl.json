@@ -2,9 +2,9 @@
   "entity": {
     "button": {
       "approve_plan": {"name": "Planning goedkeuren"},
-      "reject_plan": {"name": "Planning afkeuren en vernieuwen"},
+      "reject_plan": {"name": "Volgend plan"},
       "approve_plan_standalone": {"name": "{planner}: planning goedkeuren"},
-      "reject_plan_standalone": {"name": "{planner}: planning afkeuren en vernieuwen"}
+      "reject_plan_standalone": {"name": "{planner}: volgend plan"}
     }
   },
   "selector": {

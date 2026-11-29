@@ -212,19 +212,33 @@ class FlowContractTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(child.data['battery_capacity_kwh'], 12)
 
 
+FEEDBACK_MODULE = 'custom_components.smart_energy_planner.plan_feedback'
+
+
+def load_feedback():
+    storage = {}
+
+    class Store:
+        def __init__(self, hass, version, key):
+            self.key = key
+
+        async def async_load(self):
+            return storage.get(self.key)
+
+        async def async_save(self, data):
+            storage[self.key] = data
+
+    spec = importlib.util.spec_from_file_location(FEEDBACK_MODULE, ROOT / 'plan_feedback.py')
+    assert spec is not None and spec.loader is not None
+    feedback = importlib.util.module_from_spec(spec)
+    with patch.dict(sys.modules, {'homeassistant.helpers.storage': module('storage', Store=Store)}):
+        spec.loader.exec_module(feedback)
+    return feedback, storage
+
+
 class PlatformContractTest(unittest.IsolatedAsyncioTestCase):
-    def load_buttons(self):
-        storage = {}
-
-        class Store:
-            def __init__(self, hass, version, key):
-                self.key = key
-
-            async def async_load(self):
-                return storage.get(self.key)
-
-            async def async_save(self, data):
-                storage[self.key] = data
+    @staticmethod
+    def load_buttons(feedback):
 
         class CoordinatorEntity:
             def __init__(self, coordinator):
@@ -232,7 +246,7 @@ class PlatformContractTest(unittest.IsolatedAsyncioTestCase):
 
         doubles = {
             'homeassistant.components.button': module('button', ButtonEntity=object),
-            'homeassistant.helpers.storage': module('storage', Store=Store),
+            FEEDBACK_MODULE: feedback,
             'homeassistant.helpers.update_coordinator': module('update_coordinator', CoordinatorEntity=CoordinatorEntity),
             'homeassistant.exceptions': module('exceptions', HomeAssistantError=RuntimeError),
         }
@@ -242,10 +256,11 @@ class PlatformContractTest(unittest.IsolatedAsyncioTestCase):
         obj = importlib.util.module_from_spec(spec)
         with patch.dict(sys.modules, doubles):
             spec.loader.exec_module(obj)
-        return obj, storage
+        return obj
 
-    async def test_feedback_votes_store_original_plan_and_refresh_only_on_rejection(self):
-        buttons, storage = self.load_buttons()
+    async def test_approval_is_saved_and_next_plan_refreshes_without_rejecting(self):
+        feedback, storage = load_feedback()
+        buttons = self.load_buttons(feedback)
         home = entry()
         home.subentries = {'hour': sub('hour'), 'quarter': sub('quarter'),
                            'price': sub('price', 'price_window')}
@@ -258,6 +273,10 @@ class PlatformContractTest(unittest.IsolatedAsyncioTestCase):
         hour, quarter = coordinator('hourly'), coordinator('quarterly')
         children = {'hour': hour, 'quarter': quarter, 'price': coordinator('hourly', 'price_window')}
         hass = NS(data={DOMAIN: {'home': children, **children}})
+        for identity in ('hour', 'quarter'):
+            child = children[identity]
+            child._plan_feedback = feedback.PlanFeedback(hass, identity, child)
+            await child._plan_feedback.async_load()
         add = Mock()
         await buttons.async_setup_entry(hass, home, add)
         self.assertEqual({c.kwargs['config_subentry_id'] for c in add.call_args_list}, {'hour', 'quarter'})
@@ -269,7 +288,7 @@ class PlatformContractTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(getattr(hour, '_manual_battery_refresh_pending', False))
         def refresh():
             records = next(iter(storage.values()))['records']
-            self.assertEqual([r['vote'] for r in records], ['approved', 'rejected'])
+            self.assertEqual([r['vote'] for r in records], ['approved'])
             self.assertTrue(hour._manual_battery_refresh_pending)
             hour.data.planned_battery_mode_windows[0]['mode'] = 'grid_charge'
         hour.async_request_refresh.side_effect = refresh
@@ -282,10 +301,13 @@ class PlatformContractTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(records[-1]['plan']['price_resolution'], 'hourly')
 
     async def test_feedback_survives_entity_reload_and_keeps_bounded_history(self):
-        buttons, storage = self.load_buttons()
+        feedback, storage = load_feedback()
+        buttons = self.load_buttons(feedback)
         planner = entry('legacy', 'battery')
         coordinator = NS(_config={}, data=NS(battery_planner_engine='v2'), async_request_refresh=AsyncMock())
         hass = NS(data={DOMAIN: {'legacy': coordinator}})
+        coordinator._plan_feedback = feedback.PlanFeedback(hass, 'legacy', coordinator)
+        await coordinator._plan_feedback.async_load()
         add = Mock()
         await buttons.async_setup_entry(hass, planner, add)
         good, _ = add.call_args.args[0]
@@ -293,17 +315,17 @@ class PlatformContractTest(unittest.IsolatedAsyncioTestCase):
         await buttons.async_setup_entry(hass, planner, add)
         new_good, _ = add.call_args.args[0]
         self.assertEqual(good._attr_unique_id, new_good._attr_unique_id)
-        for _ in range(buttons.FEEDBACK_LIMIT + 1):
+        for _ in range(feedback.FEEDBACK_LIMIT + 1):
             await new_good.async_press()
         records = next(iter(storage.values()))['records']
-        self.assertEqual(len(records), buttons.FEEDBACK_LIMIT)
+        self.assertEqual(len(records), feedback.FEEDBACK_LIMIT)
         self.assertTrue(all(r['vote'] == 'approved' for r in records))
         coordinator.async_request_refresh.assert_not_awaited()
 
     async def test_no_vote_or_refresh_without_a_published_plan(self):
-        buttons, storage = self.load_buttons()
+        store_module, storage = load_feedback()
         coordinator = NS(data=None, async_request_refresh=AsyncMock())
-        feedback = buttons.PlanFeedback(NS(), 'hour', coordinator)
+        feedback = store_module.PlanFeedback(NS(), 'hour', coordinator)
         with self.assertRaisesRegex(RuntimeError, 'No battery plan'):
             await feedback.async_vote(reject=True)
         self.assertEqual(storage, {})
@@ -365,7 +387,9 @@ class CoordinatorDouble:
             self.data = NS(source_errors=[])
 
 
-def load_runtime():
+def load_runtime(feedback=None):
+    if feedback is None:
+        feedback, _ = load_feedback()
     events = module('events', async_call_later=Mock(return_value=Mock()),
         async_track_state_change_event=Mock(return_value=Mock()),
         async_track_time_interval=Mock(return_value=Mock()))
@@ -383,6 +407,8 @@ def load_runtime():
         'homeassistant.helpers': helpers,
         'homeassistant.helpers.event': events,
         'homeassistant.helpers.storage': module('storage', Store=Mock()),
+        'custom_components.smart_energy_planner.button': None,  # platform is not loaded during setup
+        FEEDBACK_MODULE: feedback,
         'custom_components.smart_energy_planner.coordinator': module('coordinator',
             SmartEnergyPlannerCoordinator=CoordinatorDouble),
     }
@@ -401,6 +427,41 @@ def load_runtime():
 
 
 class RuntimeContractTest(unittest.IsolatedAsyncioTestCase):
+    async def test_saved_approval_is_visible_on_first_refresh_and_buttons_reuse_store(self):
+        for household in (False, True):
+            with self.subTest(household=household):
+                feedback, storage = load_feedback()
+                runtime, doubles, _ = load_runtime(feedback)
+                planner = entry('battery', 'battery') if not household else entry()
+                if household:
+                    planner.subentries = {'battery': sub('battery')}
+                planner.async_on_unload = Mock()
+                planner.add_update_listener = Mock()
+                record = {'vote': 'approved', 'plan': {'planned_battery_mode_windows': []}}
+                storage[f'{DOMAIN}.plan_feedback.battery'] = {'records': [record]}
+                seen, added = [], Mock()
+                hass = NS(data={}, state='starting', bus=NS(async_listen_once=Mock()),
+                          config_entries=NS())
+                original_refresh = CoordinatorDouble.async_refresh
+
+                async def first_refresh(coordinator):
+                    seen.append(getattr(coordinator, '_battery_plan_feedback', ()))
+                    await original_refresh(coordinator)
+
+                async def setup_platforms(entry, _):
+                    buttons = PlatformContractTest.load_buttons(feedback)
+                    await buttons.async_setup_entry(hass, entry, added)
+
+                hass.config_entries.async_forward_entry_setups = setup_platforms
+                with patch.dict(sys.modules, doubles), \
+                        patch.object(CoordinatorDouble, 'async_refresh', first_refresh), \
+                        patch.object(feedback, 'Store', wraps=feedback.Store) as store:
+                    self.assertTrue(await runtime.async_setup_entry(hass, planner))
+                self.assertEqual(seen, [(record,)])
+                store.assert_called_once_with(hass, 1, f'{DOMAIN}.plan_feedback.battery')
+                self.assertIs(added.call_args.args[0][0]._feedback,
+                              hass.data[DOMAIN]['battery']._plan_feedback)
+
     async def test_battery_source_ticks_wait_but_safety_and_recovery_refresh(self):
         runtime, _, events = load_runtime()
         battery = entry('battery', 'battery', price_sensor='sensor.price',
