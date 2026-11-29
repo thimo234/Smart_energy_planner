@@ -40,6 +40,12 @@
   vullen. Vergelijk kandidaten op de gepubliceerde opdrachten, kosten en
   eindvoorraad bij de gewone én 25% lagere zonneprognose, geplande piek-SOC
   en schakelgedrag. De lagere prognose is geen garantie bij live weer.
+- V2 kan huisontlading op de lopende dag combineren met één aaneengesloten
+  netlaadblok in de volgende nacht. De laadduur volgt uit de resterende voorraad
+  na de uitvoerbare ontlaadcommando's. Netladen wordt pas toegelaten als het
+  blok de accu volledig vult en het daaropvolgende prijs- en verbruiksprofiel
+  de inkoop volgens de bestaande winst- en voorraadregels rechtvaardigt.
+  De volgende ontlaadfase blijft een vooruitblik tot de nieuwe cyclus begint.
 - Per zoekronde probeert v2 normaal maximaal 12 kandidaten met een budget van
   250 ms. Na `Planning afkeuren en vernieuwen` krijgt de eerstvolgende
   berekening voor die planner maximaal 24 kandidaten en 500 ms per zoekronde.

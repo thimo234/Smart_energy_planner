@@ -365,6 +365,46 @@ def solar_scenario() -> dict[str, Any]:
 
 
 class OptimizerIntegrationTest(unittest.TestCase):
+    def test_evening_discharge_can_use_a_contiguous_overnight_refill(self):
+        now = datetime.fromisoformat('2026-11-29T16:00:00+01:00')
+        for profitable in (True, False):
+            with self.subTest(profitable=profitable):
+                def interval(start, hours):
+                    return dict(start=start.isoformat(), end=(start + timedelta(hours=hours)).isoformat())
+
+                def tariff(i):
+                    if 4 <= i < 24:
+                        return .60
+                    if 32 <= i < 56:
+                        return .20 if i % 2 == 0 else .22
+                    if 64 <= i < 84:
+                        return .80 if profitable else .24
+                    return .40 if profitable else .24
+
+                data = dict(
+                    upcoming_energy_price_windows=[
+                        dict(interval(now + timedelta(minutes=15*i), .25), price=tariff(i), price_known=True)
+                        for i in range(128)],
+                    estimated_hourly_home_demand=[
+                        dict(interval(now + timedelta(hours=i), 1), estimated_kwh=1. if 1 <= i < 6 or 16 <= i < 21 else 0.)
+                        for i in range(32)],
+                    estimated_hourly_solar_forecast=[],
+                )
+                instance = coordinator()
+                instance._charge_session_started = False
+                instance._discharge_session_started = True
+                instance._battery_cycle_discharge_floor_kwh = 4.
+                _, slots, result = replay_full_plan(timestamp=now.isoformat(), fixture_data=data,
+                    soc=99., reserve=60., max_charge=2.5, profit=.05, isolated_cycles=True, instance=instance)
+                commands = [w for w in result.planned_battery_mode_windows if w['mode'] != 'accu_uit']
+                if profitable:
+                    self.assertEqual([w['mode'] for w in commands], ['ontladen', 'laden_van_net'])
+                    self.assertTrue(assert_executable_plan(self, slots, result.planned_battery_mode_windows,
+                                                           initial=9.9, reserve=6., max_charge=2.5)['saw_full'])
+                    self.assertTrue(any(w['mode'] == 'ontladen' for w in result.estimated_battery_mode_windows))
+                else:
+                    self.assertNotIn('laden_van_net', [w['mode'] for w in commands])
+
     def test_manual_budget_is_used_for_one_build_only_even_with_stored_rejection(self):
         instance = coordinator()
         instance._manual_battery_refresh_pending = True
