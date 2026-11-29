@@ -119,6 +119,7 @@ from .const import (
 from .price_models import PlannerWindow
 from .planner_result import PlannerResult
 from .battery_optimizer import (
+    MIN_BATTERY_PAUSE,
     battery_direction, battery_timing_context, enforce_battery_block_timing,
     executable_windows, instant, next_battery_timing_state, night_topup_target,
     optimize_battery_plan,
@@ -1285,6 +1286,13 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
         if previous_margin and inputs["battery_soc_percent"] < 100.0:
             self._reconcile_elapsed_battery_phase(previous_margin, now,
                 inputs["battery_soc_percent"])
+        if (inputs["battery_soc_percent"] < 100.0 and self._has_grid_fill_latch()
+                and self._published_grid_fill_end(now) is None
+                and self._battery_block_context(now)[0] is None):
+            # Without timing evidence of continuous charging, a new command
+            # would be a restart. Validate this refresh against the idle pause
+            # before publishing it, not only against the next snapshot.
+            self._hold_battery_idle_until(instant(now) + MIN_BATTERY_PAUSE)
         # Keep the economic look-ahead: later known tariffs are necessary to
         # assess a charge cycle's profitability. Only the first two cycles are
         # published as executable commands; the outlook is computed afterwards.
@@ -1332,6 +1340,21 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
         result.planned_battery_mode_schedule.append({"at": cutoff.isoformat(), "mode": "accu_uit"})
         self._battery_block_timing = next_battery_timing_state(
             result.planned_battery_mode_windows, now, self._battery_block_context(now))
+        # Stop evidence belongs to the published plan, even if the optimizer
+        # found no candidate and its trial state was discarded. Save it before
+        # the previous execution history is replaced by the new plan.
+        tick = instant(now)
+        if (self._has_grid_fill_latch()
+                and not any(battery_direction(w['mode'])
+                            and instant(w['start']) <= tick < instant(w['end'])
+                            for w in result.planned_battery_mode_windows)):
+            ended = self._published_grid_fill_end(now)
+            if ended is None:
+                # No trustworthy endpoint: start the idle countdown at the
+                # published stop instead of guessing how long it was off.
+                ended = tick
+            self._grid_fill_end = ended
+            self._hold_battery_idle_until(ended + MIN_BATTERY_PAUSE)
 
         # These complete series are presentation inputs only. They are attached
         # after all live decisions, summaries and persistent cycle state updates.
@@ -1355,18 +1378,6 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                 float(self._config.get(CONF_BATTERY_MAX_CHARGE_KW, DEFAULT_BATTERY_MAX_CHARGE_KW)),
                 float(self._config.get(CONF_BATTERY_MAX_DISCHARGE_KW, DEFAULT_BATTERY_MAX_DISCHARGE_KW)))
             self._battery_margin_state = {**margin_state, "actions": actions}
-            # The outgoing plan may end a live fill early. Retain its endpoint
-            # for the next update, not for reversing direction in this update.
-            tick = instant(now)
-            if (self._charge_session_started
-                    and getattr(self, '_battery_charge_source', None) == 'laden_van_net'
-                    and previous_margin
-                    and any(a['mode'] == 'laden_van_net'
-                            and max(instant(previous_margin['at']), instant(a['start'])) < tick <= instant(a['end'])
-                            for a in previous_margin.get('actions', ()))
-                    and not any(a['mode'].startswith('laden_')
-                                and instant(a['start']) <= tick < instant(a['end']) for a in actions)):
-                self._grid_fill_end = tick
         self._store_battery_cycle_state_snapshot(now)
         for key in ("planned_solar_charge_windows", "planned_grid_charge_windows"):
             setattr(result, key, [w for w in getattr(result, key)
@@ -2625,6 +2636,16 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
         except Exception:
             _LOGGER.exception("Battery optimization failed; no new battery commands")
             return None, 'optimizer_error'
+
+    def _has_grid_fill_latch(self):
+        return (getattr(self, '_charge_session_started', False)
+                and getattr(self, '_battery_charge_source', None) == 'laden_van_net')
+
+    def _hold_battery_idle_until(self, until):
+        timing = getattr(self, '_battery_block_timing', {})
+        previous = timing.get('wait_until')
+        self._battery_block_timing = {**timing, 'wait_until': (
+            max(instant(previous), until) if previous else until).isoformat()}
 
     def _published_grid_fill_end(self, now):
         previous = getattr(self, '_battery_margin_state', None)

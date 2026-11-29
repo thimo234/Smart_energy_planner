@@ -23,10 +23,10 @@ def scenario(count=16, demand_hours=12, charging=False, unknown_from=None):
     return rows
 
 
-def replay(c, slots, soc=100., reserve=70., now=NOW):
+def replay(c, slots, soc=100., reserve=70., now=NOW, max_charge=2.5):
     with patch('test_battery_energy_accounting.feedback_slots', return_value=(now, slots)):
         return replay_full_plan('2026_09_19_morning', now.isoformat(), soc=soc,
-            reserve=reserve, profit=.10, max_charge=2.5,
+            reserve=reserve, profit=.10, max_charge=max_charge,
             tax_deduction=.79, external_demand=[dict(start=s['start'].isoformat(),
                 end=s['end'].isoformat(), estimated_kwh=s['demand_kwh']) for s in slots],
             instance=c, isolated_cycles=True)[2]
@@ -99,6 +99,59 @@ class BoundCycleIntegrationTest(unittest.TestCase):
                         if expected == 'ontladen':
                             trace = energy_trace(NOW, slots, active, initial=soc/10, max_charge=2.5)
                             self.assertGreaterEqual(min(e for _, e, _ in trace), 7.-.005)
+
+    def test_idle_grid_fill_without_end_recovers_after_restart(self):
+        for step in (15, 60):
+            with self.subTest(step=step):
+                c = self.new(charging=True)
+                c._battery_charge_source = 'laden_van_net'
+                c._battery_cycle_discharge_floor_kwh = 0.
+                c._battery_margin_state = dict(
+                    at=(NOW-timedelta(hours=1)).isoformat(), energy=7.9,
+                    reserve=0., credit=0., lots=[[7.9, .05]], actions=[],
+                )
+                slots = []
+                for m in range(0, 12*60, step):
+                    hours = step/60
+                    slots.append(dict(start=NOW+timedelta(minutes=m),
+                        end=NOW+timedelta(minutes=m+step), hours=hours,
+                        import_price=.80, export_price=.01, price_known=True,
+                        solar_kwh=0., demand_kwh=hours, net_solar_kwh=-hours))
+                first = replay(c, slots, soc=99.)
+                self.assertFalse(first.planned_grid_charge_windows)
+                self.assertEqual(first.battery_strategy, 'accu_uit')
+                self.assertEqual(getattr(c, '_grid_fill_end', None), NOW)
+                c = self.restore_after_downtime(c, minutes=1)
+                now = NOW+timedelta(minutes=1)
+                still_low = replay(c, slots, soc=97.99, now=now)
+                self.assertFalse(any(w['mode'].startswith('ontladen')
+                                     for w in still_low.planned_battery_mode_windows))
+                self.assertEqual(c._grid_fill_end, NOW)
+                now += timedelta(minutes=1)
+                result = replay(c, slots, soc=99., now=now)
+                discharge = [w for w in result.planned_battery_mode_windows
+                             if w['mode'].startswith('ontladen')]
+                self.assertTrue(discharge, result.planned_battery_mode_windows)
+                self.assertGreaterEqual(datetime.fromisoformat(discharge[0]['start']),
+                                        NOW+timedelta(minutes=30))
+                self.assertFalse(c._charge_session_started)
+                trace = energy_trace(now, slots, result.planned_battery_mode_windows,
+                                     initial=9.9, max_charge=2.5)
+                self.assertGreaterEqual(min(e for _, e, _ in trace), 7.-.005)
+
+    def test_missing_end_enforces_pause_in_first_published_plan(self):
+        c = self.new(charging=True)
+        c._battery_charge_source = 'laden_van_net'
+        slots = [dict(start=NOW+timedelta(minutes=m), end=NOW+timedelta(minutes=m+15),
+                      hours=.25, import_price=.01 if 15 <= m < 75 else .80,
+                      export_price=.01, price_known=True, solar_kwh=0.,
+                      demand_kwh=.25 if m >= 75 else 0.,
+                      net_solar_kwh=-.25 if m >= 75 else 0.)
+                 for m in range(0, 11*60, 15)]
+        result = replay(c, slots, soc=99., max_charge=.10)
+        active = [w for w in result.planned_battery_mode_windows if w['mode'] != 'accu_uit']
+        self.assertTrue(all(datetime.fromisoformat(w['start']) >= NOW+timedelta(minutes=30)
+                            for w in active), active)
 
     def test_full_pipeline_new_fill_keeps_reserve_without_next_refill(self):
         c, slots = self.new(charging=True), scenario(charging=True)

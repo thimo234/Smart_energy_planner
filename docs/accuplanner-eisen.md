@@ -78,6 +78,11 @@ geverifieerd is. Lees ook de open punten onderaan.
   te gebruiken. De minimumwinst en de regels voor nieuwe laadblokken blijven
   gelden. Offline afgedekt in `test_battery_bound_cycle_integration` met
   uur- en kwartierprijzen; nog niet live gecontroleerd.
+- Onthoud het einde van een gestarte netlaadcyclus ook als de herberekening
+  geen geldig actief blok heeft en ‘accu uit’ publiceert. Ontbreekt de oude
+  eindtijd, gebruik dan het moment van het nieuwe uit-commando en tel daar
+  30 minuten rust vanaf. Bewaar eindtijd en rust over een herstart heen, zodat
+  een latere meting vanaf 98% opnieuw op winstgevend ontladen wordt getoetst.
 
 ## Huisontlading tussen reserve en minimum vóór een volledige zonnelaadfase
 
