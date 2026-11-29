@@ -222,6 +222,25 @@ assert.deepEqual(card.selectedPriceWindows().map(w => iso(w.start)), [highWindow
 card.setConfig({planner_entity:'sensor.planner'});
 const priceBars = [{start:horizonStart,end:hourBoundary,price:.2},{start:hourBoundary,end:horizonEnd,price:.4}];
 const chart = card.renderChart(priceBars,[],[],[],{attributes:{}},horizonStart,horizonEnd,new Date(+horizonStart-1),430);
+const units = [...chart.matchAll(/<text x="([\d.]+)" y="([\d.]+)" class="([^"]+)">(&euro;|kW)<\/text>/g)];
+assert.deepEqual(units.map(unit => unit[4]), ['&euro;', 'kW']);
+assert.equal(units[0][1], units[1][1], 'scale units share the same horizontal anchor');
+assert.equal(Number(units[1][2]) - Number(units[0][2]), 16, 'scale units have fixed vertical spacing');
+assert.doesNotMatch(units[0][3], /axis-kwh/);
+assert.match(units[1][3], /axis-kwh/);
+
+const cleanCard = new Card();
+cleanCard.setConfig({planner_entity:'sensor.planner', demand_entity:'sensor.missing_demand'});
+cleanCard.updateHtml = html => { cleanCard.innerHTML = html; };
+cleanCard.hass = {states:{'sensor.planner':{state:'accu_uit', attributes:{
+  battery_planner_engine:'v2', battery_planner_engine_reason:'no_battery_action',
+  estimated_battery_mode_windows:[{price_estimated:true}],
+}}}};
+assert.doesNotMatch(cleanCard.innerHTML, /Planner v2|Verbruiksvoorspelling niet beschikbaar|Na twee cycli|class="subtitle"/);
+assert.match(cleanCard.innerHTML, /class="title"/);
+assert.match(cleanCard.innerHTML, /class="legend"/);
+assert.match(cleanCard.innerHTML, /data-selected-time/);
+
 assert.deepEqual([...chart.matchAll(/class="price-bar [^"]*"/g)].map(([match]) => match.match(/price-window-(\w+)/)?.[1]), ['emphasized','muted']);
 assert.deepEqual([...chart.matchAll(/class="price-bar [^"]*"\s+style="fill:(#[0-9a-f]+)"/g)].map(m => m[1]), ['#00a84f','#db7481']);
 assert.equal(card.priceWindowFill('price-mid', 'emphasized'), '#f0a000');

@@ -123,15 +123,11 @@ class SmartEnergyPlannerCard extends HTMLElement {
     this.updateHtml(`
       <ha-card>
         <div class="card">
-          ${this.config.show_title === false ? "" : this.renderHeader(horizonStart, horizonEnd)}
-          ${this.forecastNotice(plannerState)}
-          ${this.plannerEngineNotice(plannerState)}
+          ${this.config.show_title === false ? "" : this.renderHeader()}
           ${this.renderSummary(priceWindows, demandPoints, solarPoints, now)}
           ${this.renderChart(priceWindows, demandPoints, solarPoints, modeBands, plannerState, horizonStart, horizonEnd, now, chartWidth)}
           ${this.renderModeTimeline(modeBands, plannerState, priceWindows, demandPoints, solarPoints, horizonStart, horizonEnd, now, chartWidth)}
           ${this.config.show_legend ? this.renderLegend() : ""}
-          ${plannerState?.attributes?.estimated_battery_mode_windows?.length
-            ? `<div class="legend">Na twee cycli: aparte vooruitblik; geen uitvoerbare opdrachten. ${plannerState.attributes.estimated_battery_mode_windows.some(w => w.price_estimated) ? 'Ontbrekende prijzen zijn geschat met het laatste bekende daggemiddelde.' : 'Met bekende prijzen en verwacht verbruik en zon.'}</div>` : ''}
         </div>
       </ha-card>
       ${this.renderStyles()}
@@ -156,13 +152,10 @@ class SmartEnergyPlannerCard extends HTMLElement {
     return `<div class="legend">Planner v2${Object.hasOwn(reasons, reason) ? ` · ${reasons[reason]}` : ''}</div>`;
   }
 
-  renderHeader(horizonStart, horizonEnd) {
+  renderHeader() {
     return `
       <div class="header">
-        <div>
-          <div class="title">${this.escape(this.config.title || "")}</div>
-          <div class="subtitle">${this.formatRange(horizonStart, horizonEnd)}</div>
-        </div>
+        <div class="title">${this.escape(this.config.title || "")}</div>
       </div>
     `;
   }
@@ -393,8 +386,8 @@ class SmartEnergyPlannerCard extends HTMLElement {
               <line x1="${x(tick)}" y1="${pad.top}" x2="${x(tick)}" y2="${height - pad.bottom}" class="grid vertical"></line>
               <text x="${x(tick)}" y="${height - 45}" class="axis label-center">${this.formatTime(tick)}</text>
             `).join("")}
-            <text x="${pad.left - 48}" y="${height - 20}" class="axis axis-muted label-right">&euro;</text>
-            <text x="${pad.left - 40}" y="${height - 20}" class="axis axis-muted">kW</text>
+            <text x="${pad.left - 48}" y="${height - 36}" class="axis axis-unit label-right">&euro;</text>
+            <text x="${pad.left - 48}" y="${height - 20}" class="axis axis-unit axis-kwh label-right">kW</text>
             ${displayPriceWindows.map((window) => {
               const xStart = x(window.start);
               const xEnd = x(window.end);
@@ -681,13 +674,6 @@ class SmartEnergyPlannerCard extends HTMLElement {
       }
     }
     return intervals.length ? Math.min(...intervals) : 60 * 60 * 1000;
-  }
-
-  forecastNotice(plannerState) {
-    const missing = [['demand_entity','Verbruiksvoorspelling','demand'], ['solar_forecast_entity','Zonneprognose','solar']]
-      .filter(([key, , kind]) => this.config?.[key] && !this.forecastRows(plannerState, kind).length)
-      .map(([key, label]) => `${label} niet beschikbaar: ${this.config[key]}`);
-    return missing.length ? `<div role="status" style="padding:8px;font-size:12px">${this.escape(missing.join(' · '))}</div>` : '';
   }
 
   forecastRows(plannerState, kind) {
@@ -1081,18 +1067,6 @@ class SmartEnergyPlannerCard extends HTMLElement {
     return "price-mid";
   }
 
-  formatRange(start, end) {
-    return `${this.formatDateTime(start)} - ${this.formatDateTime(end)}`;
-  }
-
-  formatDateTime(date) {
-    return new Intl.DateTimeFormat(undefined, {
-      weekday: "short",
-      hour: "2-digit",
-      minute: "2-digit",
-    }).format(date);
-  }
-
   formatTime(date) {
     return new Intl.DateTimeFormat(undefined, {
       hour: "2-digit",
@@ -1366,11 +1340,6 @@ class SmartEnergyPlannerCard extends HTMLElement {
           font-weight: 600;
           line-height: 1.25;
         }
-        .subtitle {
-          color: var(--secondary-text-color);
-          font-size: 10px;
-          margin-top: 2px;
-        }
         .summary {
           display: grid;
           gap: 4px;
@@ -1466,8 +1435,7 @@ class SmartEnergyPlannerCard extends HTMLElement {
           font-size: 12px;
           font-weight: 600;
         }
-        .axis-muted {
-          fill: var(--secondary-text-color);
+        .axis-unit {
           font-size: 11px;
           font-weight: 500;
         }
