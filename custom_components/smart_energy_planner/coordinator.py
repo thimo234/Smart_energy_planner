@@ -2521,6 +2521,8 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
         def recipe_of(variant):
             return variant[2] if len(variant) == 3 else (variant[0],)
 
+        solar_fallback = ('grid', frozenset(), ('grid', 'without_grid')) if target and night else None
+
         def candidates(recipe=None):
             if compare_grid_extension:
                 yield 'finish_partial_grid_fill', None
@@ -2533,8 +2535,22 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                 return
             # Prove the time-sensitive top-up before a reserve-only trial can
             # consume the search budget. Publication checks apply to both.
-            if target is not None and night:
-                yield 'night_topup', frozenset(s['start'] for s in night)
+            if target and night and (recipe is None or recipe[0] == 'night_topup'):
+                start, end, pv_energy = target
+                solar_slots = [s for s in plan['slots'] if instant(start) <= instant(s['start'])
+                               and instant(s['end']) <= instant(end)]
+                solar = next(self._full_solar_refill_blocks(
+                    solar_slots + [s for s in plan['slots'] if instant(s['start']) >= instant(end)],
+                    now, pv_energy, plan['max_charge_kw'], plan['battery_min_profit']), [])
+                if solar and instant(solar[-1]['end']) <= instant(end):
+                    amount = capacity - initial - pv_energy
+                    blocks = self._shortfall_grid_blocks(night, now, amount, plan['max_charge_kw'])
+                    for block in blocks:
+                        key = ('night_topup', instant(block['start']))
+                        if recipe is None or recipe == key:
+                            yield 'night_topup', (solar, block), key
+            if solar_fallback is not None and recipe in (None, recipe_of(solar_fallback)):
+                yield solar_fallback
             yield 'reserve_only', None
             if ((recipe is None or recipe[0] == 'contiguous_grid_refill')
                     and initial > reserve + .005 and not keep_full_boundary):
@@ -2546,7 +2562,8 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                 simulate(unrestricted)
             grid = next((row[2] for row in assessed if row[0] == unrestricted), [])
             if grid:
-                yield 'grid', frozenset(), ('grid', 'without_grid')
+                if solar_fallback is None:
+                    yield 'grid', frozenset(), ('grid', 'without_grid')
                 start = datetime.fromisoformat(grid[0]['start'])
                 yield ('grid', frozenset(s['start'] for s in plan['slots'] if s['start'] > start),
                        ('grid', 'skip_first'))
@@ -2618,6 +2635,10 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                 solar, purchased = [], extension
             elif kind == 'solar':
                 solar, purchased = value, []
+            elif kind == 'night_topup':
+                solar, block = value
+                purchased = [block]
+                trial._battery_cycle_discharge_floor_kwh = plan['no_charge_reserve_kwh']
             elif kind == 'reserve_only':
                 solar, purchased = [], []
                 if getattr(trial, '_battery_cycle_discharge_floor_kwh', None) != 0.0:
@@ -2709,6 +2730,7 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                                                'profit_outlook': assessed[-1][6]},
                 feedback=getattr(self, '_battery_plan_feedback', ()), topup_target=target,
                 manual_refresh=manual_refresh, cycle_from=cycle_from,
+                deadline_fallback=solar_fallback if not continuing else None,
                 held_plan=getattr(self, '_battery_held_plan', None), replay_incumbent=replay_incumbent)
             if selected is None:
                 if diagnostics:
@@ -2792,6 +2814,17 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
         for slot in night:
             block = self._contiguous_grid_extension(night, slot['start'], amount, max_charge)
             if block and instant(block[0]['end']) <= instant(morning):
+                options.append(block[0])
+        return sorted(options, key=lambda w: (w['price'], instant(w['start'])))[:2]
+
+    def _shortfall_grid_blocks(self, night, now, amount, max_charge):
+        """Rank a bounded set of contiguous purchases for the forecast PV shortfall."""
+        if amount / max_charge < .5:
+            return []
+        options = []
+        for slot in night:
+            block = self._contiguous_grid_extension(night, max(now, slot['start']), amount, max_charge)
+            if block:
                 options.append(block[0])
         return sorted(options, key=lambda w: (w['price'], instant(w['start'])))[:2]
 

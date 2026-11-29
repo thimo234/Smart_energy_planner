@@ -413,7 +413,8 @@ def evaluate_battery_plan(slots, windows, *, now, initial, capacity, max_charge,
 def optimize_battery_plan(*, candidates, simulate, settings, clock=monotonic,
                           cloudy_solar_factors=None, feedback=(), topup_target=None,
                           rejection_reasons=None, candidate_settings=None, manual_refresh=False,
-                          cycle_from=None, held_plan=None, replay_incumbent=None):
+                          cycle_from=None, held_plan=None, replay_incumbent=None,
+                          deadline_fallback=None):
     """Return the best validated candidate found within the search budget.
 
     Offline replay can supply a slot-aligned cloud scenario; the live caller
@@ -509,7 +510,7 @@ def optimize_battery_plan(*, candidates, simulate, settings, clock=monotonic,
             if assess(candidate, windows) is not None and command_key(windows, settings['now']) == current:
                 validated[current] = candidate
         deadline = clock() + max_seconds
-    best_has_commands = reserve_has_commands = False
+    best_has_commands = reserve_has_commands = fallback_tested = False
     incumbent_preference = 0
     timed_out = False
     candidates = iter(candidates)
@@ -520,6 +521,7 @@ def optimize_battery_plan(*, candidates, simulate, settings, clock=monotonic,
         candidate = next(candidates, None)
         if candidate is None:
             break
+        fallback_tested |= candidate is deadline_fallback
         windows = simulate(candidate)
         trial = assess(candidate, windows)
         if trial is not None:
@@ -570,6 +572,12 @@ def optimize_battery_plan(*, candidates, simulate, settings, clock=monotonic,
                 return validated[key], 'manual_plan_selected' if key == held else 'approved_plan'
     if preferred_topup is not None:
         return preferred_topup[1], 'time_budget' if timed_out else 'night_topup_with_solar'
+    if (timed_out and deadline_fallback is not None and not fallback_tested
+            and not best_has_commands and not reserve_has_commands):
+        # Allow one solar-only safety trial, never another speculative purchase.
+        windows = simulate(deadline_fallback)
+        if windows and any(w['mode'] == SOLAR for w in windows) and assess(deadline_fallback, windows) is not None:
+            return deadline_fallback, 'time_budget'
     if best is None:
         best, best_has_commands = reserve_only, reserve_has_commands
     if best is not None:

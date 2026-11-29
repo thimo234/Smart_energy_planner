@@ -487,8 +487,10 @@ class OptimizerIntegrationTest(unittest.TestCase):
                         end=(now + timedelta(hours=i + 1)).isoformat())
 
         values = [.35, .10, .10] + [.35] * 11 + [.85] * 5 + [.35] * 5
-        for profitable, tight_budget in ((True, False), (False, False), (True, True)):
-            with self.subTest(profitable=profitable, tight_budget=tight_budget):
+        for profitable, tight_budget, discharging in (
+                (True, False, False), (False, False, False), (True, True, False),
+                (True, False, True), (True, True, True)):
+            with self.subTest(profitable=profitable, tight_budget=tight_budget, discharging=discharging):
                 data = dict(
                     upcoming_energy_price_windows=[dict(point(i), price=v if profitable else .35, price_known=True)
                                                    for i, v in enumerate(values)],
@@ -509,17 +511,32 @@ class OptimizerIntegrationTest(unittest.TestCase):
                     return optimizer(**kwargs)
 
                 with patch.dict(namespace, optimize_battery_plan=search):
+                    instance = coordinator()
+                    instance._charge_session_started = False
+                    instance._discharge_session_started = discharging
                     _, slots, result = replay_full_plan(timestamp=now.isoformat(), fixture_data=data,
-                        soc=30., discharging=True, reserve=20., isolated_cycles=True, snapshot_exports=True)
-                if profitable:
+                        soc=30., instance=instance, reserve=20., isolated_cycles=True, snapshot_exports=True)
+                if profitable and not discharging:
                     # A fully checked top-up remains executable when the
                     # live search budget expires before all trials finish.
                     self.assertIn(result.battery_planner_engine_reason, ('night_topup_with_solar', 'time_budget'))
-                    self.assertTrue(result.planned_grid_charge_windows)
-                    self.assertTrue(assert_executable_plan(self, slots, result.planned_battery_mode_windows,
-                                                           initial=3., reserve=2.)['saw_full'])
+                    grid, = result.planned_grid_charge_windows
+                    self.assertEqual(datetime.fromisoformat(grid['start']), now + timedelta(hours=1))
+                    self.assertEqual(datetime.fromisoformat(grid['end']), now + timedelta(hours=2))
+                    self.assertTrue(result.planned_solar_charge_windows)
+                    trace = assert_executable_plan(self, slots, result.planned_battery_mode_windows,
+                                                   initial=3., reserve=2.)
+                    self.assertTrue(trace['saw_full'])
+                    self.assertAlmostEqual(trace['bought'] - trace['pv_basis_kwh'], 3., delta=.005)
                 else:
+                    # An unfinished discharge may rule out a new grid refill,
+                    # but should not rule out a valid PV-only alternative.
                     self.assertFalse(result.planned_grid_charge_windows)
+                    self.assertTrue(result.planned_solar_charge_windows)
+                    self.assertFalse(any(w['mode'] == 'laden_van_net'
+                                         for w in result.planned_battery_mode_windows))
+                    if tight_budget:
+                        self.assertEqual(result.battery_planner_engine_reason, 'time_budget')
 
     def test_next_plan_is_published_and_can_be_approved(self):
         args = solar_scenario()

@@ -50,6 +50,12 @@
   blok de accu volledig vult en het daaropvolgende prijs- en verbruiksprofiel
   de inkoop volgens de bestaande winst- en voorraadregels rechtvaardigt.
   De volgende ontlaadfase blijft een vooruitblik tot de nieuwe cyclus begint.
+- Voor nachtelijk netladen gevolgd door zonneladen probeert v2 eerst een kort,
+  aaneengesloten netlaadblok dat alleen het verwachte tekort aanvult. Het plan
+  moet aantoonbaar vol raken vóór ontladen en de bestaande reserve- en winsttoets
+  halen. Als de rekentijd opraakt zonder geldig actief plan, mag v2 nog één
+  zonnevariant zonder netinkoop proberen. Ook die variant moet alle gewone
+  uitvoeringscontroles doorstaan.
 - Per zoekronde probeert v2 normaal maximaal 12 kandidaten met een budget van
   250 ms. Bij `Volgend plan` of het opnieuw zoeken naar een geselecteerd of
   goedgekeurd plan geldt maximaal 24 kandidaten en 500 ms per zoekronde.
