@@ -67,6 +67,18 @@ geverifieerd is. Lees ook de open punten onderaan.
 - Offline afgedekt in `test_battery_block_timing`, inclusief herberekening op
   de overgang en een lopende laadcyclus met uur- en kwartierprijzen.
 
+## Ontladen na een bijna voltooid netlaadblok
+
+- Na afloop van een daadwerkelijk gestart netlaadblok mag v2 ontladen als
+  de gemeten SOC hooguit 2 procentpunt onder het volle doel ligt (vanaf 98%
+  bij het huidige doel van 100%). Een nog lopend blok of een groter tekort
+  geeft deze uitzondering niet.
+- Vergelijk ontladen zonder verdere inkoop met een aaneengesloten verlenging
+  tot vol. Een gedeeltelijke cyclus geeft geen toestemming om de accureserve
+  te gebruiken. De minimumwinst en de regels voor nieuwe laadblokken blijven
+  gelden. Offline afgedekt in `test_battery_bound_cycle_integration` met
+  uur- en kwartierprijzen; nog niet live gecontroleerd.
+
 ## Huisontlading tussen reserve en minimum vóór een volledige zonnelaadfase
 
 - Tussen de ingestelde hogere reserve (nu 60%) en het fysieke planningsminimum

@@ -215,6 +215,8 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
 
         self._charge_session_started = bool(cycle_state.get("charge_session_started", False))
         self._battery_charge_source = cycle_state.get("charge_source")
+        grid_fill_end = cycle_state.get("grid_fill_end")
+        self._grid_fill_end = dt_util.parse_datetime(grid_fill_end) if isinstance(grid_fill_end, str) else None
         self._discharge_session_started = bool(cycle_state.get("discharge_session_started", False))
         if self._charge_session_started and self._discharge_session_started:
             self._discharge_session_started = False
@@ -261,9 +263,11 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
             self.planner_entry.entry_id,
             {},
         )
+        grid_fill_end = getattr(self, "_grid_fill_end", None)
         runtime_state[_BATTERY_CYCLE_STATE_KEY] = {
             "charge_session_started": bool(getattr(self, "_charge_session_started", False)),
             "charge_source": getattr(self, "_battery_charge_source", None),
+            "grid_fill_end": grid_fill_end.isoformat() if grid_fill_end is not None else None,
             "discharge_session_started": bool(getattr(self, "_discharge_session_started", False)),
             "initialized": bool(getattr(self, "_battery_cycle_state_initialized", False)),
             "discharge_floor_kwh": getattr(self, "_battery_cycle_discharge_floor_kwh", None),
@@ -1346,10 +1350,23 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
         )
         margin_state = getattr(self, "_battery_margin_state", None)
         if margin_state is not None:
-            self._battery_margin_state = {**margin_state, "actions": execution_actions(
+            actions = execution_actions(
                 result.planned_battery_mode_windows, slots,
                 float(self._config.get(CONF_BATTERY_MAX_CHARGE_KW, DEFAULT_BATTERY_MAX_CHARGE_KW)),
-                float(self._config.get(CONF_BATTERY_MAX_DISCHARGE_KW, DEFAULT_BATTERY_MAX_DISCHARGE_KW)))}
+                float(self._config.get(CONF_BATTERY_MAX_DISCHARGE_KW, DEFAULT_BATTERY_MAX_DISCHARGE_KW)))
+            self._battery_margin_state = {**margin_state, "actions": actions}
+            # The outgoing plan may end a live fill early. Retain its endpoint
+            # for the next update, not for reversing direction in this update.
+            tick = instant(now)
+            if (self._charge_session_started
+                    and getattr(self, '_battery_charge_source', None) == 'laden_van_net'
+                    and previous_margin
+                    and any(a['mode'] == 'laden_van_net'
+                            and max(instant(previous_margin['at']), instant(a['start'])) < tick <= instant(a['end'])
+                            for a in previous_margin.get('actions', ()))
+                    and not any(a['mode'].startswith('laden_')
+                                and instant(a['start']) <= tick < instant(a['end']) for a in actions)):
+                self._grid_fill_end = tick
         self._store_battery_cycle_state_snapshot(now)
         for key in ("planned_solar_charge_windows", "planned_grid_charge_windows"):
             setattr(result, key, [w for w in getattr(result, key)
@@ -2295,6 +2312,7 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
         return best_block
 
     def _note_battery_charge_source(self, mode):
+        self._grid_fill_end = None
         # A solar tail cannot complete an unfinished mixed/grid charge phase.
         if (mode == "laden_van_net" or not (
             self._charge_session_started
@@ -2443,6 +2461,16 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
         was_charging = getattr(self, '_charge_session_started', False)
         self._release_solar_charge_hold(plan['no_charge_reserve_kwh'])
         continuing = getattr(self, '_charge_session_started', False)
+        now = plan['now']
+        self._grid_fill_end = (self._published_grid_fill_end(now) if continuing
+            and getattr(self, '_battery_charge_source', None) == 'laden_van_net' else None)
+        # The physical full target is 100%. This exception is measured in
+        # SOC percentage points and must not change the normal full-SOC check.
+        compare_grid_extension = (
+            continuing and 98. <= plan['battery_soc_percent'] < 100.
+            and initial < capacity - .005
+            and self._grid_fill_end is not None
+        )
         if was_charging and not continuing and initial < capacity - .005:
             self._battery_cycle_discharge_floor_kwh = plan['no_charge_reserve_kwh']
         # Do not restart a released, reserve-bound PV fill on residual sunlight
@@ -2462,6 +2490,11 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
         target, night = night_topup_target(plan['slots'], plan['now'], initial, capacity, plan['max_charge_kw'])
 
         def candidates():
+            if compare_grid_extension:
+                yield 'finish_partial_grid_fill', None
+                if instant(self._grid_fill_end) == instant(now):
+                    yield 'economic_grid_extension', None
+                return
             if continuing:
                 # A measured commitment cannot be replaced by a new cycle.
                 yield 'continuation', None
@@ -2503,7 +2536,23 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                 trial._battery_solar_reserve_relaxation = False
                 trial._battery_cycle_discharge_floor_kwh = plan['no_charge_reserve_kwh']
             trial._full_arbitrage_intervals = []
-            if kind == 'solar':
+            if kind == 'finish_partial_grid_fill':
+                # Releasing direction is not completion at full SOC and must
+                # not inherit a previous refill's permission to use reserve.
+                trial._charge_session_started = False
+                trial._discharge_session_started = True
+                trial._battery_charge_source = None
+                trial._grid_fill_end = None
+                trial._battery_cycle_discharge_floor_kwh = plan['no_charge_reserve_kwh']
+                solar, purchased = [], []
+            elif kind == 'economic_grid_extension':
+                extension = self._contiguous_grid_extension(
+                    plan['slots'], now, capacity - initial, plan['max_charge_kw'])
+                if not extension:
+                    return None
+                trial._battery_cycle_discharge_floor_kwh = plan['no_charge_reserve_kwh']
+                solar, purchased = [], extension
+            elif kind == 'solar':
                 solar, purchased = value, []
             elif kind == 'reserve_only':
                 solar, purchased = [], []
@@ -2541,6 +2590,10 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                 windows = trial._build_mode_windows_from_hourly_plan(
                     **plan, planned_solar_charge_windows=[], planned_grid_charge_windows=[])[0]
             executable = self._executable_battery_windows(windows, plan['now'])
+            if kind == 'economic_grid_extension' and not any(
+                    w['mode'] == 'laden_van_net' and instant(w['start']) == instant(now)
+                    for w in executable):
+                return None
             refill_backed = bool(solar or purchased) and trial._battery_cycle_discharge_floor_kwh == 0.
             assessed.append((variant, solar, purchased, admitted, executable, refill_backed, windows))
             return executable
@@ -2565,13 +2618,56 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
             # Commit only selected source permissions, never speculative future SOC.
             for attr in ('_full_arbitrage_intervals', '_battery_cycle_discharge_floor_kwh',
                          '_battery_solar_reserve_relaxation', '_charge_session_started',
-                         '_discharge_session_started'):
+                         '_discharge_session_started', '_battery_charge_source', '_grid_fill_end'):
                 if hasattr(admitted, attr):
                     setattr(self, attr, getattr(admitted, attr))
             return (solar, purchased, executable), 'active_charge' if continuing and reason == 'battery_cost_and_cloud_risk' else reason
         except Exception:
             _LOGGER.exception("Battery optimization failed; no new battery commands")
             return None, 'optimizer_error'
+
+    def _published_grid_fill_end(self, now):
+        previous = getattr(self, '_battery_margin_state', None)
+        saved_end = getattr(self, '_grid_fill_end', None)
+        now = instant(now)
+        if saved_end is not None and instant(saved_end) > now:
+            saved_end = None
+        if not previous:
+            return saved_end
+        at = instant(previous['at'])
+        actions = previous.get('actions', ())
+        if any(a['mode'].startswith('laden_') and instant(a['start']) <= now < instant(a['end'])
+               for a in actions):
+            return None
+        elapsed = (a for a in actions if a['mode'].startswith(('laden_', 'ontladen'))
+                   and max(at, instant(a['start'])) < min(now, instant(a['end'])))
+        last = max(elapsed, key=lambda a: instant(a['start']), default=None)
+        if last is None:
+            return saved_end
+        return instant(last['end']) if last['mode'] == 'laden_van_net' else None
+
+    @staticmethod
+    def _contiguous_grid_extension(slots, now, remaining, max_charge):
+        """Only the uninterrupted, known-price fill from now is an extension."""
+        if remaining <= 0 or max_charge <= 0:
+            return []
+        end = now + timedelta(hours=remaining / max_charge)
+        cursor = now
+        cost = 0.
+        for slot in slots:
+            if slot['end'] <= cursor:
+                continue
+            if slot['start'] > cursor or not slot.get('price_known', True):
+                break
+            until = min(end, slot['end'])
+            hours = (until - cursor).total_seconds() / 3600.
+            solar = min(max_charge, chargeable_solar_kwh(slot) / float(slot['hours']))
+            cost += hours * (solar * slot['export_price'] + (max_charge - solar) * slot['import_price'])
+            cursor = until
+            if cursor == end:
+                return [dict(start=now.isoformat(), end=end.isoformat(), charge_kwh=remaining,
+                             usable_hours=remaining / max_charge, price=cost / remaining)]
+        return []
 
     def _full_solar_refill_blocks(self, slots, now, capacity_kwh, max_charge_kw, min_profit):
         """Yield full, contiguous PV refills in chronological start order."""

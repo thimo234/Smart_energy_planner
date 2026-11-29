@@ -40,6 +40,66 @@ class BoundCycleIntegrationTest(unittest.TestCase):
         c._battery_cycle_discharge_floor_kwh = None
         return c
 
+    def test_ended_grid_fill_compares_discharge_with_profitable_extension(self):
+        for step in (15, 60):
+            for soc, tariff, ended, split, expected in (
+                (98., .78, True, False, 'ontladen'),
+                (98., .02, True, False, 'laden_van_net'),
+                (97.99, .78, True, False, None),
+                (98., .78, False, False, None),
+                (98., .78, False, True, None),
+            ):
+                with self.subTest(step=step, soc=soc, tariff=tariff, ended=ended, split=split):
+                    c = self.new(charging=True)
+                    c._battery_charge_source = 'laden_van_net'
+                    start = (NOW-timedelta(hours=1)).isoformat()
+                    end = (NOW if ended else NOW+timedelta(minutes=15)).isoformat()
+                    window = dict(start=start, end=end, mode='laden_van_net')
+                    c._battery_block_timing = dict(windows=[window])
+                    c._battery_margin_state = dict(
+                        at=start, energy=6.5,
+                        reserve=0., credit=0., lots=[[6.5, .05]],
+                        actions=[dict(window, solar_kw=0., grid_kw=2.5, import_price=.05)],
+                    )
+                    if split:
+                        action = c._battery_margin_state['actions'][0]
+                        c._battery_margin_state['actions'] = [dict(action, end=NOW.isoformat()),
+                                                              dict(action, start=NOW.isoformat())]
+                    slots = []
+                    for m in range(0, 11*60, step):
+                        hours = step/60
+                        demand = hours if m >= 60 else 0.
+                        slots.append(dict(start=NOW+timedelta(minutes=m),
+                            end=NOW+timedelta(minutes=m+step), hours=hours,
+                            import_price=tariff if m < 60 else .80, export_price=.01,
+                            price_known=True, solar_kwh=0., demand_kwh=demand, net_solar_kwh=-demand))
+                    result = replay(c, slots, soc=soc)
+                    active = [w for w in result.planned_battery_mode_windows
+                              if w['mode'] != 'accu_uit' and not w.get('standby')]
+                    if expected is None:
+                        self.assertFalse(any(w['mode'].startswith('ontladen') for w in active), active)
+                        if ended:
+                            restored = self.restore_after_downtime(c, minutes=1)
+                            for instance in (c, restored):
+                                later = replay(instance, slots, soc=98., now=NOW+timedelta(minutes=1))
+                                self.assertTrue(any(w['mode'].startswith('ontladen')
+                                                    for w in later.planned_battery_mode_windows),
+                                                later.planned_battery_mode_windows)
+                        else:
+                            later = replay(c, slots, soc=98., now=NOW+timedelta(minutes=31))
+                            discharge = [w for w in later.planned_battery_mode_windows
+                                         if w['mode'].startswith('ontladen')]
+                            self.assertTrue(discharge, later.planned_battery_mode_windows)
+                            self.assertGreaterEqual(datetime.fromisoformat(discharge[0]['start']),
+                                                    NOW+timedelta(minutes=30))
+                    else:
+                        self.assertTrue(active and active[0]['mode'].startswith(expected), active)
+                        self.assertTrue(any(w['mode'].startswith('ontladen') for w in active), active)
+                        self.assertEqual(c._charge_session_started, expected == 'laden_van_net')
+                        if expected == 'ontladen':
+                            trace = energy_trace(NOW, slots, active, initial=soc/10, max_charge=2.5)
+                            self.assertGreaterEqual(min(e for _, e, _ in trace), 7.-.005)
+
     def test_full_pipeline_new_fill_keeps_reserve_without_next_refill(self):
         c, slots = self.new(charging=True), scenario(charging=True)
         result = replay(c, slots, soc=20.)
