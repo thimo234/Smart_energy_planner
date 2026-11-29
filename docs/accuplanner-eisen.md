@@ -55,6 +55,18 @@ De eisen hieronder komen uit het gesprek met de gebruiker. Ze beschrijven het
 gewenste gedrag; ze zijn geen verklaring dat alles al geïmplementeerd of live
 geverifieerd is. Lees ook de open punten onderaan.
 
+## Minimumduur van laad-, ontlaad- en uitblokken
+
+- Een nieuw laad- of ontlaadblok duurt minstens 30 minuten. Bij een
+  herberekening telt de verstreken tijd van een lopend blok mee.
+- Laden en ontladen mogen direct in elkaar overgaan, in beide richtingen.
+  Schrap of verkort een geldig ontlaadblok niet vanwege een fictieve pauze
+  na laden. Zodra de accu wel uit gaat, mag het volgende actieve blok pas
+  na minstens 30 minuten uit starten. Het resterende blok moet nog steeds
+  lang genoeg zijn en voldoen aan de bestaande energie- en winstregels.
+- Offline afgedekt in `test_battery_block_timing`, inclusief herberekening op
+  de overgang en een lopende laadcyclus met uur- en kwartierprijzen.
+
 ## Huisontlading tussen reserve en minimum vóór een volledige zonnelaadfase
 
 - Tussen de ingestelde hogere reserve (nu 60%) en het fysieke planningsminimum

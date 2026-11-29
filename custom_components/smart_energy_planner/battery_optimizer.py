@@ -73,16 +73,19 @@ def _battery_blocks(windows):
 
 
 def battery_timing_context(previous, now, wait_until=None):
-    """Recover the most recent running block and/or outstanding cooldown."""
+    """Recover the active block at the boundary, or a real idle cooldown."""
     now = instant(now)
     wait_until = instant(wait_until) if wait_until else now
+    last_end = None
     for block in _battery_blocks(previous):
         start, end = instant(block[0]['start']), instant(block[-1]['end'])
         if start >= now:
             break
-        if end > now:
+        if end >= now:
             return (battery_direction(block[0]['mode']), start, end), wait_until
-        wait_until = max(wait_until, end + MIN_BATTERY_PAUSE)
+        last_end = end
+    if last_end is not None:
+        wait_until = max(wait_until, last_end + MIN_BATTERY_PAUSE)
     return None, wait_until
 
 
@@ -90,6 +93,7 @@ def enforce_battery_block_timing(windows, *, now, context, completing_grid_fill=
     """Only remove command time; the optimizer replays the retained commands."""
     running, available_at = context
     current = instant(now)
+    last_active_end = current if running else None
     kept = []
     for block in _battery_blocks(windows):
         start, end = max(current, instant(block[0]['start'])), instant(block[-1]['end'])
@@ -99,11 +103,16 @@ def enforce_battery_block_timing(windows, *, now, context, completing_grid_fill=
         if running is not None and continuing:
             # A validated continuation may need more time than the old SOC
             # forecast allowed. Other short tails retain the original cap.
-            if end - start < MIN_BATTERY_BLOCK and not (completing_grid_fill and block[0]['mode'] == GRID):
+            if (running[2] > current and end - start < MIN_BATTERY_BLOCK
+                    and not (completing_grid_fill and block[0]['mode'] == GRID)):
                 end = min(end, running[2])
             elapsed = current - running[1]
         else:
-            start = max(start, available_at, current + MIN_BATTERY_PAUSE if running else current)
+            # A direction change can touch the preceding block. Once a real
+            # idle gap opens, enforce its minimum duration before restarting.
+            if last_active_end is not None and start > last_active_end:
+                start = max(start, last_active_end + MIN_BATTERY_PAUSE)
+            start = max(start, available_at)
         if end <= start or end - start + elapsed < MIN_BATTERY_BLOCK:
             continue
         for window in block:
@@ -111,7 +120,7 @@ def enforce_battery_block_timing(windows, *, now, context, completing_grid_fill=
             finish = min(end, instant(window['end']))
             if begin < finish:
                 kept.append(_battery_slice(window, begin, finish, now.tzinfo))
-        available_at = end + MIN_BATTERY_PAUSE
+        last_active_end = end
         running = None
 
     # Return explicit idle intervals so the scheduler cannot hold a preceding
@@ -157,7 +166,7 @@ def next_battery_timing_state(windows, now, context):
         active = previous[0] if previous and instant(previous[0]['start']) == instant(now) else None
         if active and battery_direction(active['mode']) == running[0]:
             previous[0] = {**active, 'start': running[1].isoformat()}
-        else:
+        elif not active:
             wait_until = max(wait_until, instant(now) + MIN_BATTERY_PAUSE)
     return {'windows': previous, 'wait_until': wait_until.isoformat()}
 

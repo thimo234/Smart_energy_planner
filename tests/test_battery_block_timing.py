@@ -1,4 +1,5 @@
 """Minimum time between executable battery commands, not between tariffs."""
+from copy import copy
 from datetime import datetime, timedelta, timezone
 import json
 import unittest
@@ -38,9 +39,9 @@ class BatteryBlockTimingTest(unittest.TestCase):
                     self.window(60, 75, HOME), self.window(75, 90, EXPORT)]
         self.assertEqual(self.active(commands), commands)
 
-    def test_half_hour_rest_even_between_directions_and_same_direction_restarts(self):
+    def test_half_hour_rest_after_entering_idle(self):
         for first in (GRID, HOME):
-            for next_start in ((60, 75, 90) if first == GRID else (75, 90)):
+            for next_start in (75, 90):
                 with self.subTest(first=first, next_start=next_start):
                     kept = self.active([self.window(0, 60, first), self.window(next_start, 120, HOME)])
                     self.assertEqual(kept[0], self.window(0, 60, first))
@@ -48,6 +49,33 @@ class BatteryBlockTimingTest(unittest.TestCase):
                     self.assertEqual(kept[1]['end'], self.window(90, 120, HOME)['end'])
         self.assertEqual(self.active([self.window(0, 60, HOME), self.window(75, 105, GRID)]),
                          [self.window(0, 60, HOME)])
+
+    def test_direct_switch_keeps_both_half_hour_blocks(self):
+        for first, second in ((GRID, HOME), (HOME, GRID)):
+            with self.subTest(first=first, second=second):
+                commands = [self.window(0, 30, first), self.window(30, 60, second)]
+                self.assertEqual(self.active(commands), commands)
+                self.assertEqual(self.active([self.window(0, 30, first),
+                                              self.window(30, 45, second)]), commands[:1])
+
+    def test_exact_end_allows_direct_switch_and_preserves_new_block_on_refresh(self):
+        previous = [self.window(-60, 0, GRID)]
+        context = battery_timing_context(previous, self.now)
+        discharge = self.window(0, 30, HOME)
+        windows = enforce_battery_block_timing([discharge], now=self.now, context=context)
+        self.assertEqual(windows, [discharge])
+        state = json.loads(json.dumps(next_battery_timing_state(windows, self.now, context)))
+        after = self.now + timedelta(minutes=10)
+        context = battery_timing_context(state['windows'], after, state['wait_until'])
+        remaining = self.window(10, 30, HOME)
+        self.assertEqual(enforce_battery_block_timing([remaining], now=after, context=context),
+                         [remaining])
+
+    def test_direct_switch_does_not_leave_a_stale_cooldown(self):
+        previous = [self.window(-60, 10, GRID)]
+        context = battery_timing_context(previous, self.now)
+        state = next_battery_timing_state([self.window(0, 30, HOME)], self.now, context)
+        self.assertEqual(state['wait_until'], self.now.isoformat())
 
     def test_new_short_partial_hour_is_not_a_running_block(self):
         self.assertEqual(self.active([self.window(0, 20, HOME)]), [])
@@ -57,7 +85,8 @@ class BatteryBlockTimingTest(unittest.TestCase):
         self.assertEqual(self.active([self.window(0, 20, EXPORT)], previous=previous),
                          [self.window(0, 20, EXPORT)])
         self.assertEqual(self.active([self.window(1, 20, HOME)], previous=previous), [])
-        self.assertEqual(self.active([self.window(0, 30, SOLAR)], previous=previous), [])
+        switch = self.window(0, 30, SOLAR)
+        self.assertEqual(self.active([switch], previous=previous), [switch])
         self.assertEqual(self.active([tail], previous=[self.window(0, 60, HOME)]), [])
 
     def test_running_tail_not_extended_by_short_candidate(self):
@@ -104,16 +133,19 @@ class BatteryBlockTimingTest(unittest.TestCase):
                 self.assertEqual(enforce_battery_block_timing(result.planned_battery_mode_windows,
                     now=NOW, context=battery_timing_context([], NOW)), result.planned_battery_mode_windows)
 
-                # The measured SOC trails the old forecast with six minutes left.
-                # 0.9 kWh at 2.5 kW needs over 21 minutes, still a continuation.
+                # With six minutes left in the old forecast, the measured SOC
+                # requires either a short extension or charging until discharge.
                 now = NOW + timedelta(hours=3, minutes=6)
-                refreshed = replay(c, slots, soc=91., now=now)
-                active = [w for w in refreshed.planned_battery_mode_windows if w['mode'] != IDLE]
-                self.assertEqual([w['mode'] for w in active], [GRID, HOME])
-                self.assertEqual(datetime.fromisoformat(str(active[0]['start'])), now)
-                new_end = datetime.fromisoformat(str(active[0]['end']))
-                self.assertGreater(new_end, datetime.fromisoformat(str(result.planned_battery_mode_windows[0]['end'])))
-                self.assertAlmostEqual((new_end - now).total_seconds() * 2.5 / 3600, .9, places=3)
-                self.assertEqual(active[1]['start'], result.planned_battery_mode_windows[-1]['start'])
-                self.assertGreaterEqual(datetime.fromisoformat(str(active[1]['start'])) - new_end,
-                                        timedelta(minutes=30))
+                for soc, missing_kwh, idle in ((91., .9, timedelta(minutes=32, seconds=24)),
+                                               (77.5, 2.25, timedelta())):
+                    with self.subTest(soc=soc):
+                        refreshed = replay(copy(c), slots, soc=soc, now=now)
+                        active = [w for w in refreshed.planned_battery_mode_windows if w['mode'] != IDLE]
+                        self.assertEqual([w['mode'] for w in active], [GRID, HOME])
+                        self.assertEqual(datetime.fromisoformat(str(active[0]['start'])), now)
+                        new_end = datetime.fromisoformat(str(active[0]['end']))
+                        old_end = datetime.fromisoformat(str(result.planned_battery_mode_windows[0]['end']))
+                        self.assertGreater(new_end, old_end)
+                        self.assertAlmostEqual((new_end - now).total_seconds() * 2.5 / 3600, missing_kwh, places=3)
+                        self.assertEqual(active[1]['start'], result.planned_battery_mode_windows[-1]['start'])
+                        self.assertEqual(datetime.fromisoformat(str(active[1]['start'])) - new_end, idle)
