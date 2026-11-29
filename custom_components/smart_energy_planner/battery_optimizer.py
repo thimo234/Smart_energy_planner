@@ -86,7 +86,7 @@ def battery_timing_context(previous, now, wait_until=None):
     return None, wait_until
 
 
-def enforce_battery_block_timing(windows, *, now, context):
+def enforce_battery_block_timing(windows, *, now, context, completing_grid_fill=False):
     """Only remove command time; the optimizer replays the retained commands."""
     running, available_at = context
     current = instant(now)
@@ -97,8 +97,9 @@ def enforce_battery_block_timing(windows, *, now, context):
                       and running[0] == battery_direction(block[0]['mode']))
         elapsed = timedelta()
         if running is not None and continuing:
-            # Don't extend a short tail solely because a prior block ran.
-            if end - start < MIN_BATTERY_BLOCK:
+            # A validated continuation may need more time than the old SOC
+            # forecast allowed. Other short tails retain the original cap.
+            if end - start < MIN_BATTERY_BLOCK and not (completing_grid_fill and block[0]['mode'] == GRID):
                 end = min(end, running[2])
             elapsed = current - running[1]
         else:

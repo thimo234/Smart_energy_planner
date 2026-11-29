@@ -4005,6 +4005,8 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
             discharge_session_started = False
             self._discharge_session_started = False
         initial_phase = charge_session_started, discharge_session_started
+        completing_grid_fill = (charge_session_started and not battery_is_full
+                                and getattr(self, '_battery_charge_source', None) == 'laden_van_net')
         charge_phase_clusters, active_charge_phase_mode = self._resolve_charge_phase_bounds(
             charge_windows=charge_windows,
             now=now,
@@ -4917,6 +4919,7 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
         complete_modes = enforce_battery_block_timing(
             self._complete_battery_mode_windows(hourly_modes, slots, now),
             now=now, context=self._battery_block_context(now),
+            completing_grid_fill=completing_grid_fill,
         )
         executable_mode = _mode_at_time(complete_modes, now) or 'accu_uit'
         if executable_mode != current_mode:

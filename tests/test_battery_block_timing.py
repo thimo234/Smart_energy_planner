@@ -103,3 +103,17 @@ class BatteryBlockTimingTest(unittest.TestCase):
                 self.assertTrue(any(w['mode'] == HOME for w in active))
                 self.assertEqual(enforce_battery_block_timing(result.planned_battery_mode_windows,
                     now=NOW, context=battery_timing_context([], NOW)), result.planned_battery_mode_windows)
+
+                # The measured SOC trails the old forecast with six minutes left.
+                # 0.9 kWh at 2.5 kW needs over 21 minutes, still a continuation.
+                now = NOW + timedelta(hours=3, minutes=6)
+                refreshed = replay(c, slots, soc=91., now=now)
+                active = [w for w in refreshed.planned_battery_mode_windows if w['mode'] != IDLE]
+                self.assertEqual([w['mode'] for w in active], [GRID, HOME])
+                self.assertEqual(datetime.fromisoformat(str(active[0]['start'])), now)
+                new_end = datetime.fromisoformat(str(active[0]['end']))
+                self.assertGreater(new_end, datetime.fromisoformat(str(result.planned_battery_mode_windows[0]['end'])))
+                self.assertAlmostEqual((new_end - now).total_seconds() * 2.5 / 3600, .9, places=3)
+                self.assertEqual(active[1]['start'], result.planned_battery_mode_windows[-1]['start'])
+                self.assertGreaterEqual(datetime.fromisoformat(str(active[1]['start'])) - new_end,
+                                        timedelta(minutes=30))
