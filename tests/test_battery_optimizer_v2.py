@@ -1,7 +1,9 @@
 """V2 scores executable command windows, not proposed energy."""
+from copy import copy
 from datetime import datetime, timedelta
 import json
 from pathlib import Path
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 from typing import Any
@@ -160,6 +162,73 @@ class OptimizerScoreTest(unittest.TestCase):
             settings=dict(slots=self.slots, now=self.now, initial=0., capacity=2.,
                           max_charge=2., max_discharge=2.))
         self.assertEqual(result, (None, 'no_valid_plan'))
+
+    def test_profitable_overnight_partial_refill_requires_full_use_and_same_end_stock(self):
+        self.slots = [self.slot(6, solar=0, demand=1.5, tariff=.40),
+                      self.slot(14, solar=0, demand=0, tariff=.34),
+                      self.slot(28, solar=0, demand=3.2, tariff=.45)]
+        evening = self.window(0, 'ontladen')
+        full = self.window(1, 'laden_van_net')
+        tomorrow = self.window(2, 'ontladen')
+        partial = dict(full, end=(self.slots[1]['start'] + timedelta(minutes=48)).isoformat())
+        reserve_only = [dict(tomorrow, end=(self.slots[2]['start']
+                             + timedelta(seconds=1687.5)).isoformat())]
+        settings: dict[str, Any] = dict(
+            slots=self.slots, now=self.now, initial=5.5, capacity=8., max_charge=4.,
+            max_discharge=3.2, fallback_reserve=4., minimum_profit=.05)
+        outlook = [evening, full, tomorrow]
+        full_score = evaluate_battery_plan(windows=outlook, **settings)
+        fallback_score = evaluate_battery_plan(windows=reserve_only, **settings)
+        assert full_score is not None and fallback_score is not None
+        self.assertAlmostEqual(full_score.spent_grid_kwh, 3.2)
+        self.assertAlmostEqual(full_score.unspent_grid_kwh, .8)
+        self.assertAlmostEqual(full_score.retained_initial_kwh, 4.)
+        self.assertAlmostEqual(full_score.end - .8, fallback_score.end)
+        # Counterfactual: removing the unused purchase preserves the discharge
+        # in the outlook and puts its ending SOC on par with the fallback.
+        self.assertGreaterEqual(.45 - .34, settings['minimum_profit'])
+        self.assertAlmostEqual(fallback_score.cost - (full_score.cost - .8 * .34), .277)
+
+        options = [('reserve_only', None), ('contiguous_grid_refill', None), ('grid', None),
+                   ('partial_overnight_refill', None)]
+        commands = dict(zip(options, (reserve_only, [evening, full], [evening, partial], [evening, partial])))
+        for variant in ('profitable', 'unspent', 'below_margin', 'unequal_stock'):
+            with self.subTest(variant=variant):
+                later = self.slots[2]
+                later.update(import_price=.38 if variant == 'below_margin' else .45,
+                             demand_kwh=3.2 if variant != 'unspent' else 3.,
+                             net_solar_kwh=-3.2 if variant != 'unspent' else -3.)
+                fallback = [dict(reserve_only[0], end=(later['start'] + timedelta(minutes=25)).isoformat())]
+                commands[options[0]] = fallback if variant == 'unequal_stock' else reserve_only
+                selected, _ = optimize_battery_plan(candidates=options, simulate=commands.__getitem__,
+                    settings=settings, clock=lambda: 0., candidate_settings=lambda candidate: {
+                        'profit_outlook': outlook if candidate == options[1] else [evening, partial, tomorrow]
+                    } if candidate in (options[1], options[3]) else {})
+                self.assertEqual(selected, options[3] if variant == 'profitable' else options[0])
+
+        reasons = []
+        self.assertIsNone(evaluate_battery_plan(windows=[evening, partial, tomorrow],
+                                                on_reject=reasons.append, **settings))
+        self.assertEqual(reasons, ['unfinished_grid_fill_discharge'])
+
+    def test_bounded_grid_continuation_must_beat_stopping_at_equal_stock(self):
+        self.slots = [self.slot(0, solar=0, demand=0, tariff=.34),
+                      self.slot(1, solar=0, demand=1., tariff=.90),
+                      self.slot(3, solar=0, demand=2., tariff=.45)]
+        charge = dict(self.window(0, 'laden_van_net'),
+                      end=(self.now + timedelta(minutes=30)).isoformat())
+        stop = ('finish_partial_grid_fill', None)
+        continue_buying = ('bounded_grid_continuation', None)
+        commands = {stop: [self.window(1, 'ontladen')],
+                    continue_buying: [charge, self.window(2, 'ontladen')]}
+        settings = dict(slots=self.slots, now=self.now, initial=5., capacity=8.,
+                        max_charge=2., max_discharge=2., fallback_reserve=4., minimum_profit=.05)
+        for high_tariff, expected in ((.90, stop), (.45, continue_buying)):
+            with self.subTest(high_tariff=high_tariff):
+                self.slots[1]['import_price'] = high_tariff
+                selected, _ = optimize_battery_plan(candidates=[stop, continue_buying],
+                    simulate=commands.__getitem__, settings=settings, clock=lambda: 0.)
+                self.assertEqual(selected, expected)
 
     def test_starting_full_does_not_count_as_solar_refill(self):
         self.slots[0].update(demand_kwh=1., solar_kwh=0., net_solar_kwh=-1.)
@@ -427,8 +496,8 @@ def solar_scenario() -> dict[str, Any]:
 class OptimizerIntegrationTest(unittest.TestCase):
     def test_evening_discharge_can_use_a_contiguous_overnight_refill(self):
         now = datetime.fromisoformat('2026-11-29T16:00:00+01:00')
-        for profitable in (True, False):
-            with self.subTest(profitable=profitable):
+        for profitable, outlet in ((True, 5), (True, 3), (False, 3)):
+            with self.subTest(profitable=profitable, outlet=outlet):
                 def interval(start, hours):
                     return dict(start=start.isoformat(), end=(start + timedelta(hours=hours)).isoformat())
 
@@ -445,8 +514,11 @@ class OptimizerIntegrationTest(unittest.TestCase):
                     upcoming_energy_price_windows=[
                         dict(interval(now + timedelta(minutes=15*i), .25), price=tariff(i), price_known=True)
                         for i in range(128)],
+                    upcoming_export_price_windows=[
+                        dict(interval(now + timedelta(minutes=15*i), .25), price=.03, price_known=True)
+                        for i in range(128)],
                     estimated_hourly_home_demand=[
-                        dict(interval(now + timedelta(hours=i), 1), estimated_kwh=1. if 1 <= i < 6 or 16 <= i < 21 else 0.)
+                        dict(interval(now + timedelta(hours=i), 1), estimated_kwh=1. if 1 <= i < 6 or 16 <= i < 16 + outlet else 0.)
                         for i in range(32)],
                     estimated_hourly_solar_forecast=[],
                 )
@@ -455,13 +527,68 @@ class OptimizerIntegrationTest(unittest.TestCase):
                 instance._discharge_session_started = True
                 instance._battery_cycle_discharge_floor_kwh = 4.
                 _, slots, result = replay_full_plan(timestamp=now.isoformat(), fixture_data=data,
-                    soc=99., reserve=60., max_charge=2.5, profit=.05, isolated_cycles=True, instance=instance)
+                    soc=99., reserve=60., max_charge=2.5, profit=.05, isolated_cycles=True,
+                    snapshot_exports=True, instance=instance)
                 commands = [w for w in result.planned_battery_mode_windows if w['mode'] != 'accu_uit']
                 if profitable:
                     self.assertEqual([w['mode'] for w in commands], ['ontladen', 'laden_van_net'])
-                    self.assertTrue(assert_executable_plan(self, slots, result.planned_battery_mode_windows,
-                                                           initial=9.9, reserve=6., max_charge=2.5)['saw_full'])
-                    self.assertTrue(any(w['mode'] == 'ontladen' for w in result.estimated_battery_mode_windows))
+                    self.assertEqual(assert_executable_plan(self, slots, result.planned_battery_mode_windows,
+                                                           initial=9.9, reserve=6., max_charge=2.5)['saw_full'], outlet == 5)
+                    if outlet == 3:
+                        charge_start, charge_end = (datetime.fromisoformat(commands[1][key]) for key in ('start', 'end'))
+                        amount = (charge_end - charge_start).total_seconds() / 3600 * 2.5
+                        self.assertGreater(amount, 1.25)
+                        self.assertLessEqual(amount, 3.)
+                        for extra_outlet in (False, True):
+                            refreshed = copy(instance)
+                            forecast = dict(data, estimated_hourly_home_demand=[
+                                dict(row, estimated_kwh=1.) if extra_outlet and i in (19, 20) else row
+                                for i, row in enumerate(data['estimated_hourly_home_demand'])])
+                            _, refreshed_slots, refreshed_plan = replay_full_plan(
+                                timestamp=(now + timedelta(minutes=15)).isoformat(),
+                                fixture_data=forecast, soc=99., reserve=60., max_charge=2.5,
+                                profit=.05, isolated_cycles=True, snapshot_exports=True, instance=refreshed)
+                            self.assertTrue(refreshed_plan.planned_grid_charge_windows)
+                            self.assertEqual(assert_executable_plan(
+                                self, refreshed_slots, refreshed_plan.planned_battery_mode_windows,
+                                initial=9.9, reserve=6., max_charge=2.5)['saw_full'], extra_outlet)
+                        cancelled = copy(instance)
+                        no_outlet = dict(data, estimated_hourly_home_demand=[
+                            dict(row, estimated_kwh=0.) for row in data['estimated_hourly_home_demand']])
+                        _, _, revised = replay_full_plan(
+                            timestamp=(charge_start + timedelta(minutes=30)).isoformat(),
+                            fixture_data=no_outlet, soc=72.5, reserve=60., max_charge=2.5,
+                            profit=.05, isolated_cycles=True, snapshot_exports=True, instance=cancelled)
+                        self.assertFalse(any(w['mode'] == 'laden_van_net'
+                                             for w in revised.planned_battery_mode_windows))
+                        self.assertIsNone(cancelled._bounded_grid_window)
+                        for time, soc in ((charge_start - timedelta(minutes=15), 60.),
+                                          (charge_start + timedelta(minutes=30), 72.5),
+                                          (charge_end, 60. + amount * 10.)):
+                            replay_full_plan(timestamp=time.isoformat(), fixture_data=data, soc=soc,
+                                             reserve=60., max_charge=2.5, profit=.05,
+                                             isolated_cycles=True, snapshot_exports=True, instance=instance)
+                            self.assertEqual(instance._charge_session_started, charge_start <= time < charge_end)
+                            if time < charge_end:
+                                self.assertEqual(instance._bounded_grid_window[1], charge_end)
+                            else:
+                                self.assertIsNone(instance._bounded_grid_window)
+                            if time == charge_start + timedelta(minutes=30):
+                                instance.hass = SimpleNamespace(data={})
+                                instance.config_entry.entry_id = 'battery'
+                                instance._store_battery_cycle_state_snapshot(time)
+                                restored = coordinator()
+                                restored.config_entry = instance.config_entry
+                                restored.hass = SimpleNamespace(data=json.loads(json.dumps(instance.hass.data)))
+                                restored._restore_recent_battery_cycle_state()
+                                self.assertEqual(restored._bounded_grid_window, instance._bounded_grid_window)
+                                del restored.hass
+                                del instance.hass
+                                _, _, restored_plan = replay_full_plan(timestamp=time.isoformat(), fixture_data=data,
+                                    soc=soc, reserve=60., max_charge=2.5, profit=.05, isolated_cycles=True,
+                                    snapshot_exports=True, instance=restored)
+                                self.assertTrue(restored_plan.planned_grid_charge_windows)
+                                self.assertEqual(restored._bounded_grid_window[1], charge_end)
                 else:
                     self.assertNotIn('laden_van_net', [w['mode'] for w in commands])
 

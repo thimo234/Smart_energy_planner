@@ -40,16 +40,25 @@
   en toegestane teruglevering. Elke variant vertrekt vanuit dezelfde gemeten
   cyclusstatus. De gedeelde regels voor SOC, reserve, overgangsmarge,
   winstgevendheid en een lopende laadverplichting blijven van toepassing.
-- Geen nieuwe deelinkoop. Een alternatief zonneblok moet volledig kunnen
+- Geen nieuwe deelinkoop, behalve de hieronder beschreven nachtelijke terugvaloptie.
+  Een alternatief zonneblok moet volledig kunnen
   vullen. Vergelijk kandidaten op de gepubliceerde opdrachten, kosten en
   eindvoorraad bij de gewone én 25% lagere zonneprognose, geplande piek-SOC
   en schakelgedrag. De lagere prognose is geen garantie bij live weer.
 - V2 kan huisontlading op de lopende dag combineren met één aaneengesloten
   netlaadblok in de volgende nacht. De laadduur volgt uit de resterende voorraad
   na de uitvoerbare ontlaadcommando's. Netladen wordt pas toegelaten als het
-  blok de accu volledig vult en het daaropvolgende prijs- en verbruiksprofiel
+  blok de accu volledig vult, of aan de voorwaarden voor deelinkoop hieronder voldoet.
+  In beide gevallen moet het daaropvolgende prijs- en verbruiksprofiel
   de inkoop volgens de bestaande winst- en voorraadregels rechtvaardigt.
   De volgende ontlaadfase blijft een vooruitblik tot de nieuwe cyclus begint.
+- Zonder gevonden uitvoerbare, rendabele volledige herlading blijft de ingestelde
+  ontlaadreserve (60% in de huidige configuratie) gelden. Een aaneengesloten
+  nachtelijk netlaadblok mag dan gedeeltelijk bijladen als alle ingekochte energie
+  binnen de bekende prijshorizon de ingestelde winstmarge haalt. De variant moet
+  bij dezelfde eindvoorraad goedkoper zijn dan zonder netinkoop, ook met 25%
+  minder zon. Deelinkoop geeft de reserve niet vrij. Bij herberekening wordt de
+  resterende inkoop opnieuw getoetst; een afgekeurd restant wordt niet uitgevoerd.
 - Voor nachtelijk netladen gevolgd door zonneladen probeert v2 eerst een kort,
   aaneengesloten netlaadblok dat alleen het verwachte tekort aanvult. Het plan
   moet aantoonbaar vol raken vóór ontladen en de bestaande reserve- en winsttoets
