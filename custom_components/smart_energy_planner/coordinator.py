@@ -1859,6 +1859,7 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                 max_discharge_kw=max_discharge,
                 grid_prefill=selected[3],
                 bounded_grid_fill=bounded_grid_fill,
+                bounded_discharge_floor=selected[4][3] if bounded_grid_fill and len(selected[4]) == 4 else None,
             )
             has_executable_charge = any(w["mode"] in ("laden_van_net", "laden_met_zonne_energie")
                                         for w in full_planned_mode_windows)
@@ -2538,7 +2539,27 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
         def recipe_of(variant):
             return variant[2] if len(variant) == 3 else (variant[0],)
 
+        def adjusted_floor(variant):
+            recipe = recipe_of(variant)
+            if recipe[0] in ('partial_overnight_refill', 'bounded_grid_continuation') and len(recipe) == 4:
+                return recipe[3]
+            return None
+
         solar_fallback = ('grid', frozenset(), ('grid', 'without_grid')) if target and night else None
+
+        def matching_floor(baseline):
+            # Keep existing stock, not unused grid purchases, to match the
+            # no-purchase plan. The optimizer still checks both weather replays.
+            row = next((row for row in reversed(assessed) if row[0][0] == baseline), None)
+            if row is None or initial <= plan['no_charge_reserve_kwh'] + .005:
+                return None
+            score = evaluate_battery_plan(windows=row[6], slots=plan['slots'], now=now,
+                initial=initial, capacity=capacity, max_charge=plan['max_charge_kw'],
+                max_discharge=plan['max_discharge_kw'], allow_export=self._cycle_export_enabled,
+                discharge_floor=0. if committed_full else reserve)
+            if score is not None and reserve + .005 < score.end <= initial:
+                return score.end
+            return None
 
         def candidates(recipe=None):
             if bounded_done:
@@ -2547,6 +2568,8 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
             if bounded_active:
                 yield 'finish_partial_grid_fill', None
                 yield 'bounded_grid_continuation', bounded
+                if (floor := matching_floor('finish_partial_grid_fill')) is not None:
+                    yield 'bounded_grid_continuation', bounded, ('bounded_grid_continuation', *bounded, floor)
                 return
             if compare_grid_extension:
                 yield 'finish_partial_grid_fill', None
@@ -2577,7 +2600,10 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                 yield solar_fallback
             yield 'reserve_only', None
 
+            partial_with_matching_stock = []
             if (initial > reserve + .005 or bounded_pending) and not keep_full_boundary:
+                floor = None
+                tried_matching_stock = False
                 full = iter(self._overnight_grid_refills(plan['slots'], now, capacity - reserve,
                             plan['max_charge_kw'])) if recipe is None or recipe[0] == 'contiguous_grid_refill' else iter(())
                 partial = iter(self._partial_overnight_grid_refills(plan, capacity - reserve)) if (
@@ -2590,9 +2616,20 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                         yield 'contiguous_grid_refill', complete, ('contiguous_grid_refill', instant(complete['start']))
                     if bounded_fill is not None:
                         key = ('partial_overnight_refill', instant(bounded_fill['start']), instant(bounded_fill['end']))
+                        if recipe is None:
+                            if not tried_matching_stock:
+                                tried_matching_stock = True
+                                floor = matching_floor('reserve_only')
+                                if floor is not None:
+                                    yield 'partial_overnight_refill', bounded_fill, (*key, floor)
+                            elif floor is not None:
+                                partial_with_matching_stock.append((bounded_fill, (*key, floor)))
                         if recipe is None or key == recipe:
                             yield 'partial_overnight_refill', bounded_fill, key
             yield unrestricted
+            # Only the cheapest matched trial gets priority over the existing grid trial.
+            for bounded_fill, key in partial_with_matching_stock:
+                yield 'partial_overnight_refill', bounded_fill, key
             if recipe in (('grid', 'skip_first'), ('grid', 'without_grid')):
                 simulate(unrestricted)
             grid = next((row[2] for row in assessed if row[0] == unrestricted), [])
@@ -2639,6 +2676,9 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
             if incumbent_recipe is None:
                 return None
             recipe = incumbent_recipe
+            if recipe[0] in ('partial_overnight_refill', 'bounded_grid_continuation'):
+                # Recompute the reserve comparison during the normal search.
+                return None
             if recipe[0] == 'solar':
                 recipe = (*recipe[:2], max(instant(now), recipe[2]))
             return next((variant for variant in candidates(recipe) if recipe_of(variant) == recipe), None)
@@ -2647,6 +2687,7 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
             kind, value = variant[:2]
             grid_prefill = None
             bounded_fill = kind in ('partial_overnight_refill', 'bounded_grid_continuation')
+            bounded_floor = adjusted_floor(variant)
             trial = copy(self)
             trial._store_battery_cycle_state_snapshot = lambda timestamp: None
             if getattr(trial, '_battery_solar_reserve_relaxation', False):
@@ -2713,7 +2754,7 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                 trial._battery_cycle_discharge_floor_kwh = 0.
             windows = trial._build_mode_windows_from_hourly_plan(
                 **plan, planned_solar_charge_windows=solar, planned_grid_charge_windows=purchased,
-                bounded_grid_fill=bounded_fill)[0]
+                bounded_grid_fill=bounded_fill, bounded_discharge_floor=bounded_floor)[0]
             if kind in ('contiguous_grid_refill', 'partial_overnight_refill'):
                 # Block timing can remove a short discharge that the source
                 # simulation counted. Size the refill from surviving commands.
@@ -2727,7 +2768,7 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                 stock = evaluate_battery_plan(
                     windows=before, slots=plan['slots'], now=now, initial=initial, capacity=capacity,
                     max_charge=plan['max_charge_kw'], max_discharge=plan['max_discharge_kw'],
-                    allow_export=self._cycle_export_enabled, discharge_floor=reserve)
+                    allow_export=self._cycle_export_enabled, discharge_floor=bounded_floor or reserve)
                 if stock is None:
                     return None
                 amount = capacity - stock.end
@@ -2744,7 +2785,8 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                 trial = copy(admitted)
                 windows = trial._build_mode_windows_from_hourly_plan(
                     **plan, planned_solar_charge_windows=[], planned_grid_charge_windows=purchased,
-                    grid_prefill=grid_prefill, bounded_grid_fill=bounded_fill)[0]
+                    grid_prefill=grid_prefill, bounded_grid_fill=bounded_fill,
+                    bounded_discharge_floor=bounded_floor)[0]
             if (solar or purchased) and not any(w['mode'] in ('laden_van_net', 'laden_met_zonne_energie')
                                                 for w in windows):
                 if bounded_fill or (variant != unrestricted and not continuing):
@@ -2779,9 +2821,11 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                               allow_export=self._cycle_export_enabled, fallback_reserve=plan['no_charge_reserve_kwh'],
                               committed_full=committed_full, minimum_profit=plan['battery_min_profit']),
                 rejection_reasons=diagnostics,
-                candidate_settings=lambda _: {'allow_refill_backed_discharge': assessed[-1][5],
+                candidate_settings=lambda variant: {'allow_refill_backed_discharge': assessed[-1][5],
                                                'require_solar_completion': released_solar_fill,
-                                               'profit_outlook': assessed[-1][6]},
+                                               'profit_outlook': assessed[-1][6],
+                                               'fallback_reserve': adjusted_floor(variant)
+                                               or plan['no_charge_reserve_kwh']},
                 feedback=getattr(self, '_battery_plan_feedback', ()), topup_target=target,
                 manual_refresh=manual_refresh, cycle_from=cycle_from,
                 deadline_fallback=solar_fallback if not continuing else None,
@@ -4230,11 +4274,13 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
             boundary = 0.0 if completes_new_refill or completes_legacy_cycle else reserve
         return boundary
 
-    def _build_mode_windows_from_hourly_plan(self, *, grid_prefill=None, bounded_grid_fill=False, **plan):
+    def _build_mode_windows_from_hourly_plan(self, *, grid_prefill=None, bounded_grid_fill=False,
+                                            bounded_discharge_floor=None, **plan):
         self._release_solar_charge_hold(plan.get('no_charge_reserve_kwh', 0.0))
         self._battery_cycle_discharge_floor_kwh = (plan['no_charge_reserve_kwh'] if bounded_grid_fill
                                                    else self._select_cycle_discharge_floor(**plan))
-        return self._simulate_bound_mode_windows(grid_prefill=grid_prefill, bounded_grid_fill=bounded_grid_fill, **plan)
+        return self._simulate_bound_mode_windows(grid_prefill=grid_prefill, bounded_grid_fill=bounded_grid_fill,
+                                                bounded_discharge_floor=bounded_discharge_floor, **plan)
 
     def _battery_block_context(self, now):
         state = getattr(self, '_battery_block_timing', {})
@@ -4258,6 +4304,7 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
         battery_min_profit: float = 0.08,
         grid_prefill: tuple[datetime, float] | None = None,
         bounded_grid_fill: bool = False,
+        bounded_discharge_floor: float | None = None,
     ) -> tuple[list[dict[str, str | float]], str]:
         # Only remaining demand belongs to the current decision. Allocating a
         # whole quarter at 21:58 would spend energy for minutes already passed
@@ -4330,6 +4377,8 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
         discharge_session_started = self._discharge_session_started
         cycle_floor = max(0.0, min(usable_capacity_kwh,
             float(getattr(self, "_battery_cycle_discharge_floor_kwh", no_charge_reserve_kwh) or 0.0)))
+        if bounded_grid_fill and bounded_discharge_floor is not None:
+            cycle_floor = max(cycle_floor, bounded_discharge_floor)
         cycle_state_initialized = getattr(self, "_battery_cycle_state_initialized", False)
         # Only the portion below the configured higher reserve may complete
         # at a loss. A reserve cycle itself retains normal profit protection.
@@ -4619,7 +4668,7 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                 charge_stock(margin_stock, slots, max(now, slot_start), charge_end, charge_mode, max_charge_kw)
                 simulated_discharge_session_started = False
                 # Only an integrated full fill may release the original reserve.
-                cycle_floor = no_charge_reserve_kwh
+                cycle_floor = max(no_charge_reserve_kwh, bounded_discharge_floor or 0.)
                 simulated_charge_incomplete = (not bounded_grid_fill and (simulated_charge_incomplete
                     or charge_mode == "laden_van_net")
                     and sim_usable_energy_kwh < usable_capacity_kwh - 0.005)
@@ -4661,7 +4710,7 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                 charge_stock(margin_stock, slots, max(now, slot_start), charge_end, charge_mode, max_charge_kw)
                 simulated_discharge_session_started = False
                 # Only an integrated full fill may release the original reserve.
-                cycle_floor = no_charge_reserve_kwh
+                cycle_floor = max(no_charge_reserve_kwh, bounded_discharge_floor or 0.)
                 simulated_charge_incomplete = (not bounded_grid_fill and (simulated_charge_incomplete
                     or charge_mode == "laden_van_net")
                     and sim_usable_energy_kwh < usable_capacity_kwh - 0.005)

@@ -512,7 +512,7 @@ def optimize_battery_plan(*, candidates, simulate, settings, clock=monotonic,
                      else 'grid_unproven_profit')
                 return None
             if bounded:
-                # Compare the complete economic horizon at equal ending stock.
+                # Compare the complete horizon without valuing any extra stock.
                 cloudy_outlook = evaluate_battery_plan(windows=profit_outlook, solar_factor=.75,
                     solar_factors=cloudy_solar_factors, **policy)
                 if (cloudy_outlook is None
@@ -521,8 +521,8 @@ def optimize_battery_plan(*, candidates, simulate, settings, clock=monotonic,
                     mark('grid_unproven_profit')
                     return None
                 if (reserve_outlook is None
-                        or abs(profit.end - reserve_outlook[0].end) > EPSILON
-                        or abs(cloudy_outlook.end - reserve_outlook[1].end) > EPSILON
+                        or profit.end < reserve_outlook[0].end - EPSILON
+                        or cloudy_outlook.end < reserve_outlook[1].end - EPSILON
                         or profit.cost >= reserve_outlook[0].cost - 1e-9
                         or cloudy_outlook.cost >= reserve_outlook[1].cost - 1e-9):
                     mark('partial_grid_no_equivalent_savings')

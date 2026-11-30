@@ -9,7 +9,7 @@ from unittest.mock import Mock, patch
 from typing import Any
 
 from partial_solar_assertions import assert_executable_plan
-from test_battery_energy_accounting import coordinator, replay_full_plan
+from test_battery_energy_accounting import coordinator, energy_trace, replay_full_plan
 from test_battery_evening_peak_regression import replay_evening_gap
 import test_battery_nov15_brief_discharge
 from test_support import install_package_stub
@@ -163,7 +163,7 @@ class OptimizerScoreTest(unittest.TestCase):
                           max_charge=2., max_discharge=2.))
         self.assertEqual(result, (None, 'no_valid_plan'))
 
-    def test_profitable_overnight_partial_refill_requires_full_use_and_same_end_stock(self):
+    def test_profitable_overnight_partial_refill_requires_full_use_without_losing_stock(self):
         self.slots = [self.slot(6, solar=0, demand=1.5, tariff=.40),
                       self.slot(14, solar=0, demand=0, tariff=.34),
                       self.slot(28, solar=0, demand=3.2, tariff=.45)]
@@ -192,19 +192,23 @@ class OptimizerScoreTest(unittest.TestCase):
         options = [('reserve_only', None), ('contiguous_grid_refill', None), ('grid', None),
                    ('partial_overnight_refill', None)]
         commands = dict(zip(options, (reserve_only, [evening, full], [evening, partial], [evening, partial])))
-        for variant in ('profitable', 'unspent', 'below_margin', 'unequal_stock'):
+        for variant in ('profitable', 'unspent', 'below_margin', 'less_stock', 'more_stock'):
             with self.subTest(variant=variant):
                 later = self.slots[2]
                 later.update(import_price=.38 if variant == 'below_margin' else .45,
                              demand_kwh=3.2 if variant != 'unspent' else 3.,
                              net_solar_kwh=-3.2 if variant != 'unspent' else -3.)
                 fallback = [dict(reserve_only[0], end=(later['start'] + timedelta(minutes=25)).isoformat())]
-                commands[options[0]] = fallback if variant == 'unequal_stock' else reserve_only
+                commands[options[0]] = fallback if variant == 'less_stock' else reserve_only
+                earlier = (dict(evening, end=(self.slots[0]['end'] - timedelta(minutes=4)).isoformat())
+                           if variant == 'more_stock' else evening)
+                commands[options[3]] = [earlier, partial]
                 selected, _ = optimize_battery_plan(candidates=options, simulate=commands.__getitem__,
                     settings=settings, clock=lambda: 0., candidate_settings=lambda candidate: {
-                        'profit_outlook': outlook if candidate == options[1] else [evening, partial, tomorrow]
+                        'profit_outlook': outlook if candidate == options[1] else [earlier, partial, tomorrow],
+                        'fallback_reserve': 4.1 if variant == 'more_stock' and candidate == options[3] else 4.,
                     } if candidate in (options[1], options[3]) else {})
-                self.assertEqual(selected, options[3] if variant == 'profitable' else options[0])
+                self.assertEqual(selected, options[3] if variant in ('profitable', 'more_stock') else options[0])
 
         reasons = []
         self.assertIsNone(evaluate_battery_plan(windows=[evening, partial, tomorrow],
@@ -494,6 +498,44 @@ def solar_scenario() -> dict[str, Any]:
 
 
 class OptimizerIntegrationTest(unittest.TestCase):
+    def test_partial_refill_can_preserve_the_waiting_plans_extra_stock(self):
+        now = datetime.fromisoformat('2026-11-30T16:00:00+01:00')
+
+        def intervals(step, values, key):
+            return [dict(start=(now + i * step).isoformat(), end=(now + (i + 1) * step).isoformat(),
+                         price_known=True, **{key: value}) for i, value in enumerate(values)]
+
+        demand = [0.] * 32
+        demand[1:3] = [1., 1.]
+        demand[23:26] = [1., 1., .5]
+        tariffs = [.38] * 128
+        tariffs[4:12] = [.60] * 8
+        tariffs[52:54] = [.20] * 2
+        tariffs[92:104] = [.80] * 12
+        data = dict(upcoming_energy_price_windows=intervals(timedelta(minutes=15), tariffs, 'price'),
+                    upcoming_export_price_windows=intervals(timedelta(minutes=15), [.03] * 128, 'price'),
+                    estimated_hourly_home_demand=intervals(timedelta(hours=1), demand, 'estimated_kwh'),
+                    estimated_hourly_solar_forecast=[])
+        instance = coordinator()
+        instance._charge_session_started = False
+        instance._discharge_session_started = True
+        instance._battery_cycle_discharge_floor_kwh = 4.
+        _, slots, result = replay_full_plan(timestamp=now.isoformat(), fixture_data=data, soc=86., reserve=60.,
+            max_charge=2.5, profit=.05, isolated_cycles=True, snapshot_exports=True, instance=instance)
+        self.assertEqual(instance._published_battery_recipe[0], 'partial_overnight_refill')
+        self.assertEqual(len(instance._published_battery_recipe), 4)
+        windows = result.planned_battery_mode_windows
+        self.assertTrue(any(w['mode'] == 'ontladen' and w['start'][:10] == now.date().isoformat()
+                            and not w.get('standby') for w in windows))
+        self.assertEqual(len(result.planned_grid_charge_windows), 1)
+        charge = result.planned_grid_charge_windows[0]
+        self.assertEqual(charge['start'], '2026-12-01T05:00:00+01:00')
+        self.assertEqual(charge['end'], '2026-12-01T05:30:00+01:00')
+        self.assertAlmostEqual(charge['charge_kwh'], 1.25)
+        trace = energy_trace(now, slots, windows, initial=8.6, max_charge=2.5)
+        self.assertGreaterEqual(min(energy for _, energy, _ in trace), 5.995)
+        self.assertLessEqual(max(energy for _, energy, _ in trace), 10.005)
+
     def test_evening_discharge_can_use_a_contiguous_overnight_refill(self):
         now = datetime.fromisoformat('2026-11-29T16:00:00+01:00')
         for profitable, outlet in ((True, 5), (True, 3), (False, 3)):

@@ -56,8 +56,11 @@
   ontlaadreserve (60% in de huidige configuratie) gelden. Een aaneengesloten
   nachtelijk netlaadblok mag dan gedeeltelijk bijladen als alle ingekochte energie
   binnen de bekende prijshorizon de ingestelde winstmarge haalt. De variant moet
-  bij dezelfde eindvoorraad goedkoper zijn dan zonder netinkoop, ook met 25%
-  minder zon. Deelinkoop geeft de reserve niet vrij. Bij herberekening wordt de
+  goedkoper zijn dan wachten zonder netinkoop en minstens dezelfde eindvoorraad
+  behouden, ook met 25% minder zon. Zo nodig probeert de planner minder vroeg te
+  ontladen om de extra voorraad van het wachtplan te behouden; die extra
+  voorraad krijgt geen geldwaarde in de vergelijking. Deelinkoop geeft de
+  reserve niet vrij. Bij herberekening wordt de
   resterende inkoop opnieuw getoetst; een afgekeurd restant wordt niet uitgevoerd.
 - Voor nachtelijk netladen gevolgd door zonneladen probeert v2 eerst een kort,
   aaneengesloten netlaadblok dat alleen het verwachte tekort aanvult. Het plan
