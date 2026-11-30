@@ -1,12 +1,13 @@
 """V2 scores executable command windows, not proposed energy."""
 from copy import copy
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from partial_solar_assertions import assert_executable_plan
 from test_battery_energy_accounting import coordinator, energy_trace, replay_full_plan
@@ -498,6 +499,99 @@ def solar_scenario() -> dict[str, Any]:
 
 
 class OptimizerIntegrationTest(unittest.TestCase):
+    def test_standalone_overnight_topup_requires_profitable_demand_after_existing_stock(self):
+        now = datetime.fromisoformat('2026-11-30T19:00:00+01:00')
+
+        def interval(i, step):
+            return dict(start=(now + i * step).isoformat(), end=(now + (i + 1) * step).isoformat())
+
+        for outlet, starting_soc, cheap_slots in ((2.5, 72., 2), (1.5, 72., 2),
+                                                   (2.5, 60., 2), (2.5, 72., 4)):
+            with self.subTest(outlet=outlet, starting_soc=starting_soc, cheap_slots=cheap_slots):
+                quarter = timedelta(minutes=15)
+                data = dict(
+                    upcoming_energy_price_windows=[dict(interval(i, quarter), price_known=True,
+                        price=.336 if 40 <= i < 40 + cheap_slots else .452 if 82 <= i < 94 else .41)
+                        for i in range(120)],
+                    upcoming_export_price_windows=[dict(interval(i, quarter), price_known=True, price=.03)
+                        for i in range(120)],
+                    estimated_hourly_home_demand=[dict(interval(i, timedelta(hours=1)),
+                        estimated_kwh=outlet / 2 if i in (21, 22) else 0.) for i in range(30)],
+                    estimated_hourly_solar_forecast=[],
+                )
+                instance = coordinator()
+                instance._charge_session_started = False
+                instance._discharge_session_started = True
+                instance._battery_cycle_discharge_floor_kwh = 6.
+                for at, soc in ((now, starting_soc),
+                                (now + timedelta(hours=9, minutes=45), starting_soc),
+                                (now + timedelta(hours=10, minutes=15), starting_soc + 6.25)):
+                    _, slots, result = replay_full_plan(timestamp=at.isoformat(), fixture_data=data,
+                        soc=soc, reserve=60., max_charge=2.5, profit=.05, isolated_cycles=True,
+                        snapshot_exports=True, instance=instance)
+                    commands = [w for w in result.planned_battery_mode_windows
+                                if w['mode'] != 'accu_uit' and not w.get('standby')]
+                    grid = [w for w in commands if w['mode'] == 'laden_van_net']
+                    if outlet == 1.5:
+                        self.assertFalse(grid)
+                        self.assertIsNone(getattr(instance, '_bounded_grid_window', None))
+                        break
+                    self.assertEqual(len(grid), 1, f'no grid charge at {at.isoformat()} with SOC {soc}')
+                    self.assertEqual(datetime.fromisoformat(grid[0]['start']), max(at, now + timedelta(hours=10)))
+                    end = datetime.fromisoformat(grid[0]['end'])
+                    self.assertGreaterEqual(end, now + timedelta(hours=10, minutes=30))
+                    self.assertLessEqual(end, now + timedelta(hours=10, minutes=32))
+                    self.assertEqual(commands[0]['mode'], 'laden_van_net')
+                    trace = energy_trace(at, slots, commands, initial=soc / 10, max_charge=2.5)
+                    self.assertGreaterEqual(min(energy for _, energy, _ in trace), 5.995)
+
+    def test_partial_trial_does_not_preempt_full_grid_trial_at_reserve(self):
+        now = datetime.fromisoformat('2026-11-30T19:00:00+01:00')
+
+        def intervals(step, values, field):
+            return [dict(start=(now + i * step).isoformat(), end=(now + (i + 1) * step).isoformat(),
+                         price_known=True, **{field: value}) for i, value in enumerate(values)]
+
+        tariffs = [.41] * 120
+        tariffs[40:42] = [.336] * 2
+        tariffs[42:47] = [.38] * 5
+        tariffs[82:94] = [.452] * 12
+        demand = [0.] * 30
+        demand[21:23] = [3., 3.]
+        data = dict(upcoming_energy_price_windows=intervals(timedelta(minutes=15), tariffs, 'price'),
+                    upcoming_export_price_windows=intervals(timedelta(minutes=15), [.03] * 120, 'price'),
+                    estimated_hourly_home_demand=intervals(timedelta(hours=1), demand, 'estimated_kwh'),
+                    estimated_hourly_solar_forecast=[])
+        instance = coordinator()
+        instance._charge_session_started = False
+        namespace = instance._build_plan_for_horizon.__globals__
+        optimizer = namespace['optimize_battery_plan']
+
+        def search(**kwargs):
+            ticks = iter((0., 0., 0., 0.))  # Allow the reserve and one grid trial.
+            return optimizer(**dict(kwargs, clock=lambda: next(ticks, 60.)))
+
+        with patch.dict(namespace, optimize_battery_plan=search):
+            _, _, result = replay_full_plan(timestamp=now.isoformat(), fixture_data=data,
+                soc=60., reserve=60., max_charge=2.5, profit=.05, isolated_cycles=True,
+                snapshot_exports=True, instance=instance)
+        grid, = result.planned_grid_charge_windows
+        self.assertAlmostEqual(grid['charge_kwh'], 4.)
+        self.assertEqual(result.battery_planner_engine_reason, 'time_budget')
+
+    def test_grid_extension_uses_elapsed_time_in_repeated_hour(self):
+        zone = ZoneInfo('Europe/Amsterdam')
+        for utc_start in ('2026-10-25T00:45:00+00:00', '2026-10-25T01:15:00+00:00'):
+            with self.subTest(utc_start=utc_start):
+                start = datetime.fromisoformat(utc_start)
+                end = start + timedelta(minutes=30)
+                slot = dict(start=start, end=end, hours=.5, net_solar_kwh=0.,
+                            import_price=.20, export_price=.03)
+                block, = coordinator()._contiguous_grid_extension([slot], start.astimezone(zone), 1.25, 2.5)
+                self.assertEqual(datetime.fromisoformat(block['start']).astimezone(timezone.utc), start)
+                self.assertEqual(datetime.fromisoformat(block['end']).astimezone(timezone.utc), end)
+                self.assertAlmostEqual(block['price'], .20)
+
     def test_partial_refill_can_preserve_the_waiting_plans_extra_stock(self):
         now = datetime.fromisoformat('2026-11-30T16:00:00+01:00')
 

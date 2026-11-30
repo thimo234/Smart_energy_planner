@@ -57,7 +57,11 @@
   nachtelijk netlaadblok mag dan gedeeltelijk bijladen als alle ingekochte energie
   binnen de bekende prijshorizon de ingestelde winstmarge haalt. De variant moet
   goedkoper zijn dan wachten zonder netinkoop en minstens dezelfde eindvoorraad
-  behouden, ook met 25% minder zon. Zo nodig probeert de planner minder vroeg te
+  behouden, ook met 25% minder zon. Dit geldt ook voor zelfstandig nachtelijk
+  bijladen zonder voorafgaande ontlading: eerst telt de al beschikbare voorraad
+  mee, daarna moet voor elke bijgekochte kWh rendabel gebruik overblijven.
+  Een gepland blok wordt ook na middernacht opnieuw getoetst aan de actuele
+  gegevens. Zo nodig probeert de planner minder vroeg te
   ontladen om de extra voorraad van het wachtplan te behouden; die extra
   voorraad krijgt geen geldwaarde in de vergelijking. Deelinkoop geeft de
   reserve niet vrij. Bij herberekening wordt de
