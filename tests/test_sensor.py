@@ -4,7 +4,7 @@ import sys
 import types
 import unittest
 from unittest.mock import Mock, patch
-from datetime import datetime
+from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
 from test_support import install_package_stub
@@ -36,6 +36,9 @@ def _install_homeassistant_stubs() -> None:
     core.callback = lambda function: function
 
     sys.modules.setdefault("homeassistant.helpers", types.ModuleType("homeassistant.helpers"))
+    event = sys.modules.setdefault("homeassistant.helpers.event", types.ModuleType("homeassistant.helpers.event"))
+    if not hasattr(event, "async_track_point_in_time"):
+        setattr(event, "async_track_point_in_time", Mock())
     sys.modules.setdefault("homeassistant.helpers.entity_registry", types.ModuleType("homeassistant.helpers.entity_registry"))
     entity_platform = sys.modules.setdefault(
         "homeassistant.helpers.entity_platform",
@@ -48,8 +51,21 @@ def _install_homeassistant_stubs() -> None:
     )
 
     class CoordinatorEntity:
+        async_on_remove = Mock()
+        async_write_ha_state = Mock()
+
         def __init__(self, coordinator):
             self.coordinator = coordinator
+
+        @property
+        def available(self):
+            return self.coordinator.last_update_success
+
+        async def async_added_to_hass(self):
+            self.async_on_remove(self.coordinator.async_add_listener(self._handle_coordinator_update))
+
+        def _handle_coordinator_update(self):
+            self.async_write_ha_state()
 
         @classmethod
         def __class_getitem__(cls, item):
@@ -60,6 +76,7 @@ def _install_homeassistant_stubs() -> None:
     util = sys.modules.setdefault("homeassistant.util", types.ModuleType("homeassistant.util"))
     dt_module = sys.modules.setdefault("homeassistant.util.dt", types.ModuleType("homeassistant.util.dt"))
     dt_module.as_local = lambda value: value.astimezone(ZoneInfo('Europe/Amsterdam'))
+    setattr(dt_module, "now", lambda: datetime.now(ZoneInfo("Europe/Amsterdam")))
     util.dt = dt_module
 
     coordinator_module = types.ModuleType("custom_components.smart_energy_planner.coordinator")
@@ -138,6 +155,142 @@ class BatteryRecorderAttributesTest(unittest.TestCase):
                 for key in entity._unrecorded_attributes:
                     self.assertIn(key, live)
 
+
+
+class BatteryStrategyBoundaryTest(unittest.IsolatedAsyncioTestCase):
+    @staticmethod
+    def window(start, end, mode):
+        return dict(start=start, end=end, mode=mode)
+
+    async def asyncSetUp(self):
+        from custom_components.smart_energy_planner import sensor
+
+        self.now = datetime.fromisoformat("2026-11-30T07:36:00+01:00")
+        self.data = types.SimpleNamespace(
+            battery_strategy="accu_uit", battery_soc_percent=60,
+            battery_energy_available_kwh=5, battery_remaining_capacity_kwh=4,
+            planned_battery_mode_windows=[], estimated_battery_mode_windows=[],
+        )
+        self.coordinator = Mock(
+            data=self.data, last_update_success=True, async_add_listener=Mock(),
+            async_request_refresh=Mock(),
+        )
+        self.entity = BatteryStrategySensor(
+            self.coordinator, Mock(spec=["entry_id", "title"], entry_id="b", title="Accu"),
+        )
+        self.entity.hass = object()
+        self.entity.async_on_remove = Mock()
+        self.writes = []
+        self.entity.async_write_ha_state = lambda: self.writes.append(self.entity.native_value)
+        self.cancellations = []
+
+        def track(*args):
+            cancel = Mock()
+            self.cancellations.append(cancel)
+            return cancel
+
+        self.track = Mock(side_effect=track)
+        self.enterContext(patch.object(sensor, "async_track_point_in_time", self.track))
+        self.enterContext(patch.object(sensor.dt_util, "now", side_effect=lambda: self.now))
+
+    def fire_at(self, at):
+        _, action, scheduled = self.track.call_args.args
+        self.now = datetime.fromisoformat(at)
+        self.assertGreaterEqual(self.now.astimezone(timezone.utc), scheduled)
+        action(scheduled)
+
+    async def test_starts_and_stops_without_replanning_and_switches_directly(self):
+        self.data.planned_battery_mode_windows = [
+            self.window("2026-11-30T07:45+01:00", "2026-11-30T08:00+01:00", "ontladen"),
+            self.window("2026-11-30T08:00+01:00", "2026-11-30T08:30+01:00", "laden_van_net"),
+        ]
+        self.data.estimated_battery_mode_windows = [
+            self.window("2026-11-30T08:30+01:00", "2026-11-30T09:00+01:00", "ontladen_naar_net"),
+        ]
+        await self.entity.async_added_to_hass()
+        self.assertEqual(self.entity.native_value, "accu_uit")
+        for at in ("07:45", "08:00", "08:30"):
+            self.assertEqual(self.track.call_args.args[2], datetime.fromisoformat(f"2026-11-30T{at}+01:00"))
+            self.fire_at(f"2026-11-30T{at}+01:00")
+        self.assertEqual(self.writes, ["ontladen", "laden_van_net", "accu_uit"])
+        self.assertEqual(self.track.call_count, 3)
+        self.assertEqual(self.data.battery_strategy, "accu_uit")
+        self.coordinator.async_request_refresh.assert_not_called()
+
+    async def test_replacement_unavailability_and_unload_cancel_pending_callbacks(self):
+        self.data.planned_battery_mode_windows = [
+            self.window("2026-11-30T07:45+01:00", "2026-11-30T08:15+01:00", "ontladen"),
+        ]
+        await self.entity.async_added_to_hass()
+        listener = self.coordinator.async_add_listener.call_args.args[0]
+        _, stale, at = self.track.call_args.args
+        self.data.planned_battery_mode_windows = [
+            self.window("2026-11-30T07:50+01:00", "2026-11-30T08:20+01:00", "ontladen_naar_net"),
+        ]
+        listener()
+        self.cancellations[0].assert_called_once_with()
+        stale(at)
+        self.assertEqual(self.writes, ["accu_uit"])
+        self.assertEqual(self.track.call_args.args[2], datetime.fromisoformat("2026-11-30T07:50+01:00"))
+        self.coordinator.last_update_success = False
+        listener()
+        self.cancellations[1].assert_called_once_with()
+        self.assertEqual(self.track.call_count, 2)
+        self.coordinator.last_update_success = True
+        self.now = datetime.fromisoformat("2026-11-30T07:51+01:00")
+        listener()
+        self.assertEqual(self.writes[-1], "ontladen_naar_net")
+        _, stale, at = self.track.call_args.args
+        cleanup = self.entity.async_on_remove.call_args.args[0]
+        cleanup()
+        self.cancellations[2].assert_called_once_with()
+        before = len(self.writes)
+        stale(at)
+        self.assertEqual(len(self.writes), before)
+        self.assertEqual(self.track.call_count, 3)
+
+    async def test_late_callback_skips_elapsed_block_and_handles_repeated_hour(self):
+        self.now = datetime.fromisoformat("2026-10-25T02:05+02:00").astimezone(ZoneInfo("Europe/Amsterdam"))
+        self.data.planned_battery_mode_windows = [
+            self.window("2026-10-25T02:15+02:00", "2026-10-25T02:45+02:00", "ontladen"),
+            self.window("2026-10-25T02:15+01:00", "2026-10-25T02:45+01:00", "laden_met_zonne_energie"),
+        ]
+        await self.entity.async_added_to_hass()
+        self.assertEqual(self.track.call_args.args[2].isoformat(), "2026-10-25T00:15:00+00:00")
+        self.fire_at("2026-10-25T02:10+01:00")
+        self.assertEqual(self.writes, ["accu_uit"])
+        self.fire_at("2026-10-25T02:15+01:00")
+        self.assertEqual(self.writes[-1], "laden_met_zonne_energie")
+
+    async def test_empty_replacement_plan_stops_and_cancels(self):
+        self.data.planned_battery_mode_windows = [
+            self.window("2026-11-30T07:30+01:00", "2026-11-30T08:15+01:00", "ontladen"),
+        ]
+        await self.entity.async_added_to_hass()
+        self.assertEqual(self.entity.native_value, "ontladen")
+        self.data.planned_battery_mode_windows = []
+        self.coordinator.async_add_listener.call_args.args[0]()
+        self.cancellations[0].assert_called_once_with()
+        self.assertEqual(self.track.call_count, 1)
+        self.assertEqual(self.writes, ["accu_uit"])
+
+    async def test_missing_soc_disables_timer_and_full_battery_does_not_grid_charge(self):
+        self.data.planned_battery_mode_windows = [
+            self.window("2026-11-30T07:45+01:00", "2026-11-30T08:15+01:00", "laden_van_net"),
+            self.window("2026-11-30T08:15+01:00", "2026-11-30T08:45+01:00", "ontladen"),
+        ]
+        self.data.next_discharge_window_start = "2026-11-30T08:15+01:00"
+        self.data.battery_soc_percent = None
+        await self.entity.async_added_to_hass()
+        self.track.assert_not_called()
+        self.assertEqual(self.entity.native_value, "accu_uit")
+        self.data.battery_soc_percent = 100
+        self.data.battery_remaining_capacity_kwh = 0
+        self.coordinator.async_add_listener.call_args.args[0]()
+        self.fire_at("2026-11-30T07:45+01:00")
+        self.assertEqual(self.writes[-1], "laden_met_zonne_energie")
+        self.fire_at("2026-11-30T08:15+01:00")
+        self.assertEqual(self.writes[-1], "ontladen")
 
 
 class CheapestPriceWindowStartSensorTest(unittest.TestCase):

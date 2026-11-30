@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable, Iterator
 from datetime import datetime, timedelta, timezone
 
 from homeassistant.components.sensor import SensorDeviceClass, SensorEntity
@@ -10,6 +11,7 @@ from homeassistant.const import UnitOfEnergy
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers.event import async_track_point_in_time
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from homeassistant.util import dt as dt_util
 
@@ -31,9 +33,6 @@ _BATTERY_STRATEGY_OPTIONS = [
     "ontladen",
     "ontladen_naar_net",
 ]
-
-
-_FULL_BATTERY_EARLY_DISCHARGE_LOOKAHEAD_HOURS = 3.0
 
 
 def _planner_entity_name(entry: ConfigEntry, suffix: str) -> str:
@@ -429,9 +428,77 @@ class BatteryStrategySensor(BatteryPlannerSensor):
         entry: ConfigEntry,
     ) -> None:
         super().__init__(coordinator, entry, "battery_strategy", "Battery Strategy", "battery_strategy")
+        self._boundary_unsub: Callable[[], None] | None = None
+        self._boundary_generation = 0
+
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        self.async_on_remove(self._cancel_boundary)
+        self._schedule_boundary()
+
+    @callback
+    def _cancel_boundary(self) -> None:
+        self._boundary_generation += 1
+        if self._boundary_unsub is not None:
+            self._boundary_unsub()
+            self._boundary_unsub = None
+
+    def _execution_windows(self) -> Iterator[tuple[datetime, datetime, str]]:
+        """Yield only executable, known-price commands, not the graph forecast."""
+        data = self.coordinator.data
+        if getattr(data, "battery_soc_percent", None) is None:
+            return
+        for window in data.planned_battery_mode_windows:
+            mode = window.get("mode")
+            if not isinstance(mode, str) or mode == "accu_uit" or mode not in _BATTERY_STRATEGY_OPTIONS:
+                continue
+            start = _parse_datetime(window.get("start"))
+            end = _parse_datetime(window.get("end"))
+            if start is None or end is None:
+                continue
+            start, end = start.astimezone(timezone.utc), end.astimezone(timezone.utc)
+            if start < end:
+                yield start, end, mode
+
+    @callback
+    def _schedule_boundary(self) -> None:
+        self._cancel_boundary()
+        if not self.available:
+            return
+        now = dt_util.now().astimezone(timezone.utc)
+        boundary = min(
+            (at for start, end, _ in self._execution_windows() for at in (start, end) if at > now),
+            default=None,
+        )
+        if boundary is None:
+            return
+        generation = self._boundary_generation
+
+        @callback
+        def boundary_reached(_now: datetime) -> None:
+            if generation != self._boundary_generation:
+                return
+            self._boundary_unsub = None
+            self._schedule_boundary()
+            self.async_write_ha_state()
+
+        self._boundary_unsub = async_track_point_in_time(self.hass, boundary_reached, boundary)
+
+    @callback
+    def _handle_coordinator_update(self) -> None:
+        self._schedule_boundary()
+        super()._handle_coordinator_update()
 
     @property
     def native_value(self):
+        now = dt_util.now().astimezone(timezone.utc)
+        mode = next(
+            (mode for start, end, mode in self._execution_windows() if start <= now < end),
+            "accu_uit",
+        )
+        if mode != "laden_van_net":
+            return mode
+
         data: PlannerResult = self.coordinator.data
         usable_energy_kwh = getattr(data, "battery_energy_available_kwh", 0.0)
         usable_capacity_kwh = max(
@@ -440,25 +507,11 @@ class BatteryStrategySensor(BatteryPlannerSensor):
             + getattr(data, "battery_remaining_capacity_kwh", 0.0)
             - (getattr(data, "battery_total_energy_kwh", 0.0) - usable_energy_kwh),
         )
-        normalized_mode = normalize_full_battery_charge_mode(
-            mode=data.battery_strategy,
+        return normalize_full_battery_charge_mode(
+            mode=mode,
             usable_energy_kwh=usable_energy_kwh,
             usable_capacity_kwh=usable_capacity_kwh,
         )
-        if normalized_mode not in _BATTERY_STRATEGY_OPTIONS:
-            return "accu_uit"
-
-        battery_is_physically_full = getattr(data, "battery_remaining_capacity_kwh", 0.0) <= 0.05
-        if battery_is_physically_full and normalized_mode in ("laden_van_net", "laden_met_zonne_energie"):
-            now = dt_util.now()
-            next_discharge_start = _parse_datetime(getattr(data, "next_discharge_window_start", None))
-            next_discharge_end = _parse_datetime(getattr(data, "next_discharge_window_end", None))
-            if next_discharge_start is not None and (next_discharge_end is None or now < next_discharge_end):
-                hours_until_discharge = (next_discharge_start - now).total_seconds() / 3600
-                if 0.0 <= hours_until_discharge <= _FULL_BATTERY_EARLY_DISCHARGE_LOOKAHEAD_HOURS:
-                    return "ontladen"
-
-        return normalized_mode
 
 
 class BatteryProfitSensor(PlannerSensor):
