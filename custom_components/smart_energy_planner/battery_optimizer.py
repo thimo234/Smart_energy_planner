@@ -183,6 +183,44 @@ def executable_windows(windows, cutoff):
     return result
 
 
+def home_discharge_commitment(state, windows, now):
+    """Keep the first published home block following a charge fixed."""
+    now = instant(now)
+    previous = state.get('windows', ())
+    original = state.get('home_discharge_commitment')
+    new_charges = [w for w in previous if original
+                   and battery_direction(w['mode']) == 'charge'
+                   and instant(original[2]) < instant(w['start']) <= now
+                   and (instant(original[0]) <= instant(w['start'])
+                        or any(home['mode'] == HOME and not home.get('standby')
+                               and instant(home['start']) >= instant(w['end'])
+                               for home in previous))]
+    if original and not new_charges and (
+            instant(original[2]) <= now or any(battery_direction(w['mode']) == 'charge'
+                and instant(w['start']) == instant(original[2]) for w in windows)):
+        return original
+    boundary = max([now, *(instant(w['end']) for w in new_charges)])
+    # A home-only schedule is not evidence that a specific charge was paired
+    # with it. Seed only from a published charge and its subsequent home use.
+    charge_start = instant(new_charges[0]['start']) if new_charges else None
+    start = end = None
+    for window in windows:
+        begin, finish = instant(window['start']), instant(window['end'])
+        if battery_direction(window['mode']) == 'charge' and start is None:
+            charge_start = instant(window['start'])
+            boundary = max(boundary, finish)
+            continue
+        if charge_start is None or finish <= boundary:
+            continue
+        if window['mode'] != HOME or window.get('standby') or (end and begin != end):
+            if start is not None:
+                break
+            continue
+        start = start or begin
+        end = finish
+    return [start.isoformat(), end.isoformat(), charge_start.isoformat()] if start is not None else None
+
+
 def command_key(windows, now, *, include_standby=False):
     """Identify remaining mode transitions; economic replay also matches standby."""
     result = []

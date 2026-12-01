@@ -613,6 +613,7 @@ def plan_segment_discharge_kwh(
     slots: list[dict[str, Any]],
     available_energy_kwh: float,
     max_discharge_kw: float,
+    commitment: tuple[datetime, datetime] | None = None,
 ) -> dict[datetime, float]:
     """Plan discharge across deficit slots, prioritizing expensive slots."""
 
@@ -637,12 +638,16 @@ def plan_segment_discharge_kwh(
         return {}
 
     total_required_kwh = sum(float(slot["required_kwh"]) for slot in deficit_slots)
-    if available_energy_kwh >= total_required_kwh:
+    if commitment is None and available_energy_kwh >= total_required_kwh:
         return {cast(datetime, slot["start"]): round(float(slot["required_kwh"]), 6) for slot in deficit_slots}
 
     remaining_energy_kwh = available_energy_kwh
     planned_discharge: dict[datetime, float] = {}
-    for slot in order_discharge_price_bands(deficit_slots):
+    priority = sorted((s for s in deficit_slots
+                       if commitment and commitment[0] <= s['start'] < commitment[1]),
+                      key=lambda s: s['start'])
+    remaining = [s for s in deficit_slots if not commitment or s['start'] >= commitment[1]]
+    for slot in priority + order_discharge_price_bands(remaining):
         if remaining_energy_kwh <= 0:
             break
         assigned_kwh = min(float(slot["required_kwh"]), remaining_energy_kwh)

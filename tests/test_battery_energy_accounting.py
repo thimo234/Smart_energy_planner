@@ -120,7 +120,7 @@ def replay_full_plan(snapshot="2026_09_17", timestamp="2026-09-17T12:33:32+02:00
     return now, slots, result
 
 
-def energy_trace(now, slots, windows, initial=6.8, max_charge=3):
+def energy_trace(now, slots, windows, initial=6.8, max_charge=3, max_discharge=3):
     """Integrate mode duration and forecast power without clamping to capacity."""
     energy = initial
     trace = []
@@ -131,7 +131,7 @@ def energy_trace(now, slots, windows, initial=6.8, max_charge=3):
             hours = max(0, (end - start).total_seconds() / 3600)
             net_kw = slot["net_solar_kwh"] / slot["hours"]
             rate = {"laden_van_net": max_charge, "laden_met_zonne_energie": min(max_charge, max(0, net_kw)),
-                    "ontladen": -min(3, max(0, -net_kw)), "ontladen_naar_net": -3,
+                    "ontladen": -min(max_discharge, max(0, -net_kw)), "ontladen_naar_net": -max_discharge,
                     "accu_uit": 0}[window["mode"]]
             energy += hours * rate
             if hours:

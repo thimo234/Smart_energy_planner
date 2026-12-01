@@ -547,6 +547,13 @@ gedeeltelijke laadfase of een herlading boven de geldende ondergrens toestonden.
   Veilige ondergrens, extra reserve, vermogenslimieten
   en cyclusvergrendeling blijven gelden. Nieuwe netlading moet de minimumwinst
   zelfstandig blijven halen; export houdt de bestaande winstbescherming.
+- Geef bij herplanning van gemeten voorraad boven de reserve zonder vervangend
+  laadplan het oorspronkelijk gepubliceerde huishoudelijke ontlaadblok na het
+  laden voorrang. Bewaar ook het oorspronkelijke einde bij lagere huisvraag.
+  Zet reststroom pas na die grens in voor eigen verbruik bij een bekend positief
+  tarief: eerst de hoogste prijs, maar bij minder dan 1,5 ct/kWh verschil het
+  vroegere moment. Deze toewijzing geeft geen toestemming voor export of voor
+  een nieuwe netlading.
 - Houd rekening met de instelbare minimumwinst per kWh en bekende latere
   tarieven. Toon ook het bijbehorende latere ontladen; een laadplan zonder
   onderbouwing aan de afnamekant is onvoldoende.

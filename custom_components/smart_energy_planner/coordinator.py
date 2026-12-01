@@ -122,7 +122,7 @@ from .battery_optimizer import (
     MIN_BATTERY_PAUSE,
     battery_direction, battery_timing_context, enforce_battery_block_timing,
     evaluate_battery_plan, executable_windows, instant, next_battery_timing_state, night_topup_target,
-    optimize_battery_plan,
+    home_discharge_commitment, optimize_battery_plan,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -1353,8 +1353,14 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
         result.planned_battery_mode_schedule = [w for w in result.planned_battery_mode_schedule
                                                if instant(w["at"]) < instant(cutoff)]
         result.planned_battery_mode_schedule.append({"at": cutoff.isoformat(), "mode": "accu_uit"})
+        prior_timing = getattr(self, '_battery_block_timing', {})
+        published = home_discharge_commitment(prior_timing, prior_timing.get('windows', ()), now)
+        if not prior_timing.get('home_discharge_commitment') and published and instant(published[2]) <= instant(now):
+            prior_timing = {**prior_timing, 'home_discharge_commitment': published}
+        commitment = home_discharge_commitment(prior_timing, result.planned_battery_mode_windows, now)
         self._battery_block_timing = next_battery_timing_state(
             result.planned_battery_mode_windows, now, self._battery_block_context(now))
+        self._battery_block_timing['home_discharge_commitment'] = commitment
         # Stop evidence belongs to the published plan, even if the optimizer
         # found no candidate and its trial state was discarded. Save it before
         # the previous execution history is replaced by the new plan.
@@ -4507,6 +4513,26 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
             and not getattr(self, "_battery_require_profitable_cycle", False)
             and cycle_floor >= no_charge_reserve_kwh - 1e-9
         )
+        commitment = None
+        if redispatch_measured_stock and initial_usable_energy_kwh > no_charge_reserve_kwh + 1e-9:
+            timing = getattr(self, '_battery_block_timing', {})
+            published = home_discharge_commitment(timing, timing.get('windows', ()), now)
+            if published and instant(published[2]) <= instant(now):
+                commitment = tuple(datetime.fromisoformat(value).astimezone(now.tzinfo)
+                                   if now.tzinfo else datetime.fromisoformat(value)
+                                   for value in published[:2])
+                # Preserve the physical power/demand density at a partial slot.
+                split_slots = []
+                for slot in slots:
+                    begin, end = slot['start'], slot['end']
+                    cuts = [begin, *(edge for edge in commitment if instant(begin) < instant(edge) < instant(end)), end]
+                    for left, right in zip(cuts, cuts[1:]):
+                        hours = (instant(right) - instant(left)).total_seconds() / 3600
+                        fraction = hours / float(slot['hours'])
+                        split_slots.append({**slot, 'start': left, 'end': right, 'hours': hours,
+                            **{key: float(slot[key]) * fraction
+                               for key in ('net_solar_kwh', 'solar_kwh', 'demand_kwh') if key in slot}})
+                slots = split_slots
 
         def home_eligible(slot):
             if redispatch_measured_stock:
@@ -4811,6 +4837,7 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                 charge_stock(margin_stock, slots, max(now, slot_start), topup_end,
                              "laden_met_zonne_energie", max_charge_kw)
                 redispatch_measured_stock = False
+                commitment = None
                 simulated_discharge_session_started = False
                 cycle_floor = no_charge_reserve_kwh
                 simulated_charge_incomplete = False
@@ -4902,9 +4929,11 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
             discharge_slots = planning_slots if arbitrage is None or loss_completion_enabled else [slot for slot in planning_slots
                 if slot.get("price_known", True) and float(slot["import_price"]) + 1e-9 >= arbitrage[2] + battery_min_profit]
             planned_discharge_kwh = plan_segment_discharge_kwh(
-                slots=[s for s in discharge_slots if home_eligible(s)],
+                slots=[s for s in discharge_slots if home_eligible(s)
+                       and (commitment is None or s.get('price_known', True))],
                 available_energy_kwh=discharge_budget_kwh,
                 max_discharge_kw=max_discharge_kw,
+                commitment=commitment,
             )
             total_segment_battery_demand_kwh = sum(
                 max(0.0, -float(slot.get("net_solar_kwh", 0.0))) for slot in segment_slots
@@ -4958,7 +4987,22 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
 
             reserve_fallback = (cycle_floor >= no_charge_reserve_kwh - 0.005
                                 and not getattr(self, "_battery_require_profitable_cycle", False))
-            if (reserve_fallback or sunk_stock_before_refill) and self._cycle_export_enabled:
+            if commitment is not None:
+                # Only true surplus after all household allocations can be
+                # exported. Keep the original household block itself intact.
+                forced_export_kwh = self._plan_segment_export_kwh(
+                    slots=[s for s in segment_slots if instant(s['start']) >= instant(commitment[1])
+                           and export_profitable(s)
+                           and (reserve_fallback or sunk_stock_before_refill or (
+                               _export_allowed_from is not None and s['start'] >= _export_allowed_from))
+                           and not (before_first_charge_phase and first_charge_phase_start is not None
+                                    and s['end'] > first_charge_phase_start - timedelta(minutes=30))],
+                    available_energy_kwh=discharge_budget_kwh if self._cycle_export_enabled else 0.,
+                    total_segment_demand_kwh=sum(planned_discharge_kwh.values()),
+                    max_discharge_kw=max_discharge_kw,
+                )
+                has_export_surplus = False
+            elif (reserve_fallback or sunk_stock_before_refill) and self._cycle_export_enabled:
                 # One shared budget ranks avoidable imports and actual export
                 # revenue together. Cheaper early home demand must not consume
                 # stock that can earn more in a later export slot.
@@ -4991,15 +5035,17 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                 for s in segment_slots if home_eligible(s)
                 and not any(s['end'] > w['start'] and s['start'] < w['end']
                             for w in charge_windows)]
-            planned_discharge_kwh = bundle_slot_allocations(
-                home_bundle_candidates, planned_discharge_kwh,
-            )
+            if commitment is None:
+                planned_discharge_kwh = bundle_slot_allocations(
+                    home_bundle_candidates, planned_discharge_kwh,
+                )
             forced_export_kwh = bundle_slot_allocations(
                 [{**s, "price": s["export_price"], "capacity_kwh": max(0.,
                     max_discharge_kw * float(s["hours"])
                     - min(max_discharge_kw * float(s["hours"]),
                           max(0., -float(s["net_solar_kwh"]))))}
                  for s in segment_slots if export_profitable(s)
+                 and (commitment is None or instant(s['start']) >= instant(commitment[1]))
                  and not any(s['end'] > w['start'] and s['start'] < w['end']
                              for w in charge_windows)
                  and (_export_allowed_from is None or s['start'] >= _export_allowed_from)
@@ -5042,7 +5088,7 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                 segment_slot_end = segment_slot["end"]
                 segment_discharge_kwh = float(planned_discharge_kwh.get(segment_slot_start, 0.0))
                 remaining_planned_discharge_kwh = suffix_discharge_kwh[segment_slot_start]
-                if reserve_loss_allowed:
+                if reserve_loss_allowed and commitment is None:
                     remaining_slots = [s for s in segment_slots if s['start'] >= segment_slot_start]
                     remaining_home = plan_segment_discharge_kwh(
                         slots=[s for s in remaining_slots if home_eligible(s)],
@@ -5092,7 +5138,7 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                                             and not charge_phase_imminent)
                 # Sunk-stock ranking cannot override the above-reserve guard.
                 within_export_window = within_export_window and export_profitable(segment_slot)
-                if reserve_loss_allowed and self._cycle_export_enabled:
+                if reserve_loss_allowed and self._cycle_export_enabled and commitment is None:
                     # Reallocate from the actual remaining stock, not from an
                     # earlier above-reserve forecast that may have been capped.
                     remaining = max(0.0, energy_before_slot - cycle_floor
@@ -5169,7 +5215,7 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                 if relaxed_home:
                     segment_export_kwh = 0.0
                     within_export_window = False
-                    if energy_before_slot > no_charge_reserve_kwh + 1e-9:
+                    if commitment is None and energy_before_slot > no_charge_reserve_kwh + 1e-9:
                         segment_discharge_kwh = 0.0
                 if not home_eligible(segment_slot):
                     segment_discharge_kwh = 0.0
@@ -5316,7 +5362,7 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                 # Budget its worst-case use independently of the forecast and
                 # of any unmeasured refill. A refresh starts at measured SOC.
                 transition_discharge = False
-                if (mode == "accu_uit" and segment_slot.get("solar_transition") == "tail"
+                if (commitment is None and mode == "accu_uit" and segment_slot.get("solar_transition") == "tail"
                         and not suppress_discharge and segment_slot.get("price_known", True)
                         and discharge_profitable(segment_slot, "import_price")
                         and max_discharge_kw > 0):
