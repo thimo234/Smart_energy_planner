@@ -236,7 +236,7 @@ class ApprovedAllocationBundlingTest(unittest.TestCase):
         self.assertEqual(active[1]['start'], slots[2]['start'].isoformat())
         self.assertAlmostEqual(energy_trace(h.now, slots, windows, initial=3.)[-1][1], 2., delta=.005)
 
-    def test_below_reserve_loss_export_one_cent_band_is_not_transitive(self):
+    def test_below_reserve_loss_export_price_band_is_not_transitive(self):
         h, slots = self.loss_export_fixture()
         for i, (slot, price) in enumerate(zip(slots, [.400, .409, .418])):
             slot.update(start=h.now+timedelta(minutes=30*i),
@@ -273,7 +273,7 @@ class ApprovedAllocationBundlingTest(unittest.TestCase):
                          {slots[0]['start']: .25, slots[2]['start']: .25})
 
     def test_long_gap_is_compacted_only_within_strict_price_band(self):
-        for price, joined in ((.409, True), (.410, False), (.411, False)):
+        for price, joined in ((.414, True), (.415, False), (.416, False)):
             with self.subTest(price=price):
                 slots = self.candidates([.400, price, price, .400], minutes=30)
                 result = self.bundle(slots, [.5, 0., 0., .5])
@@ -282,7 +282,7 @@ class ApprovedAllocationBundlingTest(unittest.TestCase):
 
     def test_long_price_band_compacts_real_household_commands(self):
         from test_battery_energy_accounting import coordinator
-        for peak, joined in ((.409, True), (.410, False)):
+        for peak, joined in ((.414, True), (.415, False)):
             with self.subTest(peak=peak):
                 slots = self.candidates([peak, .400, .400, peak], minutes=30)
                 now = slots[0]['start']

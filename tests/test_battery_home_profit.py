@@ -1,4 +1,4 @@
-"""Reserve redispatch may use cost-covering stock, without waiving export rules."""
+"""Reserve redispatch may use stock below cost, without waiving export rules."""
 import unittest
 
 import test_battery_bound_cycle_policy as bound_policy
@@ -22,9 +22,12 @@ class HouseholdProfitTest(unittest.TestCase):
         self.assertAlmostEqual(energy_trace(h.now, slots, windows, initial=10.)[-1][1], 10.)
         return windows
 
-    def test_morning_reserve_discharge_waits_for_cost_coverage(self):
+    def test_household_can_use_stock_below_cost_without_spending_reserve(self):
         h = self.fixture()
-        self.assert_no_discharge(h, h.slots(count=4, home=1., price=.231))
+        slots = h.slots(count=4, home=1., price=.15)
+        windows = h.build(slots, 8.)
+        self.assertTrue(any(w['mode'] == 'ontladen' for w in windows), windows)
+        self.assertAlmostEqual(energy_trace(h.now, slots, windows, initial=10.)[-1][1], 6.)
 
     def test_exact_minimum_profit_is_allowed(self):
         h = self.fixture()
@@ -38,12 +41,13 @@ class HouseholdProfitTest(unittest.TestCase):
         windows = h.build(h.slots(count=4, home=1., price=.33199), 8.)
         self.assertTrue(any(w['mode'] == 'ontladen' for w in windows), windows)
 
-    def test_realized_credit_does_not_waive_the_slot_floor(self):
+    def test_realized_credit_does_not_unlock_discharge_at_negative_import(self):
         h = self.fixture(credit=100.)
-        self.assert_no_discharge(h, h.slots(count=4, home=1., price=.231))
+        self.assert_no_discharge(h, h.slots(count=4, home=1., price=-.01))
 
-    def test_expensive_remaining_lot_cannot_be_hidden_by_historical_anchor(self):
+    def test_expensive_remaining_lot_is_protected_in_new_cycle(self):
         h = self.fixture(cost=.10, lots=[[7., .10], [1., .50]])
+        h.c._battery_require_profitable_cycle = True
         self.assert_no_discharge(h, h.slots(count=4, home=1., price=.40))
 
     def test_profitable_evening_cannot_subsidize_morning(self):
@@ -58,9 +62,9 @@ class HouseholdProfitTest(unittest.TestCase):
         self.assertTrue(any(w['mode'] == 'ontladen' and
             w['start'] >= morning_end for w in windows), windows)
 
-    def test_cost_covering_household_leg_does_not_waive_export_rules(self):
+    def test_below_cost_household_leg_does_not_unlock_export(self):
         h = self.fixture()
-        slots = h.slots(count=4, home=1., price=.311)
+        slots = h.slots(count=4, home=1., price=.15)
         for slot in slots:
             slot['export_price'] = .80
         windows = h.build(slots, 8.)
@@ -75,19 +79,20 @@ class HouseholdProfitTest(unittest.TestCase):
         windows = h.build(slots, 8.)
         self.assertTrue(any(w['mode'] == 'ontladen' for w in windows), windows)
 
-    def test_legacy_historical_anchor_alone_protects_existing_stock(self):
+    def test_legacy_historical_anchor_alone_still_protects_new_cycle(self):
         h = self.fixture()
         h.c._battery_margin_state = None
+        h.c._battery_require_profitable_cycle = True
         self.assert_no_discharge(h, h.slots(count=4, home=1., price=.231))
 
-    def test_estimated_prices_do_not_unlock_break_even_redispatch(self):
+    def test_estimated_prices_do_not_unlock_below_cost_redispatch(self):
         h = self.fixture()
-        slots = h.slots(count=4, home=1., price=.311)
+        slots = h.slots(count=4, home=1., price=.15)
         for slot in slots:
             slot['price_known'] = False
         self.assert_no_discharge(h, slots)
 
-    def test_new_cycle_profit_proof_does_not_use_break_even_redispatch(self):
+    def test_new_cycle_profit_proof_does_not_use_relaxed_redispatch(self):
         h = self.fixture()
         h.c._battery_require_profitable_cycle = True
         self.assert_no_discharge(h, h.slots(count=4, home=1., price=.311))

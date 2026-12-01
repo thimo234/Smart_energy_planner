@@ -3795,7 +3795,7 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
 
 
             # Consolidate energy within chronological, profitable same-source
-            # runs whose TOTAL price spread is at most one cent. Do not bridge
+            # runs whose TOTAL price spread is below 1.5 cents. Do not bridge
             # unavailable slots, a source change, or a larger price excursion.
             selection_before_bundling = list(selected_for_cycle)
             for kind in ("solar", "grid"):
@@ -4500,6 +4500,8 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
         # Without a replacement charge or a committed full cycle, replan only
         # the stock already measured in the battery. Do not use the relaxed
         # outlet to prove new charging, waive export margin, or lower reserve.
+        # Its purchase cost is sunk: any known positive import price makes
+        # serving household demand worthwhile, even below acquisition cost.
         redispatch_measured_stock = (
             not charge_windows and not charge_session_started
             and not getattr(self, "_battery_require_profitable_cycle", False)
@@ -4510,8 +4512,7 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
             if redispatch_measured_stock:
                 if not slot.get("price_known", True):
                     return home_profitable(slot)
-                return (float(slot["import_price"]) > 0
-                        and discharge_profitable(slot, "import_price", 0.0))
+                return float(slot["import_price"]) > 0
             return home_profitable(slot)
 
         observed_margin_state = dict(at=now.isoformat(), energy=initial_usable_energy_kwh,

@@ -270,10 +270,10 @@ afronding gebonden.
 Bundelen verandert de werkelijke energieverdeling en opdrachten, niet alleen
 de grafiek. Compacteer blokken in dezelfde modus binnen een aaneengesloten
 reeks uitvoerbare slots met een bekende prijs die over de hele groep **strikt
-minder dan EUR 0,01/kWh** verschilt, ook als het oorspronkelijke idle-gat 15
+minder dan EUR 0,015/kWh** (1,5 cent) verschilt, ook als het oorspronkelijke idle-gat 15
 minuten of langer is. Vergelijk niet alleen opeenvolgende prijzen: 0,400 / 0,409
 / 0,418 vormt niet één prijsband. Los daarvan mag de bestaande korte-gatenregel
-een uitvoerbaar idle-gat van strikt minder dan 15 minuten sluiten. Precies één
+een uitvoerbaar idle-gat van strikt minder dan 15 minuten sluiten. Precies 1,5
 cent verschilt te veel voor prijsbundeling, ongeacht de korte-gatenregel.
 
 Herdistributie behoudt het energiebudget en respecteert laad-/ontlaadvermogen,
@@ -294,7 +294,7 @@ huisverbruik en totaal op de aanwezige energie boven de vaste cyclusvloer.
 Opnieuw rangschikken mag een eerder uitvoerbaar kort gat niet ongemerkt
 terugbrengen. Regressies dekken verliesexport met 10-minutenslots
 (EUR 0,40/0,20/0,50), refresh/JSON-herstel, huisverbruik, precies 15 minuten,
-onbekende prijzen en niet-transitieve ééncentbanden.
+onbekende prijzen en niet-transitieve prijsbanden.
 
 De lokale exporttoets beschermt conservatief de duurste resterende bekende lot
 en de historische netinkoopprijs; zij optimaliseert geen aparte verkoop van
@@ -305,8 +305,8 @@ toelaten. Omzettingsverlies/slijtage worden nog niet apart gemodelleerd.
 
 Bij herplanning zonder vervangend laadblok of lopende laadfase mag bestaande
 gemeten voorraad boven de hogere reserve naar huishoudelijk gebruik op de
-duurste resterende bekende uren. Daarvoor moet de vermeden inkoop minstens de
-bekende aanschafprijs dekken, zonder toeslag voor minimumwinst. Dit geeft geen
+duurste resterende bekende uren. Bij een positief tarief gelden noch de
+historische aanschafprijs als ondergrens, noch de minimumwinst. Dit geeft geen
 toestemming voor nieuwe netlading, export of ontladen onder die reserve.
 Export houdt de bovenstaande acquisitiewinstbescherming. Zonder nieuw rendabel
 laadblok ontlaadt de planner tot de
@@ -527,24 +527,24 @@ gedeeltelijke laadfase of een herlading boven de geldende ondergrens toestonden.
   worden gepland. Een klein beetje zon mag benodigd netladen niet blokkeren.
 - Vermijd onnodige onderbrekingen bij gelijke prijzen. Een pauze vanwege een
   werkelijk duurder tarief kan wel logisch zijn en moet zichtbaar zijn.
-- Gewijzigd op 1 oktober: bij prijsverschillen van maximaal **EUR 0,01/kWh
-  (1 cent)** krijgen minder schakelingen en zoveel mogelijk aaneengesloten
+- Bij een totaal prijsverschil van minder dan **EUR 0,015/kWh (1,5 cent)**
+  krijgen minder schakelingen en zoveel mogelijk aaneengesloten
   uitperiodes voorrang boven kleine tariefvoordelen. Dit geldt voor laden en
   ontladen, ook in toekomstige vensters. Dit vervangt de band van 0,5 cent
   die alleen voor een lopende laadcyclus gold.
 - Bundel dezelfde hoeveelheid energie binnen geschikte prijsbanden; voeg geen
   extra lading toe. Behoud laadbron, minimumwinst, cyclusgrenzen, reserve,
   afname en vermogen. Laat kleine opeenvolgende tariefstappen niet optellen
-  tot een toegestane verschuiving van meer dan 1 cent.
+  tot een prijsband van 1,5 cent of meer.
 - Een gekozen laadvenster mag niet bij iedere herberekening vooruit schuiven
   doordat het lopende kwartier wordt overgeslagen. Veranderende SOC, tarieven
   of prognoses mogen de benodigde resterende laadtijd wel veranderen.
 
 ## 2. Rendement en volledige laadcyclus
 
-- Akkoord 29 september: bestaande accustroom mag voor eigen huisverbruik
-  worden gebruikt zonder opnieuw de minimumwinst tegenover de historische
-  inkoopprijs te eisen. Veilige ondergrens, extra reserve, vermogenslimieten
+- Bij herplanning van gemeten accustroom voor eigen huisverbruik wordt geen
+  kostprijsdekking of minimumwinst meer geëist (zie cyclusbeleid hierboven).
+  Veilige ondergrens, extra reserve, vermogenslimieten
   en cyclusvergrendeling blijven gelden. Nieuwe netlading moet de minimumwinst
   zelfstandig blijven halen; export houdt de bestaande winstbescherming.
 - Houd rekening met de instelbare minimumwinst per kWh en bekende latere

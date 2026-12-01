@@ -1,4 +1,4 @@
-"""Reserve redispatch covers acquisition cost without creating new cycle permission."""
+"""Reserve redispatch may use measured stock below cost without admitting a new cycle."""
 from datetime import datetime, timedelta
 import unittest
 
@@ -7,9 +7,9 @@ from test_battery_energy_accounting import coordinator, energy_trace, replay_ful
 
 
 class ExistingEnergyTest(unittest.TestCase):
-    def test_existing_stock_can_move_to_break_even_but_not_to_a_loss(self):
+    def test_existing_stock_can_move_below_cost_but_not_to_negative_import(self):
         now = datetime(2026, 9, 29, 10)
-        for price, expected in ((.322, True), (.321, False)):
+        for price, expected in ((.322, True), (.20, True), (-.01, False)):
             with self.subTest(price=price):
                 slots = slots_at(now)
                 for slot in slots:
@@ -55,10 +55,11 @@ class ExistingEnergyTest(unittest.TestCase):
         self.assertAlmostEqual(trace[-1][1], 2., delta=.005)
         self.assertFalse(any(w['mode'] == 'ontladen_naar_net' for w in windows))
 
-    def test_feedback_reserve_cycle_uses_break_even_home_and_guards_loss_export(self):
+    def test_feedback_reserve_cycle_uses_below_cost_home_and_guards_loss_export(self):
+        acquisition_price = .50
         now, slots, result = replay_full_plan(
             '2026_09_29_blocked_cycle', '2026-09-29T09:02:57.501039+02:00',
-            soc=75, instance=self.instance(), reserve=60, max_charge=2.5,
+            soc=75, instance=self.instance(acquisition_price), reserve=60, max_charge=2.5,
             tax_deduction=.11, isolated_cycles=True,
         )
         windows = result.planned_battery_mode_windows
@@ -76,10 +77,11 @@ class ExistingEnergyTest(unittest.TestCase):
                         and datetime.fromisoformat(window['start']) < slot['end']
                         and datetime.fromisoformat(window['end']) > slot['start']):
                     discharge_prices.append(slot['import_price'])
-        self.assertGreaterEqual(min(discharge_prices) + 1e-9, .322)
-        self.assertLess(min(discharge_prices), .322 + .08)
-        # There is not enough eligible household demand to reach the reserve.
-        self.assertAlmostEqual(min(e for _, e, _ in trace), 6.162, delta=.005)
+        self.assertTrue(all(price > 0 for price in discharge_prices))
+        self.assertLess(min(discharge_prices), acquisition_price)
+        minimum_energy = min(e for _, e, _ in trace)
+        self.assertGreaterEqual(minimum_energy, 6. - .005)
+        self.assertLess(minimum_energy, 6.05)
         self.assertLessEqual(max(e for _, e, _ in trace), 10.005)
 
     def test_repeated_updates_preserve_stock_and_historical_cost_at_unprofitable_prices(self):

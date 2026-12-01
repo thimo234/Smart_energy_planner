@@ -504,7 +504,7 @@ def build_battery_mode_schedule(
     return deduped_schedule
 
 
-PRICE_CONTINUITY_BAND = 0.01  # EUR/kWh; never relax eligibility/profit checks.
+PRICE_CONTINUITY_BAND = 0.015  # EUR/kWh; never relax eligibility/profit checks.
 
 
 def bundle_slot_allocations(
@@ -515,7 +515,7 @@ def bundle_slot_allocations(
     Callers supply only executable, economically eligible candidates, with
     ``price`` and ``capacity_kwh`` at the command's actual power. Missing or
     zero-capacity slots are hard boundaries, never invented availability.
-    First compact chronological runs with a TOTAL spread below one cent; then move
+    First compact chronological runs with a TOTAL spread below 1.5 cents; then move
     later energy into strictly sub-15-minute internal idle gaps. A gap is only
     closed when the following block funds all of it. No leading/trailing idle
     time is activated and no energy is added. Callers must recheck cycle-level
@@ -592,7 +592,7 @@ def bundle_slot_allocations(
 
 
 def order_discharge_price_bands(slots: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Prefer earlier consumption less than one cent below each remaining peak.
+    """Prefer earlier consumption less than 1.5 cents below each remaining peak.
 
     Anchor each band to its highest price, not to its previous member: a
     sequence of small steps must not bridge a materially larger price gap.
