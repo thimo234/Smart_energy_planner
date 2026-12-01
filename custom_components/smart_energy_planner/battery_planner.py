@@ -515,7 +515,7 @@ def bundle_slot_allocations(
     Callers supply only executable, economically eligible candidates, with
     ``price`` and ``capacity_kwh`` at the command's actual power. Missing or
     zero-capacity slots are hard boundaries, never invented availability.
-    First compact chronological runs with a TOTAL one-cent spread; then move
+    First compact chronological runs with a TOTAL spread below one cent; then move
     later energy into strictly sub-15-minute internal idle gaps. A gap is only
     closed when the following block funds all of it. No leading/trailing idle
     time is activated and no energy is added. Callers must recheck cycle-level
@@ -537,7 +537,7 @@ def bundle_slot_allocations(
             price = float(candidate['price'])
             if (not bands or max(price, *(float(s['price']) for s in bands[-1]))
                     - min(price, *(float(s['price']) for s in bands[-1]))
-                    > PRICE_CONTINUITY_BAND + 1e-9):
+                    >= PRICE_CONTINUITY_BAND - 1e-9):
                 bands.append([])
             bands[-1].append(candidate)
         for band in bands:
@@ -592,7 +592,7 @@ def bundle_slot_allocations(
 
 
 def order_discharge_price_bands(slots: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Prefer earlier consumption within one cent of each remaining peak.
+    """Prefer earlier consumption less than one cent below each remaining peak.
 
     Anchor each band to its highest price, not to its previous member: a
     sequence of small steps must not bridge a materially larger price gap.
@@ -601,8 +601,8 @@ def order_discharge_price_bands(slots: list[dict[str, Any]]) -> list[dict[str, A
     ordered = []
     while remaining:
         floor = float(remaining[0]["price"]) - PRICE_CONTINUITY_BAND
-        boundary = next((i for i, item in enumerate(remaining)
-                         if float(item["price"]) < floor - 1e-9), len(remaining))
+        boundary = next((i for i, item in enumerate(remaining[1:], start=1)
+                         if float(item["price"]) <= floor + 1e-9), len(remaining))
         ordered.extend(sorted(remaining[:boundary], key=lambda item: item["start"]))
         remaining = remaining[boundary:]
     return ordered

@@ -1,4 +1,4 @@
-"""Existing stock must cover acquisition cost plus profit for household use."""
+"""Reserve redispatch covers acquisition cost without creating new cycle permission."""
 from datetime import datetime, timedelta
 import unittest
 
@@ -7,6 +7,28 @@ from test_battery_energy_accounting import coordinator, energy_trace, replay_ful
 
 
 class ExistingEnergyTest(unittest.TestCase):
+    def test_existing_stock_can_move_to_break_even_but_not_to_a_loss(self):
+        now = datetime(2026, 9, 29, 10)
+        for price, expected in ((.322, True), (.321, False)):
+            with self.subTest(price=price):
+                slots = slots_at(now)
+                for slot in slots:
+                    slot.update(net_solar_kwh=-1., solar_kwh=0., import_price=price,
+                                export_price=.02)
+                c = self.instance()
+                c._battery_cycle_discharge_floor_kwh = 4.
+                windows, _ = c._build_mode_windows_from_hourly_plan(
+                    slots=slots, now=now, planned_solar_charge_windows=[],
+                    planned_grid_charge_windows=[], initial_usable_energy_kwh=5.,
+                    usable_capacity_kwh=8., no_charge_reserve_kwh=4.,
+                    battery_min_profit=.08, average_price=price, average_export_price=.02,
+                    max_charge_kw=2., max_discharge_kw=2.)
+                self.assertEqual(any(w['mode'] == 'ontladen' for w in windows), expected)
+                self.assertFalse(any(w['mode'] == 'ontladen_naar_net' for w in windows))
+                trace = energy_trace(now, slots, windows, initial=7., max_charge=2.)
+                self.assertAlmostEqual(trace[-1][1], 6. if expected else 7., delta=.005)
+                self.assertEqual(c._battery_grid_charge_price, .322)
+
     def instance(self, cost=.322):
         c = coordinator()
         c._charge_session_started = False
@@ -33,7 +55,7 @@ class ExistingEnergyTest(unittest.TestCase):
         self.assertAlmostEqual(trace[-1][1], 2., delta=.005)
         self.assertFalse(any(w['mode'] == 'ontladen_naar_net' for w in windows))
 
-    def test_feedback_reserve_cycle_waits_for_profitable_home_and_guards_loss_export(self):
+    def test_feedback_reserve_cycle_uses_break_even_home_and_guards_loss_export(self):
         now, slots, result = replay_full_plan(
             '2026_09_29_blocked_cycle', '2026-09-29T09:02:57.501039+02:00',
             soc=75, instance=self.instance(), reserve=60, max_charge=2.5,
@@ -41,19 +63,23 @@ class ExistingEnergyTest(unittest.TestCase):
         )
         windows = result.planned_battery_mode_windows
         self.assertEqual(result.battery_strategy, 'accu_uit')
-        # Neither cheap home use nor loss export can manufacture refill room.
+        # Redispatched household use cannot admit a new refill or loss export.
         self.assertIsNone(result.next_charge_window_start)
         self.assertTrue(result.battery_no_charge_reserve_active)
         self.assertFalse(any(w['mode'] == 'ontladen_naar_net' for w in windows))
         trace = energy_trace(now, slots, windows, initial=7.5, max_charge=2.5)
         self.assertTrue(any(w['mode'] == 'ontladen' for w in windows))
+        discharge_prices = []
         for slot in slots:
             for window in windows:
                 if (window['mode'] == 'ontladen'
                         and datetime.fromisoformat(window['start']) < slot['end']
                         and datetime.fromisoformat(window['end']) > slot['start']):
-                    self.assertGreaterEqual(slot['import_price'] + 1e-9, .322 + .08)
-        self.assertAlmostEqual(min(e for _, e, _ in trace), 6.97, delta=.005)
+                    discharge_prices.append(slot['import_price'])
+        self.assertGreaterEqual(min(discharge_prices) + 1e-9, .322)
+        self.assertLess(min(discharge_prices), .322 + .08)
+        # There is not enough eligible household demand to reach the reserve.
+        self.assertAlmostEqual(min(e for _, e, _ in trace), 6.162, delta=.005)
         self.assertLessEqual(max(e for _, e, _ in trace), 10.005)
 
     def test_repeated_updates_preserve_stock_and_historical_cost_at_unprofitable_prices(self):

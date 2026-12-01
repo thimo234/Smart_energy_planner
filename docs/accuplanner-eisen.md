@@ -268,12 +268,13 @@ behouden. Nieuwe netlading blijft aan minimumwinst en uitvoerbare volledige
 afronding gebonden.
 
 Bundelen verandert de werkelijke energieverdeling en opdrachten, niet alleen
-de grafiek. Overbrug een uit-/idle-gat uitsluitend bij dezelfde richting aan
-beide kanten en een gat van **strikt minder dan 15 minuten**. Een gat van
-precies 15 minuten blijft bestaan. Aangrenzende blokken met dezelfde richting
-krijgen een gezamenlijke prijsband van maximaal **EUR 0,01/kWh over de hele
-groep**; vergelijk niet alleen ieder paar opeenvolgende prijzen. Zo vormen
-0,400 / 0,409 / 0,418 geen groep met een totale band van één cent.
+de grafiek. Compacteer blokken in dezelfde modus binnen een aaneengesloten
+reeks uitvoerbare slots met een bekende prijs die over de hele groep **strikt
+minder dan EUR 0,01/kWh** verschilt, ook als het oorspronkelijke idle-gat 15
+minuten of langer is. Vergelijk niet alleen opeenvolgende prijzen: 0,400 / 0,409
+/ 0,418 vormt niet één prijsband. Los daarvan mag de bestaande korte-gatenregel
+een uitvoerbaar idle-gat van strikt minder dan 15 minuten sluiten. Precies één
+cent verschilt te veel voor prijsbundeling, ongeacht de korte-gatenregel.
 
 Herdistributie behoudt het energiebudget en respecteert laad-/ontlaadvermogen,
 SOC-grenzen, huishoudvraag, bron, bekende prijzen, exporttoestemming en
@@ -302,8 +303,11 @@ toelaten. Omzettingsverlies/slijtage worden nog niet apart gemodelleerd.
 
 ## Aanvullend rangschikkings- en cyclusbeleid
 
-Voor huishoudelijk gebruik wordt bestaande energie op de duurste resterende
-bekende uren ingezet, ongeacht historische laadkosten of negatief margesaldo.
+Bij herplanning zonder vervangend laadblok of lopende laadfase mag bestaande
+gemeten voorraad boven de hogere reserve naar huishoudelijk gebruik op de
+duurste resterende bekende uren. Daarvoor moet de vermeden inkoop minstens de
+bekende aanschafprijs dekken, zonder toeslag voor minimumwinst. Dit geeft geen
+toestemming voor nieuwe netlading, export of ontladen onder die reserve.
 Export houdt de bovenstaande acquisitiewinstbescherming. Zonder nieuw rendabel
 laadblok ontlaadt de planner tot de
 configureerbare hogere reserve (momenteel 60%), niet onmiddellijk op goedkope uren.

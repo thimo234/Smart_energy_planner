@@ -4497,6 +4497,23 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
         def home_profitable(slot):
             return discharge_profitable(slot, "import_price") or relaxed_solar_home(slot)
 
+        # Without a replacement charge or a committed full cycle, replan only
+        # the stock already measured in the battery. Do not use the relaxed
+        # outlet to prove new charging, waive export margin, or lower reserve.
+        redispatch_measured_stock = (
+            not charge_windows and not charge_session_started
+            and not getattr(self, "_battery_require_profitable_cycle", False)
+            and cycle_floor >= no_charge_reserve_kwh - 1e-9
+        )
+
+        def home_eligible(slot):
+            if redispatch_measured_stock:
+                if not slot.get("price_known", True):
+                    return home_profitable(slot)
+                return (float(slot["import_price"]) > 0
+                        and discharge_profitable(slot, "import_price", 0.0))
+            return home_profitable(slot)
+
         observed_margin_state = dict(at=now.isoformat(), energy=initial_usable_energy_kwh,
             reserve=0.0, lots=[lot[:] for lot in margin_stock.lots],
             credit=margin_stock.credit,
@@ -4792,6 +4809,7 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                     discharge_session_started = False
                 charge_stock(margin_stock, slots, max(now, slot_start), topup_end,
                              "laden_met_zonne_energie", max_charge_kw)
+                redispatch_measured_stock = False
                 simulated_discharge_session_started = False
                 cycle_floor = no_charge_reserve_kwh
                 simulated_charge_incomplete = False
@@ -4849,7 +4867,7 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                     and (not imminent_fill or loss_export))
                 if not simulated_charge_incomplete:
                     reachable_discharge_kwh += (power_kwh if export_reachable else
-                        home_kwh if home_profitable(candidate_slot) else 0.0)
+                        home_kwh if home_eligible(candidate_slot) else 0.0)
                 segment_end_index += 1
 
             segment_slots = slots[slot_index:segment_end_index]
@@ -4883,7 +4901,7 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
             discharge_slots = planning_slots if arbitrage is None or loss_completion_enabled else [slot for slot in planning_slots
                 if slot.get("price_known", True) and float(slot["import_price"]) + 1e-9 >= arbitrage[2] + battery_min_profit]
             planned_discharge_kwh = plan_segment_discharge_kwh(
-                slots=[s for s in discharge_slots if home_profitable(s)],
+                slots=[s for s in discharge_slots if home_eligible(s)],
                 available_energy_kwh=discharge_budget_kwh,
                 max_discharge_kw=max_discharge_kw,
             )
@@ -4949,7 +4967,7 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                         continue
                     power_kwh = max_discharge_kw * float(s["hours"])
                     home_kwh = min(power_kwh, max(0.0, -float(s["net_solar_kwh"])))
-                    if home_profitable(s):
+                    if home_eligible(s):
                         offers.append((float(s["import_price"]), s["start"], "home", home_kwh))
                     if self._cycle_export_enabled and export_profitable(s):
                         offers.append((float(s["export_price"]), s["start"], "export",
@@ -4969,7 +4987,7 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                 {**s, "price": s["import_price"], "capacity_kwh": min(
                     max_discharge_kw * float(s["hours"]),
                     max(0., -float(s["net_solar_kwh"])))}
-                for s in segment_slots if home_profitable(s)
+                for s in segment_slots if home_eligible(s)
                 and not any(s['end'] > w['start'] and s['start'] < w['end']
                             for w in charge_windows)]
             planned_discharge_kwh = bundle_slot_allocations(
@@ -5026,7 +5044,7 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                 if reserve_loss_allowed:
                     remaining_slots = [s for s in segment_slots if s['start'] >= segment_slot_start]
                     remaining_home = plan_segment_discharge_kwh(
-                        slots=[s for s in remaining_slots if home_profitable(s)],
+                        slots=[s for s in remaining_slots if home_eligible(s)],
                         available_energy_kwh=max(0.0, energy_before_slot - cycle_floor),
                         max_discharge_kw=max_discharge_kw,
                     )
@@ -5152,11 +5170,12 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                     within_export_window = False
                     if energy_before_slot > no_charge_reserve_kwh + 1e-9:
                         segment_discharge_kwh = 0.0
-                if not home_profitable(segment_slot):
+                if not home_eligible(segment_slot):
                     segment_discharge_kwh = 0.0
-                    if float(segment_slot["net_solar_kwh"]) < -1e-9:
-                        segment_export_kwh = 0.0
-                        within_export_window = False
+                if (float(segment_slot["net_solar_kwh"]) < -1e-9
+                        and not home_profitable(segment_slot)):
+                    segment_export_kwh = 0.0
+                    within_export_window = False
                 discharge_allowed_by_soc = True
 
                 # Discharge takes priority over charging, except between charge

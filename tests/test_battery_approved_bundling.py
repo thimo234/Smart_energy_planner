@@ -272,6 +272,41 @@ class ApprovedAllocationBundlingTest(unittest.TestCase):
         self.assertEqual(self.bundle(slots, [.25, 0., .25]),
                          {slots[0]['start']: .25, slots[2]['start']: .25})
 
+    def test_long_gap_is_compacted_only_within_strict_price_band(self):
+        for price, joined in ((.409, True), (.410, False), (.411, False)):
+            with self.subTest(price=price):
+                slots = self.candidates([.400, price, price, .400], minutes=30)
+                result = self.bundle(slots, [.5, 0., 0., .5])
+                self.assertEqual(result, {slots[0]['start']: .5,
+                                          slots[1 if joined else 3]['start']: .5})
+
+    def test_long_price_band_compacts_real_household_commands(self):
+        from test_battery_energy_accounting import coordinator
+        for peak, joined in ((.409, True), (.410, False)):
+            with self.subTest(peak=peak):
+                slots = self.candidates([peak, .400, .400, peak], minutes=30)
+                now = slots[0]['start']
+                for slot in slots:
+                    slot.update(price_known=True, hours=.5, import_price=slot['price'],
+                                export_price=.02, net_solar_kwh=-.5, solar_kwh=0., demand_kwh=.5)
+                c = coordinator()
+                c._charge_session_started = False
+                c._discharge_session_started = True
+                c._battery_cycle_discharge_floor_kwh = 4.
+                c._cycle_export_planning = True
+                windows, _ = c._build_mode_windows_from_hourly_plan(
+                    slots=slots, now=now, planned_solar_charge_windows=[],
+                    planned_grid_charge_windows=[], initial_usable_energy_kwh=5.,
+                    usable_capacity_kwh=8., no_charge_reserve_kwh=4.,
+                    battery_min_profit=.08, average_price=.4, average_export_price=.02,
+                    max_charge_kw=1., max_discharge_kw=1.)
+                active = [(w['start'], w['end']) for w in windows if w['mode'] == 'ontladen']
+                expected = [(0, 1)] if joined else [(0, 0), (3, 3)]
+                self.assertEqual(active, [(slots[i]['start'].isoformat(), slots[j]['end'].isoformat())
+                                          for i, j in expected])
+                self.assertAlmostEqual(energy_trace(now, slots, windows, initial=7.)[-1][1],
+                                       6., delta=.005)
+
     def test_total_price_span_not_transitive_chain(self):
         slots = self.candidates([.400, .409, .418], minutes=30)
         result = self.bundle(slots, [0., .5, .5])

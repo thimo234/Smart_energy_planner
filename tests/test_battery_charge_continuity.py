@@ -76,7 +76,7 @@ class ChargeContinuityTest(unittest.TestCase):
                     selected = solar if kind == 'solar' else grid
                     uses_second = any(datetime.fromisoformat(w['start']) <= now+timedelta(hours=1)
                                       < datetime.fromisoformat(w['end']) for w in selected)
-                    allowed = expensive <= .11 and (kind == 'solar' or peak-expensive >= .08)
+                    allowed = expensive < .11 and (kind == 'solar' or peak-expensive >= .08)
                     self.assertEqual(uses_second, allowed)
                     total = sum(w['charge_kwh'] for w in selected)
                     self.assertGreater(total, 0)

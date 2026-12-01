@@ -28,7 +28,7 @@ class IdleBundlingTest(unittest.TestCase):
         now = datetime(2026, 10, 1, 18)
         slots = [dict(start=now+timedelta(minutes=15*i), hours=.25,
                       import_price=p, net_solar_kwh=-.25)
-                 for i, p in enumerate((.40, .41, .402, .409, .404, .41))]
+                 for i, p in enumerate((.401, .41, .402, .409, .404, .41))]
         plan = plan_segment_discharge_kwh(slots=slots, available_energy_kwh=.75,
                                           max_discharge_kw=1)
         self.assertEqual(list(plan), [s['start'] for s in slots[:3]])
