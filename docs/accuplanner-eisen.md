@@ -61,7 +61,10 @@
   van de verwachte voorraad ná de uitvoerbare ontlading vóór het laadblok.
   Die voorraad mag boven de reserve liggen en telt eerst mee: voor elke
   bijgekochte kWh moet daarna rendabel gebruik overblijven. Dit geldt ook voor
-  nachtelijk bijladen zonder voorafgaande ontlading.
+  nachtelijk bijladen zonder voorafgaande ontlading. De planner toetst daarnaast
+  combinaties van verschillende niveaus van avondontlading en nachtinkoop.
+  Die voorstellen hebben geen aparte grens op 90%: de gewone maximale
+  acculading, reserve en winsttoets blijven gelden.
   Een gepland blok wordt ook na middernacht opnieuw getoetst aan de actuele
   gegevens. Zo nodig probeert de planner minder vroeg te
   ontladen om de extra voorraad van het wachtplan te behouden; die extra

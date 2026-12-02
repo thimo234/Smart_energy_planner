@@ -588,6 +588,68 @@ class OptimizerIntegrationTest(unittest.TestCase):
                                          for w in result.planned_battery_mode_windows))
                 self.assertFalse(result.planned_grid_charge_windows)
 
+    def test_joint_overnight_search_can_refill_above_ninety_percent(self):
+        now = datetime.fromisoformat('2026-12-02T20:00:00+01:00')
+
+        def intervals(step, values, field):
+            return [dict(start=(now + i * step).isoformat(), end=(now + (i + 1) * step).isoformat(),
+                         price_known=True, **{field: value}) for i, value in enumerate(values)]
+
+        tariffs = [1.50] * 112
+        tariffs[:10] = [.65] * 10
+        tariffs[34:40] = [.22] * 6  # 04:30-06:00
+        tariffs[76:84] = [1.20] * 8
+        demand = [0.] * 28
+        demand[:3] = [1.6] * 3
+        demand[19:21] = [1.875] * 2
+        data = dict(
+            upcoming_energy_price_windows=intervals(timedelta(minutes=15), tariffs, 'price'),
+            upcoming_export_price_windows=intervals(timedelta(minutes=15), [0.] * 112, 'price'),
+            estimated_hourly_home_demand=intervals(timedelta(hours=1), demand, 'estimated_kwh'),
+            estimated_hourly_solar_forecast=[],
+        )
+        instance = coordinator()
+        instance._charge_session_started = False
+        instance._discharge_session_started = True
+        instance._battery_cycle_discharge_floor_kwh = 6.
+        _, slots, result = replay_full_plan(timestamp=now.isoformat(), fixture_data=data,
+            soc=90., reserve=60., max_charge=2.5, profit=.05, isolated_cycles=True,
+            snapshot_exports=True, instance=instance)
+        self.assertEqual(instance._published_battery_recipe[0], 'partial_overnight_refill')
+        self.assertEqual(len(instance._published_battery_recipe), 5)
+        commands = [w for w in result.planned_battery_mode_windows if not w.get('standby')]
+        self.assertEqual(commands[0]['mode'], 'ontladen')
+        grid, = result.planned_grid_charge_windows
+        self.assertAlmostEqual(float(grid['charge_kwh']), 3.75)
+        trace = energy_trace(now, slots, commands, initial=9., max_charge=2.5)
+        self.assertGreaterEqual(min(energy for _, energy, _ in trace), 5.995)
+        self.assertGreater(max(energy for _, energy, _ in trace), 9.005)
+        self.assertLessEqual(max(energy for _, energy, _ in trace), 10.005)
+
+        start, end = instance._bounded_grid_window
+        before_charge = (start - timedelta(minutes=15)).astimezone(now.tzinfo)
+        planned_soc = 10. * (trace[-1][1] - grid['charge_kwh'])
+        instance.hass = SimpleNamespace(data={})
+        instance.config_entry.entry_id = 'battery'
+        instance._store_battery_cycle_state_snapshot(before_charge)
+        restored = coordinator()
+        restored.config_entry = instance.config_entry
+        restored.hass = SimpleNamespace(data=json.loads(json.dumps(instance.hass.data)))
+        restored._restore_recent_battery_cycle_state()
+        self.assertEqual(restored._bounded_grid_prefill_floor_kwh, instance._bounded_grid_prefill_floor_kwh)
+        del restored.hass
+        _, _, resumed = replay_full_plan(timestamp=before_charge.isoformat(), fixture_data=data,
+            soc=planned_soc, reserve=60., max_charge=2.5, profit=.05, isolated_cycles=True,
+            snapshot_exports=True, instance=restored)
+        self.assertTrue(resumed.planned_grid_charge_windows)
+        self.assertEqual(restored._bounded_grid_window, (start, end))
+
+        mid_charge = (start + timedelta(minutes=30)).astimezone(now.tzinfo)
+        _, _, recalculated = replay_full_plan(timestamp=mid_charge.isoformat(), fixture_data=data,
+            soc=95., reserve=60., max_charge=2.5, profit=.05, isolated_cycles=True,
+            snapshot_exports=True, instance=restored)
+        self.assertFalse(recalculated.planned_grid_charge_windows)
+
     def test_partial_refill_uses_stock_after_executable_evening_discharge(self):
         now = datetime.fromisoformat('2026-12-02T18:45:00+01:00')
 
@@ -745,18 +807,33 @@ class OptimizerIntegrationTest(unittest.TestCase):
         instance._charge_session_started = False
         instance._discharge_session_started = True
         instance._battery_cycle_discharge_floor_kwh = 4.
-        _, slots, result = replay_full_plan(timestamp=now.isoformat(), fixture_data=data, soc=86., reserve=60.,
-            max_charge=2.5, profit=.05, isolated_cycles=True, snapshot_exports=True, instance=instance)
+        outlooks = {}
+
+        def capture_outlook(*args, **kwargs):
+            score = evaluate_battery_plan(*args, **kwargs)
+            windows = kwargs['windows']
+            grid = next((w for w in windows if w['mode'] == 'laden_van_net'), None)
+            if grid and score and score.spent_grid_kwh > 0. and kwargs.get('bounded_grid_fill'):
+                key = grid['start'], grid['end'], kwargs.get('solar_factor', 1.)
+                outlooks.setdefault(key, score)  # Keep the first, matched-stock replay.
+            return score
+
+        with patch(f'{optimize_battery_plan.__module__}.evaluate_battery_plan', side_effect=capture_outlook):
+            _, slots, result = replay_full_plan(timestamp=now.isoformat(), fixture_data=data, soc=86., reserve=60.,
+                max_charge=2.5, profit=.05, isolated_cycles=True, snapshot_exports=True, instance=instance)
         self.assertEqual(instance._published_battery_recipe[0], 'partial_overnight_refill')
-        self.assertEqual(len(instance._published_battery_recipe), 4)
         windows = result.planned_battery_mode_windows
         self.assertTrue(any(w['mode'] == 'ontladen' and w['start'][:10] == now.date().isoformat()
                             and not w.get('standby') for w in windows))
         self.assertEqual(len(result.planned_grid_charge_windows), 1)
         charge = result.planned_grid_charge_windows[0]
-        self.assertEqual(charge['start'], '2026-12-01T05:00:00+01:00')
-        self.assertEqual(charge['end'], '2026-12-01T05:30:00+01:00')
-        self.assertAlmostEqual(charge['charge_kwh'], 1.25)
+        self.assertAlmostEqual(charge['charge_kwh'], 2.)
+        for scenario in (1., .75):
+            cheap = outlooks['2026-12-01T05:00:00+01:00', '2026-12-01T05:30:00+01:00', scenario]
+            chosen = outlooks[charge['start'], charge['end'], scenario]
+            self.assertAlmostEqual(chosen.end, cheap.end)
+            self.assertLess(chosen.cost, cheap.cost)
+            self.assertAlmostEqual(chosen.spent_grid_kwh, charge['charge_kwh'])
         trace = energy_trace(now, slots, windows, initial=8.6, max_charge=2.5)
         self.assertGreaterEqual(min(energy for _, energy, _ in trace), 5.995)
         self.assertLessEqual(max(energy for _, energy, _ in trace), 10.005)
