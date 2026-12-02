@@ -59,6 +59,20 @@ class OptimizerScoreTest(unittest.TestCase):
         self.assertAlmostEqual(self.score(windows).cost, .25 + .10 - .70 - .10)
         self.assertAlmostEqual(self.score(windows, .75).cost, 1.5*.25 + .5*.10 - .70 - .10)
 
+    def test_expired_budget_still_validates_running_grid_continuation(self):
+        candidate = ('continuation', None)
+        grid = self.window(0, 'laden_van_net')
+        settings = dict(slots=self.slots, now=self.now, initial=0., capacity=2.,
+                        max_charge=2., max_discharge=2.)
+        for known, expected in ((True, candidate), (False, None)):
+            with self.subTest(known=known):
+                self.slots[0]['price_known'] = known
+                ticks = iter((0., 60.))
+                result = optimize_battery_plan(candidates=iter((candidate,)),
+                    simulate=lambda _: [grid], settings=settings,
+                    clock=lambda: next(ticks, 60.), validate_first_continuation=True)
+                self.assertEqual(result, (expected, 'time_budget'))
+
     def test_publication_requires_minimum_profit_on_new_grid_energy(self):
         windows = [self.window(0, 'laden_van_net'), self.window(1, 'ontladen')]
         self.slots[0].update(solar_kwh=0., net_solar_kwh=-1., import_price=.50)

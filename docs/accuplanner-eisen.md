@@ -107,9 +107,8 @@ geverifieerd is. Lees ook de open punten onderaan.
 ## Ontladen na een bijna voltooid netlaadblok
 
 - Na afloop van een daadwerkelijk gestart netlaadblok mag v2 ontladen als
-  de gemeten SOC hooguit 2 procentpunt onder het volle doel ligt (vanaf 98%
-  bij het huidige doel van 100%). Een nog lopend blok of een groter tekort
-  geeft deze uitzondering niet.
+  de gemeten SOC strikt hoger is dan 90%. Deze uitzondering geldt niet
+  voor een nog lopend blok of bij 90% of minder. Het volle doel blijft 100%.
 - Vergelijk ontladen zonder verdere inkoop met een aaneengesloten verlenging
   tot vol. Een gedeeltelijke cyclus geeft geen toestemming om de accureserve
   te gebruiken. De minimumwinst en de regels voor nieuwe laadblokken blijven
@@ -119,7 +118,14 @@ geverifieerd is. Lees ook de open punten onderaan.
   geen geldig actief blok heeft en ‘accu uit’ publiceert. Ontbreekt de oude
   eindtijd, gebruik dan het moment van het nieuwe uit-commando en tel daar
   30 minuten rust vanaf. Bewaar eindtijd en rust over een herstart heen, zodat
-  een latere meting vanaf 98% opnieuw op winstgevend ontladen wordt getoetst.
+  een latere meting boven 90% opnieuw op winstgevend ontladen wordt getoetst.
+- Bereken de eindtijd van een lopende, onbegrensde netlading boven 90% opnieuw
+  bij een bruikbare SOC-stijging over een aaneengesloten laadinterval. Gebruik
+  dan het waargenomen gemiddelde laadvermogen (nooit boven het ingestelde
+  maximum). Een eenmaal gestopt blok wordt niet achteraf als doorlopend gezien.
+- Als de zoeklimiet al verstreken is, mag één voortzettingskandidaat voor het
+  lopende blok nog aan de normale uitvoerbaarheids- en tariefcontroles worden
+  getoetst. Neem geen oud commando blind over en start hiermee geen nieuw blok.
 
 ## Huisontlading tussen reserve en minimum vóór een volledige zonnelaadfase
 

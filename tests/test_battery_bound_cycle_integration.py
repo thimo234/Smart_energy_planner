@@ -43,9 +43,10 @@ class BoundCycleIntegrationTest(unittest.TestCase):
     def test_ended_grid_fill_compares_discharge_with_profitable_extension(self):
         for step in (15, 60):
             for soc, tariff, ended, split, expected in (
-                (98., .78, True, False, 'ontladen'),
-                (98., .02, True, False, 'laden_van_net'),
-                (97.99, .78, True, False, None),
+                (94., .78, True, False, 'ontladen'),
+                (94., .02, True, False, 'laden_van_net'),
+                (90.01, .78, True, False, 'ontladen'),
+                (90., .78, True, False, None),
                 (98., .78, False, False, None),
                 (98., .78, False, True, None),
             ):
@@ -100,6 +101,39 @@ class BoundCycleIntegrationTest(unittest.TestCase):
                             trace = energy_trace(NOW, slots, active, initial=soc/10, max_charge=2.5)
                             self.assertGreaterEqual(min(e for _, e, _ in trace), 7.-.005)
 
+    def test_slow_grid_fill_is_extended_before_the_published_end(self):
+        start = NOW - timedelta(hours=1)
+        old_end = NOW + timedelta(minutes=5)
+        slots = [dict(start=NOW+timedelta(minutes=m), end=NOW+timedelta(minutes=m+15),
+                      hours=.25, import_price=.02 if m < 60 else .80,
+                      export_price=.01, price_known=True, solar_kwh=0.,
+                      demand_kwh=.25 if m >= 60 else 0.,
+                      net_solar_kwh=-.25 if m >= 60 else 0.)
+                 for m in range(0, 11*60, 15)]
+        c = self.new(charging=True)
+        c._battery_charge_source = 'laden_van_net'
+        window = dict(start=start.isoformat(), end=old_end.isoformat(), mode='laden_van_net')
+        c._battery_block_timing = dict(windows=[window])
+        c._battery_margin_state = dict(
+            at=(NOW-timedelta(minutes=15)).isoformat(), energy=7.15,
+            reserve=0., credit=0., lots=[[7.15, .05]],
+            actions=[dict(window, solar_kw=0., grid_kw=2.5, import_price=.05)],
+        )
+        result = replay(c, slots, soc=94.)
+        charging = [w for w in result.planned_battery_mode_windows if w['mode'] == 'laden_van_net']
+        self.assertTrue(charging, result.battery_planner_engine_reason)
+        self.assertEqual(datetime.fromisoformat(charging[0]['start']), NOW)
+        expected_end = NOW + timedelta(minutes=36)
+        self.assertAlmostEqual((datetime.fromisoformat(charging[-1]['end']) - expected_end).total_seconds(),
+                               0, delta=2)
+        self.assertTrue(any(w['mode'] == 'ontladen' for w in result.planned_battery_mode_windows))
+        later = NOW + timedelta(minutes=15)
+        result = replay(c, slots[1:], now=later, soc=96.5)
+        charging = [w for w in result.planned_battery_mode_windows if w['mode'] == 'laden_van_net']
+        self.assertTrue(charging, result.battery_planner_engine_reason)
+        self.assertAlmostEqual((datetime.fromisoformat(charging[-1]['end']) - expected_end).total_seconds(),
+                               0, delta=2)
+
     def test_idle_grid_fill_without_end_recovers_after_restart(self):
         for step in (15, 60):
             with self.subTest(step=step):
@@ -123,12 +157,12 @@ class BoundCycleIntegrationTest(unittest.TestCase):
                 self.assertEqual(getattr(c, '_grid_fill_end', None), NOW)
                 c = self.restore_after_downtime(c, minutes=1)
                 now = NOW+timedelta(minutes=1)
-                still_low = replay(c, slots, soc=97.99, now=now)
+                still_low = replay(c, slots, soc=90., now=now)
                 self.assertFalse(any(w['mode'].startswith('ontladen')
                                      for w in still_low.planned_battery_mode_windows))
                 self.assertEqual(c._grid_fill_end, NOW)
                 now += timedelta(minutes=1)
-                result = replay(c, slots, soc=99., now=now)
+                result = replay(c, slots, soc=94., now=now)
                 discharge = [w for w in result.planned_battery_mode_windows
                              if w['mode'].startswith('ontladen')]
                 self.assertTrue(discharge, result.planned_battery_mode_windows)

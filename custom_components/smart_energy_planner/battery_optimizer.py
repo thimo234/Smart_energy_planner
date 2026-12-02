@@ -461,7 +461,7 @@ def optimize_battery_plan(*, candidates, simulate, settings, clock=monotonic,
                           cloudy_solar_factors=None, feedback=(), topup_target=None,
                           rejection_reasons=None, candidate_settings=None, manual_refresh=False,
                           cycle_from=None, held_plan=None, replay_incumbent=None,
-                          deadline_fallback=None):
+                          deadline_fallback=None, validate_first_continuation=False):
     """Return the best validated candidate found within the search budget.
 
     Offline replay can supply a slot-aligned cloud scenario; the live caller
@@ -598,11 +598,18 @@ def optimize_battery_plan(*, candidates, simulate, settings, clock=monotonic,
     complete_refill_found = False
     timed_out = False
     candidates = iter(candidates)
-    for _ in range(max_candidates):
+    for index in range(max_candidates):
         if clock() >= deadline:
             timed_out = True
-            break
-        candidate = next(candidates, None)
+            if not (index == 0 and validate_first_continuation):
+                break
+            # One fresh replay for a running command; never a new purchase
+            # candidate or a blind copy of the old command.
+            candidate = next(candidates, None)
+            if candidate is None or candidate[0] != 'continuation':
+                break
+        else:
+            candidate = next(candidates, None)
         if candidate is None:
             break
         fallback_tested |= candidate is deadline_fallback
@@ -640,7 +647,7 @@ def optimize_battery_plan(*, candidates, simulate, settings, clock=monotonic,
                 best, incumbent = candidate, trial
                 best_has_commands = any(w['mode'] != IDLE for w in windows)
                 incumbent_preference = preference
-        if clock() >= deadline:
+        if timed_out or clock() >= deadline:
             timed_out = True
             break
     if complete_refill_found:

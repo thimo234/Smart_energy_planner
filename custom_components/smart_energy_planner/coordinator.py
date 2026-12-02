@@ -1749,6 +1749,9 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
         battery_remaining_capacity_kwh = max(0.0, battery_capacity - battery_total_energy_kwh)
         usable_battery_capacity_kwh = max(0.0, battery_capacity - minimum_battery_reserve_kwh)
         remaining_usable_capacity_kwh = max(0.0, usable_battery_capacity_kwh - battery_energy_available_kwh)
+        if planner_kind == PLANNER_KIND_BATTERY and battery_soc_percent is not None:
+            max_charge = self._grid_fill_tail_rate(now, battery_soc_percent, battery_energy_available_kwh,
+                                                   max_charge)
         target_battery_full_by_sunset = battery_enabled and remaining_usable_capacity_kwh > 0
         energy_balance_slots = build_energy_balance_slots(
             price_windows=battery_switch_windows or all_windows,
@@ -2518,7 +2521,7 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
         # The physical full target is 100%. This exception is measured in
         # SOC percentage points and must not change the normal full-SOC check.
         compare_grid_extension = (
-            continuing and 98. <= plan['battery_soc_percent'] < 100.
+            continuing and 90. < plan['battery_soc_percent'] < 100.
             and initial < capacity - .005
             and self._grid_fill_end is not None
         )
@@ -2856,6 +2859,9 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                                                or plan['no_charge_reserve_kwh']},
                 feedback=getattr(self, '_battery_plan_feedback', ()), topup_target=target,
                 manual_refresh=manual_refresh, cycle_from=cycle_from,
+                validate_first_continuation=(self._has_grid_fill_latch()
+                    and bounded is None and not compare_grid_extension
+                    and self._battery_block_context(now)[0] is not None),
                 deadline_fallback=solar_fallback if not continuing else None,
                 held_plan=getattr(self, '_battery_held_plan', None), replay_incumbent=replay_incumbent)
             if selected is None:
@@ -2884,6 +2890,36 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
     def _has_grid_fill_latch(self):
         return (getattr(self, '_charge_session_started', False)
                 and getattr(self, '_battery_charge_source', None) == 'laden_van_net')
+
+    def _grid_fill_tail_rate(self, now, soc, energy, configured_kw):
+        """Estimate the taper from two SOC readings during uninterrupted net charging."""
+        if not (90. < soc < 100. and self._has_grid_fill_latch()):
+            return configured_kw
+        if getattr(self, '_bounded_grid_window', None) is not None:
+            return configured_kw
+        running, _ = self._battery_block_context(now)
+        sample = getattr(self, '_battery_margin_state', None)
+        tick = instant(now)
+        if not (sample and running and running[0] == 'charge'
+                and running[1] < tick <= running[2]):
+            return configured_kw
+        cursor = instant(sample['at'])
+        elapsed = tick - cursor
+        if not (timedelta(minutes=5) <= elapsed <= timedelta(minutes=30) and cursor >= running[1]):
+            return configured_kw
+        measured_kw = (energy - float(sample['energy'])) * 3600 / elapsed.total_seconds()
+        if not 0. < measured_kw < configured_kw:
+            return configured_kw
+        for action in sample.get('actions', ()):
+            end = instant(action['end'])
+            if end <= cursor:
+                continue
+            if instant(action['start']) > cursor or action['mode'] != 'laden_van_net':
+                break
+            cursor = end
+            if cursor >= tick:
+                return measured_kw
+        return configured_kw
 
     def _hold_battery_idle_until(self, until):
         timing = getattr(self, '_battery_block_timing', {})
