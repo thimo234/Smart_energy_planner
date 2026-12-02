@@ -65,6 +65,11 @@
   combinaties van verschillende niveaus van avondontlading en nachtinkoop.
   Die voorstellen hebben geen aparte grens op 90%: de gewone maximale
   acculading, reserve en winsttoets blijven gelden.
+  In de vooruitblik wordt huisontlading vóór het eerste nachtelijke netlaadblok
+  alleen ingepland als het vermeden kwartiertarief hoger is dan het gewogen
+  gemiddelde inkooptarief van dat blok en de ingestelde marge haalt. De dure
+  afname ná het laden is geen reden om goedkoop huisverbruik ervóór uit de accu
+  te voeden. Een volledige navulling kan dan vanuit een hogere voorraad korter duren.
   Een gepland blok wordt ook na middernacht opnieuw getoetst aan de actuele
   gegevens. Zo nodig probeert de planner minder vroeg te
   ontladen om de extra voorraad van het wachtplan te behouden; die extra

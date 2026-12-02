@@ -4747,7 +4747,30 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                                for key in ('net_solar_kwh', 'solar_kwh', 'demand_kwh') if key in slot}})
                 slots = split_slots
 
+        # A later expensive outlet can justify a refill, but cannot justify
+        # discharging existing stock merely to buy it back that night. Compare
+        # against the time-weighted purchase price in the first overnight
+        # charge phase; a single cheap quarter does not price the entire refill.
+        overnight_replacement = None
+        overnight_grid_start = None
+        if getattr(self, '_isolated_cycle_preview', False) and first_charge_phase_start is not None:
+            local_start = first_charge_phase_start.astimezone(now.tzinfo) if now.tzinfo else first_charge_phase_start
+            first_grid = grid_charge_starts.get(first_charge_phase_start)
+            if local_start.hour < 6 and first_grid is not None:
+                overnight_grid_start = first_charge_phase_start
+                purchases = [(float(s['import_price']), (
+                    min(s['end'], first_grid['end']) - max(s['start'], overnight_grid_start)
+                ).total_seconds()) for s in slots
+                    if s['end'] > overnight_grid_start and s['start'] < first_grid['end']]
+                duration = sum(seconds for _, seconds in purchases)
+                if duration > 0:
+                    overnight_replacement = sum(price * seconds for price, seconds in purchases) / duration
+
         def home_eligible(slot):
+            if overnight_replacement is not None and slot['end'] <= overnight_grid_start:
+                spread = float(slot['import_price']) - overnight_replacement
+                if spread <= 1e-9 or spread + 1e-9 < battery_min_profit:
+                    return False
             if redispatch_measured_stock:
                 if not slot.get("price_known", True):
                     return home_profitable(slot)
@@ -4920,9 +4943,14 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
             # A bounded grid block can start above reserve. V2 validates its
             # executable bounds, remaining capacity and downstream profit.
             bounded_grid_start = bounded_grid_fill and slot_start in grid_charge_starts
+            # The preview can start the same full refill from higher SOC and
+            # buy less, without relaxing the executable cycle's admission rules.
+            overnight_full_start = (slot_start == overnight_grid_start
+                and float(grid_charge_starts[slot_start]['charge_kwh']) + sim_usable_energy_kwh
+                    >= usable_capacity_kwh - .005)
             charge_blocked = (simulated_discharge_session_started
                               and sim_usable_energy_kwh > cycle_floor + 0.005
-                              and not early_solar_refill and not bounded_grid_start)
+                              and not early_solar_refill and not bounded_grid_start and not overnight_full_start)
             if (grid_prefill is not None and instant(slot_start) == grid_prefill[0]
                     and slot_start in grid_charge_starts):
                 # Only v2 supplies replayed stock for a future, fully vetted

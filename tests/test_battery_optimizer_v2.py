@@ -547,6 +547,37 @@ def solar_scenario() -> dict[str, Any]:
 
 
 class OptimizerIntegrationTest(unittest.TestCase):
+    def test_overnight_preview_keeps_stock_at_equal_and_near_equal_tariffs(self):
+        now = datetime.fromisoformat('2026-12-03T00:00:00+01:00')
+        for early, cheap_quarter, should_discharge in (
+                (.40, .40, False), (.43, .40, False), (.433, .381, False), (.65, .40, True)):
+            with self.subTest(early=early, cheap_quarter=cheap_quarter):
+                slots = []
+                for i in range(32):
+                    start = now + timedelta(minutes=15 * i)
+                    demand = .30 if i < 8 else (.625 if i >= 20 else 0.)
+                    price = early if i < 8 else 1.10
+                    if 10 <= i < 20:
+                        price = cheap_quarter if i == 12 else .40
+                    slots.append(dict(start=start, end=start + timedelta(minutes=15), hours=.25,
+                        demand_kwh=demand, net_solar_kwh=-demand, solar_kwh=0.,
+                        import_price=price, export_price=0., price_known=True))
+                instance = coordinator()
+                instance._charge_session_started = False
+                instance._discharge_session_started = True
+                instance._battery_cycle_discharge_floor_kwh = 6.
+                windows = instance._estimate_unknown_price_plan(slots=slots, now=now,
+                    actual_windows=[], initial_energy=8., capacity=10., max_charge=2.5,
+                    max_discharge=2.5, reserve=6., min_profit=.05, include_known_prices=True,
+                    preview_start=now)
+                refill = next(w for w in windows if w['mode'] == 'laden_van_net')
+                charge_hours = (datetime.fromisoformat(refill['end'])
+                                - datetime.fromisoformat(refill['start'])).total_seconds() / 3600.
+                self.assertAlmostEqual(charge_hours * 2.5, 4. if should_discharge else 2.)
+                early_discharge = [w for w in windows if w['mode'] == 'ontladen'
+                                   and not w.get('standby') and w['start'] < refill['start']]
+                self.assertEqual(bool(early_discharge), should_discharge, windows)
+
     def test_running_house_discharge_is_published_across_consecutive_timeouts(self):
         now = datetime.fromisoformat('2026-12-02T18:00:00+01:00')
         begin, end = now - timedelta(minutes=15), now + timedelta(hours=1)
