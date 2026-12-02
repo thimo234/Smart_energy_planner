@@ -104,11 +104,11 @@ geverifieerd is. Lees ook de open punten onderaan.
 - Offline afgedekt in `test_battery_block_timing`, inclusief herberekening op
   de overgang en een lopende laadcyclus met uur- en kwartierprijzen.
 
-## Ontladen na een bijna voltooid netlaadblok
+## Ontladen na een afgelopen netlaadblok
 
-- Na afloop van een daadwerkelijk gestart netlaadblok mag v2 ontladen als
-  de gemeten SOC strikt hoger is dan 90%. Deze uitzondering geldt niet
-  voor een nog lopend blok of bij 90% of minder. Het volle doel blijft 100%.
+- Na afloop van een daadwerkelijk gestart netlaadblok mag v2 de energie boven
+  de geldende reserve gebruiken voor ontlading, zonder aparte SOC-ondergrens.
+  Dit beëindigt geen nog lopend blok. Het volle laaddoel blijft 100%.
 - Vergelijk ontladen zonder verdere inkoop met een aaneengesloten verlenging
   tot vol. Een gedeeltelijke cyclus geeft geen toestemming om de accureserve
   te gebruiken. De minimumwinst en de regels voor nieuwe laadblokken blijven
@@ -118,7 +118,7 @@ geverifieerd is. Lees ook de open punten onderaan.
   geen geldig actief blok heeft en ‘accu uit’ publiceert. Ontbreekt de oude
   eindtijd, gebruik dan het moment van het nieuwe uit-commando en tel daar
   30 minuten rust vanaf. Bewaar eindtijd en rust over een herstart heen, zodat
-  een latere meting boven 90% opnieuw op winstgevend ontladen wordt getoetst.
+  de planner aanwezige energie ook na een herstart kan toetsen op ontladen.
 - Bereken de eindtijd van een lopende, onbegrensde netlading boven 90% opnieuw
   bij een bruikbare SOC-stijging over een aaneengesloten laadinterval. Gebruik
   dan het waargenomen gemiddelde laadvermogen (nooit boven het ingestelde

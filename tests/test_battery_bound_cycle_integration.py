@@ -45,8 +45,11 @@ class BoundCycleIntegrationTest(unittest.TestCase):
             for soc, tariff, ended, split, expected in (
                 (94., .78, True, False, 'ontladen'),
                 (94., .02, True, False, 'laden_van_net'),
-                (90.01, .78, True, False, 'ontladen'),
-                (90., .78, True, False, None),
+                (90., .78, True, False, 'ontladen'),
+                (85., .78, True, False, 'ontladen'),
+                (85., .02, True, False, 'laden_van_net'),
+                (70., .78, True, False, None),
+                (85., .78, False, False, None),
                 (98., .78, False, False, None),
                 (98., .78, False, True, None),
             ):
@@ -69,7 +72,9 @@ class BoundCycleIntegrationTest(unittest.TestCase):
                     slots = []
                     for m in range(0, 11*60, step):
                         hours = step/60
-                        demand = hours if m >= 60 else 0.
+                        # Leave enough time for a 36-minute extension and the
+                        # required 30-minute idle period before costly demand.
+                        demand = hours if m >= 120 else 0.
                         slots.append(dict(start=NOW+timedelta(minutes=m),
                             end=NOW+timedelta(minutes=m+step), hours=hours,
                             import_price=tariff if m < 60 else .80, export_price=.01,
@@ -79,14 +84,7 @@ class BoundCycleIntegrationTest(unittest.TestCase):
                               if w['mode'] != 'accu_uit' and not w.get('standby')]
                     if expected is None:
                         self.assertFalse(any(w['mode'].startswith('ontladen') for w in active), active)
-                        if ended:
-                            restored = self.restore_after_downtime(c, minutes=1)
-                            for instance in (c, restored):
-                                later = replay(instance, slots, soc=98., now=NOW+timedelta(minutes=1))
-                                self.assertTrue(any(w['mode'].startswith('ontladen')
-                                                    for w in later.planned_battery_mode_windows),
-                                                later.planned_battery_mode_windows)
-                        else:
+                        if not ended:
                             later = replay(c, slots, soc=98., now=NOW+timedelta(minutes=31))
                             discharge = [w for w in later.planned_battery_mode_windows
                                          if w['mode'].startswith('ontladen')]
@@ -157,12 +155,7 @@ class BoundCycleIntegrationTest(unittest.TestCase):
                 self.assertEqual(getattr(c, '_grid_fill_end', None), NOW)
                 c = self.restore_after_downtime(c, minutes=1)
                 now = NOW+timedelta(minutes=1)
-                still_low = replay(c, slots, soc=90., now=now)
-                self.assertFalse(any(w['mode'].startswith('ontladen')
-                                     for w in still_low.planned_battery_mode_windows))
-                self.assertEqual(c._grid_fill_end, NOW)
-                now += timedelta(minutes=1)
-                result = replay(c, slots, soc=94., now=now)
+                result = replay(c, slots, soc=85., now=now)
                 discharge = [w for w in result.planned_battery_mode_windows
                              if w['mode'].startswith('ontladen')]
                 self.assertTrue(discharge, result.planned_battery_mode_windows)
@@ -170,7 +163,7 @@ class BoundCycleIntegrationTest(unittest.TestCase):
                                         NOW+timedelta(minutes=30))
                 self.assertFalse(c._charge_session_started)
                 trace = energy_trace(now, slots, result.planned_battery_mode_windows,
-                                     initial=9.9, max_charge=2.5)
+                                     initial=8.5, max_charge=2.5)
                 self.assertGreaterEqual(min(e for _, e, _ in trace), 7.-.005)
 
     def test_missing_end_enforces_pause_in_first_published_plan(self):

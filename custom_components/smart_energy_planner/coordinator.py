@@ -157,7 +157,6 @@ _LEGACY_DEMAND_KEYS = (
     "hourly_demand_last_ts",
 )
 _BATTERY_DEPLETION_EPSILON_KWH = 0.05
-_BATTERY_DISCHARGE_SOC_THRESHOLD_PERCENT = 90.0
 _BATTERY_NEAR_FULL_GRID_TOPUP_BLOCK_PERCENT = 5.0
 _MIN_CHARGE_WINDOW_GAP = timedelta(hours=3)
 
@@ -2518,10 +2517,10 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                                                or (bounded_active and initial >= capacity - .005))
         self._grid_fill_end = (self._published_grid_fill_end(now) if continuing
             and getattr(self, '_battery_charge_source', None) == 'laden_van_net' else None)
-        # The physical full target is 100%. This exception is measured in
-        # SOC percentage points and must not change the normal full-SOC check.
+        # An ended grid fill can release energy above reserve at any partial
+        # SOC. Leave the normal full-SOC cycle handling unchanged.
         compare_grid_extension = (
-            continuing and 90. < plan['battery_soc_percent'] < 100.
+            continuing and plan['battery_soc_percent'] < 100.
             and initial < capacity - .005
             and self._grid_fill_end is not None
         )
