@@ -461,7 +461,8 @@ def optimize_battery_plan(*, candidates, simulate, settings, clock=monotonic,
                           cloudy_solar_factors=None, feedback=(), topup_target=None,
                           rejection_reasons=None, candidate_settings=None, manual_refresh=False,
                           cycle_from=None, held_plan=None, replay_incumbent=None,
-                          deadline_fallback=None, validate_first_continuation=False):
+                          deadline_fallback=None, validate_first_continuation=False,
+                          active_home_discharge_end=None):
     """Return the best validated candidate found within the search budget.
 
     Offline replay can supply a slot-aligned cloud scenario; the live caller
@@ -584,6 +585,17 @@ def optimize_battery_plan(*, candidates, simulate, settings, clock=monotonic,
     best = incumbent = reserve_only = preferred_topup = preferred_partial = None
     validated = {}
     candidate_keys = {}
+    keeps_active_home = {}  # Retain candidate objects so their IDs cannot be reused.
+
+    def matches_active_home(windows, active_end):
+        now = instant(settings['now'])
+        end = instant(active_end)
+        if end <= now or any(not s.get('price_known', True) or float(s['import_price']) <= 0.
+                for s in settings['slots'] if instant(s['start']) < end and instant(s['end']) > now):
+            return False
+        return command_key(windows, settings['now'], include_standby=True)[:1] == (
+            (now, end, (HOME, False)),)
+
     # Give the published source one fresh, fully assessed replay of its own.
     # A changed or invalid result is not the current plan and cannot be retained.
     if check_incumbent:
@@ -617,6 +629,8 @@ def optimize_battery_plan(*, candidates, simulate, settings, clock=monotonic,
         trial = assess(candidate, windows)
         if trial is not None:
             nominal, value, cloudy = trial
+            if active_home_discharge_end is not None and matches_active_home(windows, active_home_discharge_end):
+                keeps_active_home[id(candidate)] = candidate
             if candidate[0] == 'bounded_grid_continuation':
                 return candidate, 'battery_cost_and_cloud_risk'
             if candidate[0] != 'partial_overnight_refill':
@@ -673,6 +687,17 @@ def optimize_battery_plan(*, candidates, simulate, settings, clock=monotonic,
         for key in (held, approved):
             if key in validated:
                 return validated[key], 'manual_plan_selected' if key == held else 'approved_plan'
+    if timed_out and active_home_discharge_end is not None:
+        winner = (preferred_topup[1] if preferred_topup else
+                  preferred_partial[1] if preferred_partial and not complete_refill_found else
+                  best if best_has_commands else reserve_only)
+        if id(winner) not in keeps_active_home:
+            candidate = ('active_home_replay', None)
+            windows = simulate(candidate)
+            if (windows and matches_active_home(windows, active_home_discharge_end)
+                    and len(command_key(windows, settings['now'], include_standby=True)) == 1
+                    and assess(candidate, windows) is not None):
+                return candidate, 'time_budget'
     if preferred_topup is not None:
         return preferred_topup[1], 'time_budget' if timed_out else 'night_topup_with_solar'
     if (timed_out and deadline_fallback is not None and not fallback_tested

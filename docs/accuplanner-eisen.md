@@ -57,9 +57,11 @@
   nachtelijk netlaadblok mag dan gedeeltelijk bijladen als alle ingekochte energie
   binnen de bekende prijshorizon de ingestelde winstmarge haalt. De variant moet
   goedkoper zijn dan wachten zonder netinkoop en minstens dezelfde eindvoorraad
-  behouden, ook met 25% minder zon. Dit geldt ook voor zelfstandig nachtelijk
-  bijladen zonder voorafgaande ontlading: eerst telt de al beschikbare voorraad
-  mee, daarna moet voor elke bijgekochte kWh rendabel gebruik overblijven.
+  behouden, ook met 25% minder zon. De planner toetst ook een laadduur op basis
+  van de verwachte voorraad ná de uitvoerbare ontlading vóór het laadblok.
+  Die voorraad mag boven de reserve liggen en telt eerst mee: voor elke
+  bijgekochte kWh moet daarna rendabel gebruik overblijven. Dit geldt ook voor
+  nachtelijk bijladen zonder voorafgaande ontlading.
   Een gepland blok wordt ook na middernacht opnieuw getoetst aan de actuele
   gegevens. Zo nodig probeert de planner minder vroeg te
   ontladen om de extra voorraad van het wachtplan te behouden; die extra
@@ -86,6 +88,10 @@
 - Bij overschrijding van het rekenbudget behoudt v2 het beste plan dat al
   gevalideerd is. Zonder geldig plan volgen geen nieuwe laad- of
   ontlaadopdrachten. De kaart en Battery Strategy-attributen tonen de reden.
+- Zou een time-out een lopend ontlaadblok voor het huis onderbreken, dan mag v2
+  één keer het restant tot de oorspronkelijke eindtijd opnieuw toetsen. Behoud
+  het alleen als het vanaf nu ononderbroken uitvoerbaar is met actuele tarieven
+  en de geldende reserve. Start, verleng of hervat hiermee geen ander blok.
 
 Dit is de blijvende afsprakenlijst voor werkzaamheden aan de accuplanner.
 De eisen hieronder komen uit het gesprek met de gebruiker. Ze beschrijven het

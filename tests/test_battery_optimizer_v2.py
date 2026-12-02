@@ -73,6 +73,40 @@ class OptimizerScoreTest(unittest.TestCase):
                     clock=lambda: next(ticks, 60.), validate_first_continuation=True)
                 self.assertEqual(result, (expected, 'time_budget'))
 
+    def test_expired_budget_revalidates_exact_running_home_block(self):
+        candidate = ('active_home_replay', None)
+        home = self.window(1, 'ontladen')
+        now = self.slots[1]['start']
+        settings = dict(slots=self.slots, now=now, initial=2., capacity=2.,
+                        max_charge=2., max_discharge=2., fallback_reserve=1.)
+        self.slots[1].update(solar_kwh=0., demand_kwh=1., net_solar_kwh=-1.)
+        for stock, windows, expected in ((2., [home], candidate), (1., [home], None),
+                (2., [dict(home, end=(now + timedelta(minutes=45)).isoformat())], None),
+                (2., [dict(home, standby=True)], None)):
+            with self.subTest(stock=stock, windows=windows):
+                ticks = iter((0., 60.))
+                result = optimize_battery_plan(candidates=(), simulate=lambda _: windows,
+                    settings=dict(settings, initial=stock), clock=lambda: next(ticks, 60.),
+                    active_home_discharge_end=datetime.fromisoformat(home['end']))
+                self.assertEqual(result, (expected, 'time_budget'))
+
+    def test_partial_refill_includes_projected_stock_between_measured_and_reserve(self):
+        night = self.now.replace(hour=0, minute=0) + timedelta(days=1, hours=4)
+        slots = [dict(start=night + i * timedelta(minutes=15), end=night + (i + 1) * timedelta(minutes=15),
+                      hours=.25, net_solar_kwh=0., import_price=.20, export_price=.03)
+                 for i in range(7)]
+        slots.append(dict(start=night + timedelta(hours=12), end=night + timedelta(hours=14),
+                          hours=2., net_solar_kwh=-4., import_price=1., export_price=.03))
+        slots.append(dict(start=night + timedelta(hours=2), end=night + timedelta(hours=3),
+                          hours=1., net_solar_kwh=0., import_price=.20, export_price=.03))
+        slots.sort(key=lambda slot: slot['start'])
+        plan = dict(now=self.now, slots=slots, max_charge_kw=2.5, max_discharge_kw=2.5,
+                    battery_min_profit=.05)
+        blocks = coordinator()._partial_overnight_grid_refills(plan, 4.5, 3.,
+                                                               projected_stock=lambda _: 1.5)
+        self.assertAlmostEqual(blocks[0]['charge_kwh'], 2.5)
+        self.assertTrue(any(abs(block['charge_kwh'] - 4.) < 1e-6 for block in blocks))
+
     def test_publication_requires_minimum_profit_on_new_grid_energy(self):
         windows = [self.window(0, 'laden_van_net'), self.window(1, 'ontladen')]
         self.slots[0].update(solar_kwh=0., net_solar_kwh=-1., import_price=.50)
@@ -513,6 +547,89 @@ def solar_scenario() -> dict[str, Any]:
 
 
 class OptimizerIntegrationTest(unittest.TestCase):
+    def test_running_house_discharge_is_published_across_consecutive_timeouts(self):
+        now = datetime.fromisoformat('2026-12-02T18:00:00+01:00')
+        begin, end = now - timedelta(minutes=15), now + timedelta(hours=1)
+
+        def intervals(step, count, **values):
+            return [dict(start=(now + i * step).isoformat(), end=(now + (i + 1) * step).isoformat(),
+                         price_known=True, **values) for i in range(count)]
+
+        data = dict(upcoming_energy_price_windows=intervals(timedelta(minutes=15), 16, price=.50),
+                    upcoming_export_price_windows=intervals(timedelta(minutes=15), 16, price=.00),
+                    estimated_hourly_home_demand=intervals(timedelta(hours=1), 4, estimated_kwh=1.),
+                    estimated_hourly_solar_forecast=[])
+        instance = coordinator()
+        instance._charge_session_started = False
+        instance._discharge_session_started = True
+        instance._battery_cycle_discharge_floor_kwh = 6.
+        instance._battery_block_timing = dict(windows=[dict(start=begin.isoformat(),
+            end=end.isoformat(), mode='ontladen')], wait_until=begin.isoformat())
+        namespace = instance._build_plan_for_horizon.__globals__
+        optimizer = namespace['optimize_battery_plan']
+
+        def search(**kwargs):
+            ticks = iter((0., 60.))
+            return optimizer(**dict(kwargs, clock=lambda: next(ticks, 60.)))
+
+        with patch.dict(namespace, optimize_battery_plan=search):
+            for minutes, soc, expected in ((0, 85., 'ontladen'), (15, 82.5, 'ontladen'),
+                                            (30, 60., 'accu_uit')):
+                at = now + timedelta(minutes=minutes)
+                _, _, result = replay_full_plan(timestamp=at.isoformat(), fixture_data=data,
+                    soc=soc, reserve=60., max_charge=2.5, profit=.05, isolated_cycles=True,
+                    snapshot_exports=True, instance=instance)
+                if expected == 'ontladen':
+                    first = result.planned_battery_mode_windows[0]
+                    self.assertEqual(first['mode'], expected)
+                    self.assertEqual(datetime.fromisoformat(first['end']), end)
+                else:
+                    self.assertFalse(any(w['mode'] != 'accu_uit'
+                                         for w in result.planned_battery_mode_windows))
+                self.assertFalse(result.planned_grid_charge_windows)
+
+    def test_partial_refill_uses_stock_after_executable_evening_discharge(self):
+        now = datetime.fromisoformat('2026-12-02T18:45:00+01:00')
+
+        def entries(step, values, field):
+            return [dict(start=(now + i * step).isoformat(), end=(now + (i + 1) * step).isoformat(),
+                         price_known=True, **{field: value}) for i, value in enumerate(values)]
+
+        tariffs = [.41] * 120
+        tariffs[:8] = [.65] * 8
+        tariffs[37:41] = [.336] * 4  # 04:00-05:00
+        tariffs[84:92] = [.452] * 8  # 15:45-17:45
+        demand = [0.] * 30
+        demand[:2] = [.81] * 2
+        for outlet in (2.5, 1.8):
+            with self.subTest(outlet=outlet):
+                demand[21:23] = [outlet / 2] * 2
+                data = dict(
+                    upcoming_energy_price_windows=entries(timedelta(minutes=15), tariffs, 'price'),
+                    upcoming_export_price_windows=entries(timedelta(minutes=15), [0.] * 120, 'price'),
+                    estimated_hourly_home_demand=entries(timedelta(hours=1), demand, 'estimated_kwh'),
+                    estimated_hourly_solar_forecast=[],
+                )
+                instance = coordinator()
+                instance._charge_session_started = False
+                instance._discharge_session_started = True
+                instance._battery_cycle_discharge_floor_kwh = 6.
+                _, slots, result = replay_full_plan(timestamp=now.isoformat(), fixture_data=data,
+                    soc=85., reserve=60., max_charge=2.5, profit=.05, isolated_cycles=True,
+                    snapshot_exports=True, instance=instance)
+                commands = [w for w in result.planned_battery_mode_windows if not w.get('standby')]
+                trace = energy_trace(now, slots, commands, initial=8.5, max_charge=2.5)
+                self.assertGreaterEqual(min(energy for _, energy, _ in trace), 5.995)
+                grid = result.planned_grid_charge_windows
+                if outlet < 2.:
+                    self.assertFalse(grid)
+                else:
+                    block, = grid
+                    self.assertEqual(datetime.fromisoformat(block['start']), now + timedelta(hours=9, minutes=15))
+                    self.assertAlmostEqual(block['charge_kwh'], outlet - .88, places=2)
+                    self.assertTrue(any(w['mode'] == 'ontladen' and
+                        datetime.fromisoformat(w['end']) <= now + timedelta(hours=2) for w in commands))
+
     def test_standalone_overnight_topup_requires_profitable_demand_after_existing_stock(self):
         now = datetime.fromisoformat('2026-11-30T19:00:00+01:00')
 

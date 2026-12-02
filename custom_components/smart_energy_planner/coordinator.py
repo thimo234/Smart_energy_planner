@@ -1869,6 +1869,8 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                 bounded_grid_fill=bounded_grid_fill,
                 bounded_discharge_floor=selected[4][3] if bounded_grid_fill and len(selected[4]) == 4 else None,
             )
+            if selected[4][0] == 'active_home_replay':
+                full_planned_mode_windows = executable_windows(full_planned_mode_windows, selected[4][1])
             has_executable_charge = any(w["mode"] in ("laden_van_net", "laden_met_zonne_energie")
                                         for w in full_planned_mode_windows)
             if has_executable_charge or not (planned_solar_charge_windows or planned_grid_charge_windows):
@@ -2539,6 +2541,13 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                           and not getattr(self, '_charge_session_started', False)
                           and not getattr(self, '_battery_solar_reserve_relaxation', False))
         keep_full_boundary = committed_full and initial > .005
+        timing = getattr(self, '_battery_block_timing', {})
+        active_home_end = None
+        if not continuing and not keep_full_boundary and initial > reserve + .005:
+            tick = instant(now)
+            active_home_end = next((instant(w['end']) for w in timing.get('windows', ())
+                if w['mode'] == 'ontladen' and not w.get('standby')
+                and instant(w['start']) <= tick < instant(w['end'])), None)
 
         target, night = night_topup_target(plan['slots'], plan['now'], initial, capacity, plan['max_charge_kw'])
 
@@ -2568,6 +2577,25 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
             if score is not None and reserve + .005 < score.end <= initial:
                 return score.end
             return None
+
+        projected_stock_cache = {}
+
+        def projected_stock(start):
+            row = next((row for row in reversed(assessed) if row[0][0] == 'reserve_only'), None)
+            if row is None:
+                return None
+            # The display stops at the cycle boundary; the simulated commands
+            # also include any executable discharge after midnight.
+            prefix = executable_windows([w for w in row[6] if w['mode'] in
+                ('ontladen', 'ontladen_naar_net') and not w.get('standby')], start)
+            key = tuple((w['mode'], w['start'], w['end']) for w in prefix)
+            if key not in projected_stock_cache:
+                score = evaluate_battery_plan(windows=prefix,
+                    slots=plan['slots'], now=now, initial=initial, capacity=capacity,
+                    max_charge=plan['max_charge_kw'], max_discharge=plan['max_discharge_kw'],
+                    allow_export=self._cycle_export_enabled, discharge_floor=reserve)
+                projected_stock_cache[key] = None if score is None else max(0., score.end - reserve)
+            return projected_stock_cache[key]
 
         def candidates(recipe=None):
             if bounded_done:
@@ -2623,7 +2651,8 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                 full = iter(self._overnight_grid_refills(plan['slots'], now, capacity - reserve,
                             plan['max_charge_kw'])) if (initial > reserve + .005 or bounded_pending) and (
                                 recipe is None or recipe[0] == 'contiguous_grid_refill') else iter(())
-                partial = iter(self._partial_overnight_grid_refills(plan, capacity - reserve, initial - reserve)) if (
+                partial = iter(self._partial_overnight_grid_refills(
+                    plan, capacity - reserve, initial - reserve, projected_stock=projected_stock)) if (
                     recipe is None or recipe[0] == 'partial_overnight_refill') else iter(())
                 # After midnight the already published night is no longer
                 # tomorrow's night. Reassess its unchanged bounds with fresh inputs.
@@ -2746,7 +2775,7 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                 solar, block = value
                 purchased = [block]
                 trial._battery_cycle_discharge_floor_kwh = plan['no_charge_reserve_kwh']
-            elif kind == 'reserve_only':
+            elif kind in ('reserve_only', 'active_home_replay'):
                 solar, purchased = [], []
                 if getattr(trial, '_battery_cycle_discharge_floor_kwh', None) != 0.0:
                     trial._battery_cycle_discharge_floor_kwh = plan['no_charge_reserve_kwh']
@@ -2785,6 +2814,10 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
             windows = trial._build_mode_windows_from_hourly_plan(
                 **plan, planned_solar_charge_windows=solar, planned_grid_charge_windows=purchased,
                 bounded_grid_fill=bounded_fill, bounded_discharge_floor=bounded_floor)[0]
+            if kind == 'active_home_replay':
+                if active_home_end is None:
+                    return None
+                windows = executable_windows(windows, active_home_end)
             if kind in ('contiguous_grid_refill', 'partial_overnight_refill'):
                 # Block timing can remove a short discharge that the source
                 # simulation counted. Size the refill from surviving commands.
@@ -2862,6 +2895,7 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                     and bounded is None and not compare_grid_extension
                     and self._battery_block_context(now)[0] is not None),
                 deadline_fallback=solar_fallback if not continuing else None,
+                active_home_discharge_end=active_home_end,
                 held_plan=getattr(self, '_battery_held_plan', None), replay_incumbent=replay_incumbent)
             if selected is None:
                 if diagnostics:
@@ -2880,7 +2914,8 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                          '_discharge_session_started', '_battery_charge_source', '_grid_fill_end'):
                 if hasattr(admitted, attr):
                     setattr(self, attr, getattr(admitted, attr))
-            return (solar, purchased, executable, grid_prefill, recipe_of(selected)), (
+            recipe = ('active_home_replay', active_home_end) if selected[0] == 'active_home_replay' else recipe_of(selected)
+            return (solar, purchased, executable, grid_prefill, recipe), (
                 'active_charge' if continuing and reason == 'battery_cost_and_cloud_risk' else reason)
         except Exception:
             _LOGGER.exception("Battery optimization failed; no new battery commands")
@@ -2997,17 +3032,27 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                 options.append(block[0])
         return sorted(options, key=lambda w: (w['price'], instant(w['start'])))[:2]
 
-    def _partial_overnight_grid_refills(self, plan, headroom, stock_above_reserve):
+    def _partial_overnight_grid_refills(self, plan, headroom, stock_above_reserve, *, projected_stock=None):
         """Size overnight blocks against profitable household demand."""
         now, slots = plan['now'], plan['slots']
         power = plan['max_charge_kw']
         midnight = now.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
         morning = midnight + timedelta(hours=6)
         night = [s for s in slots if instant(midnight) <= instant(s['start']) < instant(morning)]
-        after_discharge, standalone = {}, {}
+        after_discharge, standalone, projected = {}, {}, {}
         stock = max(0., stock_above_reserve)
+        outlets = [(instant(s['start']), s['import_price'] + 1e-9,
+                    min(plan['max_discharge_kw'] * float(s['hours']), -float(s['net_solar_kwh'])))
+                   for s in slots if s.get('price_known', True) and float(s['net_solar_kwh']) < 0.]
+        demand_cache = {}
         for slot in night:
+            if not slot.get('price_known', True):
+                continue
             start = slot['start']
+            expected = projected_stock(start) if projected_stock and stock else None
+            sizes = [(standalone, stock), (after_discharge, 0.)]
+            if expected is not None and .005 < expected < stock - .005:
+                sizes.append((projected, expected))
             ceiling = float(slot['import_price'])
             for later in night:
                 if instant(later['end']) <= instant(start):
@@ -3016,14 +3061,16 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                     break
                 ceiling = max(ceiling, float(later['import_price']))
                 end = min(instant(morning), instant(later['end']))
-                demand = sum(min(plan['max_discharge_kw'] * float(s['hours']),
-                                 max(0., -float(s['net_solar_kwh']))) for s in slots
-                             if instant(s['start']) >= end and s.get('price_known', True)
-                             and s['import_price'] + 1e-9 >= ceiling + plan['battery_min_profit'])
+                key = end, ceiling
+                if key not in demand_cache:
+                    threshold = ceiling + plan['battery_min_profit']
+                    demand_cache[key] = sum(kwh for when, price, kwh in outlets
+                                            if when >= end and price >= threshold)
+                demand = demand_cache[key]
                 deliverable = (end - instant(start)).total_seconds() / 3600 * power
-                for options, available, room in ((standalone, demand - stock, headroom - stock),
-                                                   (after_discharge, demand, headroom)):
-                    amount = min(deliverable, available)
+                for options, remaining in sizes:
+                    room = headroom - remaining
+                    amount = min(deliverable, demand - remaining)
                     if power * .5 <= amount < room - .005:
                         block = self._contiguous_grid_extension(night, start, amount, power)
                         if block:
@@ -3037,7 +3084,9 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
         # post-discharge sizes. Simulation still checks actual energy allocation.
         gross = sorted(after_discharge.values(), key=rank)[:3]
         net = sorted(standalone.values(), key=rank)[:1 if stock else 3]
-        return net + [w for w in gross if w not in net]
+        projected_best = sorted(projected.values(), key=rank)[:1]
+        return projected_best + [w for w in net if w not in projected_best] + [
+            w for w in gross if w not in projected_best and w not in net]
 
     def _full_solar_refill_blocks(self, slots, now, capacity_kwh, max_charge_kw, min_profit):
         """Yield full, contiguous PV refills in chronological start order."""
