@@ -99,7 +99,7 @@ class GroupBindingsTest(unittest.IsolatedAsyncioTestCase):
             async_forward_entry_setups=AsyncMock(), async_unload_platforms=AsyncMock(return_value=True)))
         with patch.dict('sys.modules', doubles):
             self.assertTrue(await runtime.async_setup_entry(hass, home))
-            self.assertEqual(set(hass.data[DOMAIN]['home']), {'old', 'three'})
+            self.assertEqual(set(hass.data[DOMAIN]['home']), {'old', 'three', '_home_consumption'})
             self.assertIsNot(hass.data[DOMAIN]['old'], hass.data[DOMAIN]['three'])
             self.assertTrue(await runtime.async_unload_entry(hass, home))
         self.assertEqual(hass.data[DOMAIN], {})
@@ -457,7 +457,7 @@ class GroupDeletionRetryTest(unittest.IsolatedAsyncioTestCase):
                 hass.config_entries.async_unload_platforms = AsyncMock(return_value=True)
                 with patch.dict('sys.modules', doubles):
                     self.assertTrue(await runtime.async_setup_entry(hass, home))
-                    self.assertEqual(set(hass.data[DOMAIN]['home']), {'battery'})
+                    self.assertEqual(set(hass.data[DOMAIN]['home']), {'battery', '_home_consumption'})
                     self.assertNotIn('three', hass.data[DOMAIN])
                     self.assertTrue(await runtime.async_unload_entry(hass, home))
 

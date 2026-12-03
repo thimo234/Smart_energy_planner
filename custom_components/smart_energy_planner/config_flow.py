@@ -18,7 +18,8 @@ from .const import (PLANNER_KIND_DEMAND, CONF_DEMAND_DEVICES, CONF_DEMAND_ENERGY
 from .const import (PLANNER_KIND_HOUSEHOLD, SHARED_SOURCE_KEYS,
                     CONF_SOLAR_ENERGY_SENSOR, CONF_WEATHER_ENTITY, RETIRED_CONFIG_KEYS)
 from .household import (adoption_conflicts, child_data, legacy_available, merged_data,
-                        PRICE_WINDOW_MEMBERS, price_window_members, price_window_source_retired)
+                        PRICE_WINDOW_MEMBERS, price_window_members, price_window_source_retired,
+                        CONF_HOME_CONSUMPTION_ENERGY_SENSOR, DEMAND_SETTINGS, household_overview)
 
 
 def _build_household_schema(hass, data=None):
@@ -39,6 +40,19 @@ def _build_household_schema(hass, data=None):
     ):
         current = (data or {}).get(key)
         fields[vol.Optional(key, **({'default': current} if current else {}))] = entity_selector
+    data = data or {}
+    meter = data.get(CONF_HOME_CONSUMPTION_ENERGY_SENSOR)
+    fields[vol.Optional(CONF_HOME_CONSUMPTION_ENERGY_SENSOR, **({'default': meter} if meter else {}))] = (
+        _demand_meter_selector(hass, current=[meter] if meter else []))
+    meters = data.get(CONF_DEMAND_ENERGY_SENSORS) or []
+    fields[vol.Optional(CONF_DEMAND_ENERGY_SENSORS, default=meters)] = (
+        _demand_meter_selector(hass, multiple=True, current=meters))
+    for key, default, field in (
+        (CONF_PRICE_WINDOW_DURATION_HOURS, 5, selector.NumberSelector(selector.NumberSelectorConfig(
+            min=1, max=24, step=1, mode=selector.NumberSelectorMode.BOX))),
+        (CONF_PRICE_WINDOW_WHOLE_HOUR_START, True, selector.BooleanSelector()),
+    ):
+        fields[vol.Optional(key, default=data.get(key, default))] = field
     return vol.Schema(fields)
 
 
@@ -427,12 +441,14 @@ def _demand_meter_ids(hass):
     return result
 
 
-def _demand_meter_selector(hass, multiple=False):
+def _demand_meter_selector(hass, multiple=False, current=()):
     # A closed select also stays closed when no meters match. An empty entity
     # include_entities list otherwise permits all entities in HA.
-    options = [selector.SelectOptionDict(value=entity, label=(
-        f"{hass.states.get(entity).attributes.get('friendly_name', entity)} ({entity})"))
-        for entity in _demand_meter_ids(hass)]
+    options = []
+    for entity in dict.fromkeys([*_demand_meter_ids(hass), *current]):
+        state = hass.states.get(entity)
+        name = state.attributes.get('friendly_name', entity) if state else entity
+        options.append(selector.SelectOptionDict(value=entity, label=f'{name} ({entity})'))
     return selector.SelectSelector(selector.SelectSelectorConfig(
         options=options, multiple=multiple, custom_value=False,
         mode=selector.SelectSelectorMode.DROPDOWN))
@@ -441,19 +457,24 @@ def _demand_meter_selector(hass, multiple=False):
 class DemandDeviceFlow:
     """Configure each selected meter with normal HA selectors, also in options."""
 
-    async def _start_demand_devices(self, data, finish_step):
+    async def _start_demand_devices(self, data, finish_step, household=False):
         self._demand_data = dict(data)
         self._demand_finish_step = finish_step
         self._demand_queue = list(data.get(CONF_DEMAND_ENERGY_SENSORS, []))
         self._demand_rules = []
-        total = data.get(CONF_TOTAL_ENERGY_SENSOR)
+        total = data.get(CONF_HOME_CONSUMPTION_ENERGY_SENSOR if household else CONF_TOTAL_ENERGY_SENSOR)
         error = ('duplicate_energy_source' if total in self._demand_queue or len(set(self._demand_queue)) != len(self._demand_queue)
-                 else 'no_energy_sources' if not total and not self._demand_queue else None)
+                 else 'no_energy_sources' if not household and not total and not self._demand_queue else None)
         selected = self._demand_queue + ([total] if total else [])
-        if not error and any(entity not in _demand_meter_ids(self.hass) for entity in selected):
+        previous = set(getattr(self, '_previous_demand_meters', [])) if household else set()
+        if not error and any(entity not in _demand_meter_ids(self.hass) and entity not in previous
+                             for entity in selected):
             error = 'unsupported_energy_meter'
         if error:
-            schema = self._child_schema(data) if hasattr(self, '_child_schema') else _build_demand_schema(self.hass, data)
+            if household:
+                schema = _build_household_schema(self.hass, data)
+            else:
+                schema = self._child_schema(data) if hasattr(self, '_child_schema') else _build_demand_schema(self.hass, data)
             return self.async_show_form(step_id=finish_step, data_schema=schema, errors={'base': error})
         return await self.async_step_device()
 
@@ -715,6 +736,8 @@ class SmartEnergyPlannerConfigFlow(DemandDeviceFlow, ConfigFlow, domain=DOMAIN):
             if user_input.get(CONF_PLANNER_KIND, 'household') != 'household':
                 return self.async_abort(reason="unsupported_planner_kind")
             data = {**_normalize_selector_values(user_input), CONF_PLANNER_KIND: PLANNER_KIND_HOUSEHOLD}
+            if not getattr(self, "_demand_devices_complete", False):
+                return await self._start_demand_devices(data, "user", household=True)
             return self.async_create_entry(title=data[CONF_PLANNER_NAME], data=data)
 
         return self.async_show_form(step_id="user", data_schema=_build_household_schema(self.hass))
@@ -724,7 +747,7 @@ class SmartEnergyPlannerConfigFlow(DemandDeviceFlow, ConfigFlow, domain=DOMAIN):
         if merged_data(config_entry).get(CONF_PLANNER_KIND) != PLANNER_KIND_HOUSEHOLD:
             return {}
         return {kind: PlannerSubentryFlow for kind in (
-            PLANNER_KIND_BATTERY, PLANNER_KIND_PRICE_WINDOW, PLANNER_KIND_DEMAND,
+            PLANNER_KIND_BATTERY, PLANNER_KIND_PRICE_WINDOW,
         )}
 
     async def async_step_configure(self, user_input=None):
@@ -747,10 +770,20 @@ class SmartEnergyPlannerOptionsFlow(DemandDeviceFlow, OptionsFlow):
         merged = {**self.config_entry.data, **self.config_entry.options}
         planner_kind = merged.get(CONF_PLANNER_KIND, DEFAULT_PLANNER_KIND)
         if planner_kind == PLANNER_KIND_HOUSEHOLD:
+            current = household_overview(self.config_entry).data
+            merged.update({k: current[k] for k in DEMAND_SETTINGS if k in current and k != CONF_TOTAL_ENERGY_SENSOR})
+            merged[CONF_HOME_CONSUMPTION_ENERGY_SENSOR] = current.get(CONF_TOTAL_ENERGY_SENSOR)
             if user_input is not None:
                 data = {**{key: None for key in SHARED_SOURCE_KEYS},
+                        CONF_DEMAND_ENERGY_SENSORS: [],
+                        CONF_HOME_CONSUMPTION_ENERGY_SENSOR: None,
                         CONF_EXPORT_PRICE_TAX_DEDUCTION: DEFAULT_EXPORT_PRICE_TAX_DEDUCTION,
                         **_normalize_selector_values(user_input), CONF_PLANNER_KIND: PLANNER_KIND_HOUSEHOLD}
+                if not getattr(self, '_demand_devices_complete', False):
+                    data[CONF_DEMAND_DEVICES] = current.get(CONF_DEMAND_DEVICES, [])
+                    self._previous_demand_meters = [current.get(CONF_TOTAL_ENERGY_SENSOR),
+                                                   *current.get(CONF_DEMAND_ENERGY_SENSORS, [])]
+                    return await self._start_demand_devices(data, 'init', household=True)
                 self.hass.config_entries.async_update_entry(self.config_entry, title=data[CONF_PLANNER_NAME])
                 return self.async_create_entry(title='', data=data)
             return self.async_show_form(step_id='init', data_schema=_build_household_schema(self.hass, merged))

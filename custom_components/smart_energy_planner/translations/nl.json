@@ -16,7 +16,7 @@
     "step": {
       "user": {
         "title": "Huishouden",
-        "description": "Stel één keer de gedeelde prijs-, hoofdverbruiks- en zonbronnen in. Voeg daarna accu-, prijsblok- en verbruiksplanners toe via dit huishouden. Zon- en verbruiksbronnen zijn optioneel; accuplanners hebben een hoofdverbruiksbron of verbruiksvoorspelling nodig.",
+        "description": "Stel de gedeelde bronnen en de ingebouwde verbruiksprognose in. Voeg accu’s en prijsvensterplanners apart toe onder Smart Energy Planner.",
         "data": {
           "price_sensor": "Energieprijs sensor",
           "export_price_sensor": "Terugleverprijs sensor",
@@ -25,6 +25,10 @@
           "solar_energy_sensor": "Gemeten zonneopbrengst (optioneel, kWh of Wh)",
           "price_resolution": "Prijsinterval energiecontract",
           "total_energy_sensor": "Totale energieverbruik sensor",
+          "home_consumption_energy_sensor": "Energiemeter voor de verbruiksprognose",
+          "demand_energy_sensors": "Energiemeters van apparaten",
+          "price_window_duration_hours": "Duur goedkoop blok voor verbruiksprognose (uur)",
+          "price_window_whole_hour_start": "Start goedkoop blok voor verbruiksprognose op het hele uur",
           "planner_name": "Naam",
           "solcast_tomorrow_sensor": "Solcast-zonvoorspelling voor morgen",
           "export_price_tax_deduction": "Belastingaftrek terugleverprijs (EUR/kWh)"
@@ -114,6 +118,7 @@
           "weather_entity": "Weersverwachting (optioneel, per uur)",
           "solar_energy_sensor": "Gemeten zonneopbrengst (optioneel, kWh of Wh)",
           "total_energy_sensor": "Totale energieverbruik sensor",
+          "home_consumption_energy_sensor": "Energiemeter voor de verbruiksprognose",
           "price_resolution": "Prijsinterval energiecontract",
           "price_window_type": "Type prijsvenster",
           "price_window_duration_hours": "Duur aaneengesloten prijsvenster (uren)",

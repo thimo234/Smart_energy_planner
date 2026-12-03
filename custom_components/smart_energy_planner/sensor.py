@@ -114,6 +114,9 @@ async def _async_setup_planner_sensors(hass, entry, async_add_entities):
         entities.append(CheapestPriceWindowStartSensor(coordinator, entry))
     if planner_kind == PLANNER_KIND_DEMAND:
         entities.append(DemandForecastSensor(coordinator, entry))
+        from .household import HouseholdOverview
+        if isinstance(entry, HouseholdOverview):
+            entities.extend(OverviewSensor(coordinator, entry, *item) for item in _OVERVIEW_SENSORS)
 
     async_add_entities(entities)
 
@@ -140,7 +143,11 @@ class PlannerSensor(CoordinatorEntity[SmartEnergyPlannerCoordinator], SensorEnti
         self._attr_unique_id = f"{entry.entry_id}_{key}"
         self._attr_native_unit_of_measurement = native_unit_of_measurement
         self._attr_icon = "mdi:home-lightning-bolt-outline"
-        if hasattr(entry, 'subentry_id'):
+        from .household import HouseholdOverview
+        if isinstance(entry, HouseholdOverview):
+            self._attr_name = name
+            self._attr_device_info = {'identifiers': {(DOMAIN, entry.parent.entry_id)}}
+        elif hasattr(entry, 'subentry_id'):
             self._attr_device_info = {
                 'identifiers': {(DOMAIN, entry.entry_id)}, 'name': entry.title,
                 'manufacturer': 'Smart Energy Planner', 'model': coordinator._config['planner_kind'],
@@ -159,6 +166,46 @@ class PlannerSensor(CoordinatorEntity[SmartEnergyPlannerCoordinator], SensorEnti
             "source_status": self.coordinator.data.source_status,
             "source_errors": self.coordinator.data.source_errors,
         }
+
+
+_OVERVIEW_SENSORS = (
+    ('cheapest_hour', 'Goedkoopste uur vandaag', None),
+    ('most_expensive_hour', 'Duurste uur vandaag', None),
+    ('lowest_price', 'Laagste prijs vandaag', 'EUR/kWh'),
+    ('highest_price', 'Hoogste prijs vandaag', 'EUR/kWh'),
+    ('average_price', 'Gemiddelde prijs vandaag', 'EUR/kWh'),
+    ('average_week_price', 'Gemiddelde prijs afgelopen zeven dagen', 'EUR/kWh'),
+    ('estimated_solar_today', 'Geschatte zonneopbrengst vandaag', 'kWh'),
+    ('estimated_home_demand_today', 'Geschat huisverbruik vandaag', 'kWh'),
+    ('estimated_grid_remaining', 'Geschatte netafname rest van vandaag', 'kWh'),
+    ('estimated_cost_remaining', 'Geschatte stroomkosten rest van vandaag', 'EUR'),
+)
+
+
+class OverviewSensor(PlannerSensor):
+    """Publish individual metrics without coupling source availability."""
+
+    def __init__(self, coordinator, entry, key, name, unit):
+        super().__init__(coordinator, entry, key, name, key, native_unit_of_measurement=unit)
+        self._attr_unique_id = f'{entry.parent.entry_id}_overview_{key}'
+        if unit is None:
+            self._attr_device_class = SensorDeviceClass.TIMESTAMP
+        elif unit == 'kWh':
+            self._attr_device_class = SensorDeviceClass.ENERGY
+
+    @property
+    def native_value(self):
+        data = self.coordinator.data
+        value = data.overview_metrics.get(self._value_key) if data is not None else None
+        return round(value, 6) if isinstance(value, float) else value
+
+    @property
+    def available(self):
+        return super().available and self.native_value is not None
+
+    @property
+    def extra_state_attributes(self):
+        return None
 
 
 class CheapestPriceWindowStartSensor(PlannerSensor):

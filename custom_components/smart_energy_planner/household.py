@@ -14,7 +14,9 @@ from types import SimpleNamespace
 from .const import (
     CONF_EXPORT_PRICE_TAX_DEDUCTION, CONF_PLANNER_KIND, CONF_PLANNER_NAME, CONF_PRICE_RESOLUTION,
     DEFAULT_PRICE_RESOLUTION, PRICE_RESOLUTION_HOURLY, PRICE_RESOLUTION_QUARTER_HOURLY, RETIRED_CONFIG_KEYS,
-    DEFAULT_EXPORT_PRICE_TAX_DEDUCTION, DOMAIN, PLANNER_KIND_HOUSEHOLD, SHARED_SOURCE_KEYS,
+    DEFAULT_EXPORT_PRICE_TAX_DEDUCTION, DOMAIN, PLANNER_KIND_DEMAND, PLANNER_KIND_HOUSEHOLD, SHARED_SOURCE_KEYS,
+    CONF_TOTAL_ENERGY_SENSOR, CONF_DEMAND_DEVICES, CONF_DEMAND_ENERGY_SENSORS,
+    CONF_PRICE_WINDOW_DURATION_HOURS, CONF_PRICE_WINDOW_WHOLE_HOUR_START,
 )
 
 
@@ -220,6 +222,143 @@ class PlannerBinding:
         return self.parent.async_on_unload(func)
 
 
+HOME_CONSUMPTION = '_home_consumption'
+CONF_HOME_CONSUMPTION_ENERGY_SENSOR = 'home_consumption_energy_sensor'
+DEMAND_SETTINGS = (CONF_TOTAL_ENERGY_SENSOR, CONF_DEMAND_DEVICES, CONF_DEMAND_ENERGY_SENSORS,
+                   CONF_PRICE_WINDOW_DURATION_HOURS, CONF_PRICE_WINDOW_WHOLE_HOUR_START)
+
+
+class HouseholdOverview:
+    """The primary forecast belongs to the main device, not a removable subentry."""
+
+    runtime_key = HOME_CONSUMPTION
+
+    def __init__(self, parent):
+        self.parent = parent
+        self.title = parent.title
+        self.options = {}
+        self.entry_id = parent.data.get(HOME_CONSUMPTION, {}).get('identity', parent.entry_id + '_home')
+
+    @property
+    def data(self):
+        shared = merged_data(self.parent)
+        settings = self.parent.data.get(HOME_CONSUMPTION, {}).get('settings', {})
+        data = {k: shared[k] for k in SHARED_SOURCE_KEYS if k in shared}
+        data.update({k: shared[k] for k in DEMAND_SETTINGS if k in shared})
+        data.update(settings)
+        data.update({k: self.parent.options[k] for k in DEMAND_SETTINGS if k in self.parent.options})
+        if CONF_HOME_CONSUMPTION_ENERGY_SENSOR in shared:
+            data[CONF_TOTAL_ENERGY_SENSOR] = shared[CONF_HOME_CONSUMPTION_ENERGY_SENSOR]
+        elif CONF_TOTAL_ENERGY_SENSOR in settings:
+            data[CONF_TOTAL_ENERGY_SENSOR] = settings[CONF_TOTAL_ENERGY_SENSOR]
+        if CONF_DEMAND_ENERGY_SENSORS not in data and data.get(CONF_DEMAND_DEVICES):
+            data[CONF_DEMAND_ENERGY_SENSORS] = [r['entity_id'] for r in data[CONF_DEMAND_DEVICES]]
+        return {**data, CONF_PLANNER_KIND: PLANNER_KIND_DEMAND}
+
+    def async_on_unload(self, func):
+        return self.parent.async_on_unload(func)
+
+
+def household_overview(entry):
+    return HouseholdOverview(entry)
+
+
+def home_consumption_setup_lock(hass):
+    """Prevent a standalone demand entry from starting while ownership moves."""
+    return hass.data.setdefault(f'{DOMAIN}_home_consumption_setup_lock', asyncio.Lock())
+
+
+async def async_migrate_home_consumption(hass, parent, registry, root):
+    """Transfer registry ownership without changing unique IDs or Recorder history."""
+    async with home_consumption_setup_lock(hass):
+        await _async_migrate_home_consumption(hass, parent, registry, root)
+
+
+async def _async_migrate_home_consumption(hass, parent, registry, root):
+    journal = parent.data.get(HOME_CONSUMPTION)
+    manager = hass.config_entries
+    if journal is None:
+        child = next((s for s in parent.subentries.values() if s.subentry_type == PLANNER_KIND_DEMAND), None)
+        if child is None:
+            entries = manager.async_entries(DOMAIN)
+            households = [e for e in entries if merged_data(e).get(CONF_PLANNER_KIND) == PLANNER_KIND_HOUSEHOLD]
+            standalone = [e for e in entries if merged_data(e).get(CONF_PLANNER_KIND) == PLANNER_KIND_DEMAND
+                          and not e.data.get('_adopted_by') and not legacy_claims(hass, e.entry_id)]
+            shared = merged_data(parent)
+            has_forecast = (shared.get(CONF_HOME_CONSUMPTION_ENERGY_SENSOR)
+                            or shared.get(CONF_DEMAND_ENERGY_SENSORS)
+                            or shared.get(CONF_DEMAND_DEVICES))
+            if len(households) != 1 or has_forecast:
+                return
+            legacy = next((candidate for candidate in standalone if not (
+                set(adoption_conflicts(parent, candidate)) - {CONF_TOTAL_ENERGY_SENSOR})), None)
+            if legacy is None:
+                return
+        else:
+            legacy = None
+        data = child.data if child else merged_data(legacy)
+        identity = (data.get('_legacy_entry_id', child.subentry_id) if child
+                    else legacy.entry_id if legacy else parent.entry_id + '_home')
+        journal = {'identity': identity, 'subentry': child.subentry_id if child else None,
+                   'legacy': identity if legacy or '_legacy_entry_id' in data else None,
+                   'pending': True,
+                   'settings': {k: data[k] for k in DEMAND_SETTINGS if k in data
+                                and (not child or k not in SHARED_SOURCE_KEYS)}}
+        parent_data = {**parent.data, HOME_CONSUMPTION: journal}
+        if child is None:
+            # Empty form defaults must not override the incoming forecast settings.
+            overrides = (set(DEMAND_SETTINGS) - set(SHARED_SOURCE_KEYS)) | {CONF_HOME_CONSUMPTION_ENERGY_SENSOR}
+            parent_data = {k: v for k, v in parent_data.items() if k not in overrides}
+            manager.async_update_entry(parent, data=parent_data,
+                                       options={k: v for k, v in parent.options.items() if k not in overrides})
+        else:
+            manager.async_update_entry(parent, data=parent_data)
+
+    legacy_id, subentry_id = journal.get('legacy'), journal.get('subentry')
+    legacy = manager.async_get_entry(legacy_id) if legacy_id else None
+    if (journal.get('pending') and legacy_id and legacy is None and subentry_id is None
+            and not any(entity.config_entry_id == parent.entry_id
+                        and entity.unique_id == f'{legacy_id}_demand_forecast'
+                        for entity in registry.entities.values())):
+        # A legacy source intentionally deleted before transfer is not a forecast to restore.
+        manager.async_update_entry(parent, data={k: v for k, v in parent.data.items() if k != HOME_CONSUMPTION})
+        return
+    target = {'entry_id': parent.entry_id, 'subentry_id': None}
+    if legacy is not None and legacy.data.get('_adopted_by') != target:
+        adopted = legacy.data.get('_adopted_by')
+        if adopted and adopted != {'entry_id': parent.entry_id, 'subentry_id': subentry_id}:
+            raise ValueError('Consumption forecast is already owned by another planner')
+        state = getattr(legacy.state, 'value', legacy.state)
+        live = legacy_id in hass.data.get(DOMAIN, {})
+        if not adopted and (live or state in ('loaded', 'setup_retry')) and not await manager.async_unload(legacy_id):
+            raise ValueError('Unable to unload legacy consumption forecast')
+    if legacy_id and legacy is None and legacy_id in hass.data.get(DOMAIN, {}):
+        raise ValueError('Legacy consumption forecast still owns the live identity')
+    original = []
+    try:
+        for entity in list(registry.entities.values()):
+            if ((legacy_id and entity.config_entry_id == legacy_id)
+                    or (subentry_id and entity.config_entry_id == parent.entry_id
+                        and entity.config_subentry_id == subentry_id)):
+                original.append((entity.entity_id, entity.config_entry_id, entity.config_subentry_id, entity.device_id))
+                registry.async_update_entity(entity.entity_id, config_entry_id=parent.entry_id,
+                                             config_subentry_id=None, device_id=root.id)
+        # A removable archive must never own any of the transferred entities.
+        if legacy is not None and legacy.data.get('_adopted_by') != target:
+            manager.async_update_entry(legacy, data={**legacy.data, '_adopted_by': target})
+    except Exception:
+        for eid, owner, child_id, device_id in reversed(original):
+            current = registry.entities.get(eid)
+            if current is not None and (current.config_entry_id, current.config_subentry_id, current.device_id) != (
+                    owner, child_id, device_id):
+                registry.async_update_entity(eid, config_entry_id=owner, config_subentry_id=child_id, device_id=device_id)
+        raise
+    if subentry_id is not None and subentry_id in parent.subentries:
+        manager.async_remove_subentry(parent, subentry_id)
+    if journal.get('pending'):
+        manager.async_update_entry(parent, data={**parent.data, HOME_CONSUMPTION: {**journal, 'pending': False}})
+
+
 def planner_bindings(entry):
     if merged_data(entry).get(CONF_PLANNER_KIND) != PLANNER_KIND_HOUSEHOLD:
         return [entry]
@@ -238,22 +377,25 @@ def planner_bindings(entry):
 async def async_setup_platform(hass, entry, async_add_entities, setup):
     """Register each successful child's entities with its actual HA subentry."""
     planners = hass.data[DOMAIN]
-    for binding in planner_bindings(entry):
-        if isinstance(binding, PlannerBinding):
+    bindings = planner_bindings(entry)
+    if merged_data(entry).get(CONF_PLANNER_KIND) == PLANNER_KIND_HOUSEHOLD:
+        bindings.append(household_overview(entry))
+    for binding in bindings:
+        if isinstance(binding, (PlannerBinding, HouseholdOverview)):
             owned = planners.get(entry.entry_id, {}).get(binding.runtime_key)
             if owned is None or planners.get(binding.entry_id) is not owned:
                 continue
         elif binding.entry_id not in planners:
             continue
         def add(entities, binding=binding):
-            if hasattr(binding, 'subentry_id'):
+            if isinstance(binding, PlannerBinding):
                 async_add_entities(entities, config_subentry_id=binding.subentry_id)
             else:
                 async_add_entities(entities)
         try:
             await setup(hass, binding, add)
         except Exception:
-            if not isinstance(binding, PlannerBinding):
+            if not isinstance(binding, (PlannerBinding, HouseholdOverview)):
                 raise
             _LOGGER.exception('Could not set up entities for planner %s', binding.title)
 
@@ -292,6 +434,8 @@ def legacy_claims(hass, legacy_id):
     for entry in hass.config_entries.async_entries(DOMAIN):
         if merged_data(entry).get(CONF_PLANNER_KIND) != PLANNER_KIND_HOUSEHOLD:
             continue
+        if entry.data.get(HOME_CONSUMPTION, {}).get('legacy') == legacy_id:
+            claims.append((entry.entry_id, None))
         claims.extend((entry.entry_id, child.subentry_id) for child in planner_bindings(entry)
                       if child.data.get('_legacy_entry_id') == legacy_id)
         for source_id, owner_id in entry.data.get(_RETIRED_SOURCES, {}).items():

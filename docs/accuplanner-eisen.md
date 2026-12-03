@@ -173,6 +173,13 @@ geverifieerd is. Lees ook de open punten onderaan.
   cumulatieve zonneproductiemeter levert de gemeten historie op de kaart;
   Solcast blijft de prognosebron.
 
+- De verbruiksprognose en overzichtssensoren staan op Smart Energy Planner,
+  ook zonder accu. Een accu wordt apart toegevoegd en behoudt een eigen
+  apparaat, sensoren en bediening. De prognosemeter overschrijft de accumeter
+  niet. Bij één Smart Energy Planner zonder bestaande hoofdprognose kan de
+  eerste passende losse verbruiksplanner verhuizen met behoud van entiteits-ID
+  en leerhistorie. Andere losse verbruiksplanners blijven intact.
+
 ## Historisch: instelbare tijdsmarge bij zonne-overschot (vervallen)
 
 - Kort elke aaneengesloten voorspelde periode met netto zonne-overschot aan

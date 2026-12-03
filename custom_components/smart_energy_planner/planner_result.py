@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import datetime
 
 
 @dataclass(slots=True)
@@ -88,6 +89,7 @@ class PlannerResult:
     estimated_battery_mode_windows: list[dict] | None = None
     upcoming_export_price_windows: list[dict[str, str | float | bool]] | None = None
     planned_price_peak_windows: list[dict] | None = None
+    overview_metrics: dict[str, datetime | float | None] = field(default_factory=dict)
     demand_components: dict | None = None
     demand_accuracy: dict | None = None
     demand_weather_sources: dict | None = None

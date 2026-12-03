@@ -106,17 +106,25 @@ class DemandConfigTest(unittest.IsolatedAsyncioTestCase):
             def __init__(self,key,**kwargs):
                 self.schema,self.kwargs=key,kwargs
         vol=SimpleNamespace(Optional=Marker,Schema=lambda fields:SimpleNamespace(schema=fields))
-        selector=SimpleNamespace(EntitySelector=lambda config:config,EntitySelectorConfig=lambda **kwargs:kwargs)
+        selector=SimpleNamespace(EntitySelector=lambda config:config,EntitySelectorConfig=lambda **kwargs:kwargs,
+            NumberSelector=lambda config:config, NumberSelectorConfig=lambda **kwargs:kwargs,
+            NumberSelectorMode=SimpleNamespace(BOX='box'), BooleanSelector=lambda: 'boolean')
         build=load_function('config_flow.py','_build_household_schema',vol=vol,selector=selector,
             _build_battery_schema=lambda hass,data:SimpleNamespace(schema={Marker('price_resolution', default='hourly'): 'contract'}),
             _demand_meter_ids=lambda hass:['sensor.pv_total'],
+            _demand_meter_selector=lambda hass, **kw: kw,
             _entity_selector=lambda entities, **kwargs:entities,
+            CONF_HOME_CONSUMPTION_ENERGY_SENSOR='home_consumption_energy_sensor',
             CONF_WEATHER_ENTITY='weather_entity', CONF_SOLAR_ENERGY_SENSOR='solar_energy_sensor')
         result=build(None).schema
         self.assertEqual({m.schema:v for m,v in result.items()},
             {'weather_entity':{'domain':'weather'}, 'solar_energy_sensor':['sensor.pv_total'],
-             'price_resolution':'contract'})
-        self.assertTrue(all('default' not in m.kwargs for m in result if m.schema != 'price_resolution'))
+             'price_resolution':'contract', 'home_consumption_energy_sensor':{'current': []},
+             'demand_energy_sensors':{'multiple': True, 'current': []},
+             'price_window_duration_hours':{'min': 1, 'max': 24, 'step': 1, 'mode': 'box'},
+             'price_window_whole_hour_start':'boolean'})
+        optional_sources = {'weather_entity', 'solar_energy_sensor', 'home_consumption_energy_sensor'}
+        self.assertTrue(all('default' not in m.kwargs for m in result if m.schema in optional_sources))
 
     def test_meter_filter_accepts_supplied_meters_and_rejects_wrong_semantics(self):
         states=[]

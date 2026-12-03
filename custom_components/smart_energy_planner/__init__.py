@@ -46,7 +46,8 @@ from .plan_feedback import PlanFeedback
 from .const import PLANNER_KIND_HOUSEHOLD
 from .household import (SharedSources, async_adopt_legacy, planner_bindings,
                         consolidate_price_windows, cleanup_removed_price_windows,
-                        migrate_household_price_resolution)
+                        migrate_household_price_resolution, household_overview,
+                        async_migrate_home_consumption, home_consumption_setup_lock, HouseholdOverview)
 from .const import PLANNER_KIND_DEMAND, CONF_DEMAND_FORECAST_SENSOR, CONF_DEMAND_DEVICES
 from .frontend_resource import (
     async_load_and_upsert_card_resource,
@@ -81,6 +82,15 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     ):
         _LOGGER.error("Planner type is no longer supported; remove this integration entry")
         return False
+    if merged.get(CONF_PLANNER_KIND) == PLANNER_KIND_DEMAND:
+        async with home_consumption_setup_lock(hass):
+            if entry.data.get('_adopted_by'):
+                return True
+            return await _async_setup_standalone(hass, entry)
+    return await _async_setup_standalone(hass, entry)
+
+
+async def _async_setup_standalone(hass, entry):
     await _async_register_frontend(hass)
 
     await _async_setup_planner(hass, entry)
@@ -151,6 +161,8 @@ async def _async_setup_planner(hass, entry, shared=None):
     if planner_kind == PLANNER_KIND_BATTERY:
         tracked_entities.append(_entity_id(CONF_TOTAL_ENERGY_SENSOR))
         tracked_entities.append(_entity_id(CONF_DEMAND_FORECAST_SENSOR))
+    if isinstance(entry, HouseholdOverview):
+        tracked_entities.extend([_entity_id(CONF_EXPORT_PRICE_SENSOR), _entity_id(CONF_SOLCAST_TODAY_SENSOR)])
     # Demand learning uses completed Recorder history, refreshed hourly. The
     # regular coordinator interval checks source health; avoid recomputing a
     # three-day forecast on every appliance meter tick. Prices still trigger it.
@@ -283,13 +295,23 @@ async def _async_setup_household(hass, entry):
     shared = SharedSources()
     children = {}
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = children
-    dr.async_get(hass).async_get_or_create(
+    root = dr.async_get(hass).async_get_or_create(
         config_entry_id=entry.entry_id, identifiers={(DOMAIN, entry.entry_id)},
         name=entry.title, manufacturer="Smart Energy Planner", model="Household",
     )
-    for binding in planner_bindings(entry):
+    overview = None
+    try:
+        await async_migrate_home_consumption(hass, entry, er.async_get(hass), root)
+        overview = household_overview(entry)
+    except Exception:
+        _LOGGER.exception("Consumption migration did not complete; other planners remain active")
+    bindings = planner_bindings(entry)
+    if overview is not None:
+        bindings.append(overview)
+    for binding in bindings:
         try:
-            await async_adopt_legacy(hass, entry, binding.subentry, er.async_get(hass), dr.async_get(hass))
+            if not isinstance(binding, HouseholdOverview):
+                await async_adopt_legacy(hass, entry, binding.subentry, er.async_get(hass), dr.async_get(hass))
         except Exception:
             # Adoption has not transferred ownership: a live standalone planner
             # may still own this identity and its runtime state.

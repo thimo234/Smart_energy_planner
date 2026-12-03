@@ -300,12 +300,16 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
             if planner_kind == PLANNER_KIND_DEMAND:
                 from .demand_coordinator import async_demand_result
                 result = await async_demand_result(self, now)
+                from .household import HouseholdOverview
+                if isinstance(self.planner_entry, HouseholdOverview):
+                    from .smart_overview import async_overview_metrics
+                    result.overview_metrics = await async_overview_metrics(self, now, result)
                 errors = tuple(result.source_errors)
                 if errors != getattr(self, '_last_demand_source_errors', ()):
                     if errors:
                         _LOGGER.warning("Consumption forecast %s: %s", self.planner_entry.entry_id, errors)
                     self._last_demand_source_errors = errors
-                if result.status in ('ready', 'ready_with_warnings'):
+                if result.status in ('ready', 'ready_with_warnings', 'waiting_for_demand_configuration'):
                     self._cancel_source_error_retry()
                 else:
                     self._schedule_source_error_retry()
@@ -1095,6 +1099,7 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
             data = await store.async_load() or {}
             entry_state = {
                 **(data.get(self.planner_entry.entry_id, {}) or {}),
+                **{key: runtime_state[key] for key in ('overview_daily_prices',) if key in runtime_state},
                 PRICE_PEAK_STATE_KEY: runtime_state.get(PRICE_PEAK_STATE_KEY, {}),
                 "battery_profit_total_eur": runtime_state.get("battery_profit_total_eur", 0.0),
                 "battery_profit_cost_basis_eur": runtime_state.get("battery_profit_cost_basis_eur", 0.0),

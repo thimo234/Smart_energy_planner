@@ -16,7 +16,7 @@
     "step": {
       "user": {
         "title": "Household",
-        "description": "Configure shared price, total household consumption and solar sources once. Then add battery, price-window and consumption planners under this household. Solar and consumption sources are optional; battery planners need total consumption or a consumption forecast.",
+        "description": "Configure shared sources and the built-in home consumption forecast. Add batteries and price-window planners separately under Smart Energy Planner.",
         "data": {
           "price_sensor": "Energy price sensor",
           "export_price_sensor": "Export price sensor",
@@ -25,6 +25,10 @@
           "solar_energy_sensor": "Measured solar generation (optional, kWh or Wh)",
           "price_resolution": "Energy contract price interval",
           "total_energy_sensor": "Total home energy sensor",
+          "home_consumption_energy_sensor": "Energy meter for the home consumption forecast",
+          "demand_energy_sensors": "Appliance energy meters",
+          "price_window_duration_hours": "Cheap block duration for the consumption forecast (hours)",
+          "price_window_whole_hour_start": "Start the consumption forecast cheap block on the whole hour",
           "planner_name": "Name",
           "solcast_tomorrow_sensor": "Solcast solar forecast for tomorrow",
           "export_price_tax_deduction": "Export price tax deduction (EUR/kWh)"
@@ -114,6 +118,7 @@
           "weather_entity": "Weather forecast (optional, hourly)",
           "solar_energy_sensor": "Measured solar generation (optional, kWh or Wh)",
           "total_energy_sensor": "Total home energy sensor",
+          "home_consumption_energy_sensor": "Energy meter for the home consumption forecast",
           "price_resolution": "Energy contract price interval",
           "price_window_type": "Price window type",
           "price_window_duration_hours": "Contiguous price window duration (hours)",

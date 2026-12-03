@@ -102,6 +102,9 @@ async def async_demand_result(coordinator, now):
             status[entity] = 'cumulative_energy_sensor_required'
     errors = coordinator._collect_source_errors(status)
     result = coordinator._build_pending_result('waiting_for_demand_sources', PLANNER_KIND_DEMAND, status, errors)
+    if not entities:
+        result.status = 'waiting_for_demand_configuration'
+        return result
     if errors:
         return result
     cache = getattr(coordinator, '_demand_history_cache', None)
