@@ -15,7 +15,8 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers import selector
 from .const import (PLANNER_KIND_DEMAND, CONF_DEMAND_DEVICES, CONF_DEMAND_ENERGY_SENSORS,
                     CONF_DEMAND_FORECAST_SENSOR)
-from .const import PLANNER_KIND_HOUSEHOLD, SHARED_SOURCE_KEYS
+from .const import (PLANNER_KIND_HOUSEHOLD, SHARED_SOURCE_KEYS,
+                    CONF_SOLAR_ENERGY_SENSOR, CONF_WEATHER_ENTITY, RETIRED_CONFIG_KEYS)
 from .household import (adoption_conflicts, child_data, legacy_available, merged_data,
                         PRICE_WINDOW_MEMBERS, price_window_members, price_window_source_retired)
 
@@ -27,19 +28,17 @@ def _build_household_schema(hass, data=None):
         key = marker.schema
         if key not in SHARED_SOURCE_KEYS and key != CONF_PLANNER_NAME:
             continue
-        if key in SHARED_SOURCE_KEYS - {CONF_PRICE_SENSOR, CONF_EXPORT_PRICE_TAX_DEDUCTION}:
+        if key in SHARED_SOURCE_KEYS - {CONF_PRICE_SENSOR, CONF_EXPORT_PRICE_TAX_DEDUCTION, CONF_PRICE_RESOLUTION}:
             current = (data or {}).get(key)
             marker = vol.Optional(key, **({'default': current} if current else {}))
         fields[marker] = value
-    for key, domain, device_class in (
-            ('weather_entity', 'weather', None),
-            ('outdoor_temperature_sensor', 'sensor', 'temperature')):
+    for key, entity_selector in (
+        (CONF_WEATHER_ENTITY, selector.EntitySelector(selector.EntitySelectorConfig(domain='weather'))),
+        (CONF_SOLAR_ENERGY_SENSOR, _entity_selector(
+            _demand_meter_ids(hass), current_value=(data or {}).get(CONF_SOLAR_ENERGY_SENSOR))),
+    ):
         current = (data or {}).get(key)
-        filters = {'domain': domain}
-        if device_class:
-            filters['device_class'] = device_class
-        fields[vol.Optional(key, **({'default': current} if current else {}))] = selector.EntitySelector(
-            selector.EntitySelectorConfig(**filters))
+        fields[vol.Optional(key, **({'default': current} if current else {}))] = entity_selector
     return vol.Schema(fields)
 
 
@@ -50,10 +49,6 @@ from .const import (
     CONF_PRICE_PEAK_MIN_PROMINENCE_PERCENT,
     DEFAULT_PRICE_PEAK_MIN_PROMINENCE_PERCENT,
     CONF_BATTERY_CAPACITY_KWH,
-    CONF_BATTERY_CHARGE_SAFETY_MARGIN,
-    CONF_BATTERY_DEMAND_SAFETY_MARGIN,
-    CONF_BATTERY_SOLAR_TRANSITION_BUFFER_MINUTES,
-    CONF_BATTERY_ENABLED,
     CONF_BATTERY_MAX_CHARGE_KW,
     CONF_BATTERY_MAX_DISCHARGE_KW,
     CONF_BATTERY_MIN_SOC_PERCENT,
@@ -74,11 +69,6 @@ from .const import (
     CONF_SOLCAST_TOMORROW_SENSOR,
     CONF_TOTAL_ENERGY_SENSOR,
     DEFAULT_BATTERY_CAPACITY_KWH,
-    DEFAULT_BATTERY_ENABLED,
-    DEFAULT_BATTERY_CHARGE_SAFETY_MARGIN,
-    DEFAULT_BATTERY_DEMAND_SAFETY_MARGIN,
-    DEFAULT_BATTERY_SOLAR_TRANSITION_BUFFER_MINUTES,
-    MAX_BATTERY_SOLAR_TRANSITION_BUFFER_MINUTES,
     DEFAULT_BATTERY_MAX_CHARGE_KW,
     DEFAULT_BATTERY_MAX_DISCHARGE_KW,
     DEFAULT_BATTERY_MIN_SOC_PERCENT,
@@ -190,7 +180,7 @@ def _merge_options_data(
     """Preserve existing option values that Home Assistant did not resubmit."""
 
     return {
-        **existing,
+        **{k: v for k, v in existing.items() if k not in RETIRED_CONFIG_KEYS},
         **user_input,
         CONF_PLANNER_KIND: planner_kind,
     }
@@ -261,9 +251,6 @@ def _build_battery_schema(hass: HomeAssistant, user_input: dict[str, Any] | None
                 )
             ),
             vol.Required(
-                CONF_BATTERY_ENABLED, default=user_input.get(CONF_BATTERY_ENABLED, True)
-            ): selector.BooleanSelector(),
-            vol.Required(
                 CONF_BATTERY_CAPACITY_KWH,
                 default=user_input.get(CONF_BATTERY_CAPACITY_KWH, DEFAULT_BATTERY_CAPACITY_KWH),
             ): selector.NumberSelector(
@@ -306,26 +293,6 @@ def _build_battery_schema(hass: HomeAssistant, user_input: dict[str, Any] | None
             ): selector.NumberSelector(
                 selector.NumberSelectorConfig(min=0, max=50, step=0.1, mode=selector.NumberSelectorMode.BOX)
             ),
-            vol.Required(
-                CONF_BATTERY_CHARGE_SAFETY_MARGIN,
-                default=user_input.get(CONF_BATTERY_CHARGE_SAFETY_MARGIN, DEFAULT_BATTERY_CHARGE_SAFETY_MARGIN),
-            ): selector.NumberSelector(
-                selector.NumberSelectorConfig(min=0, max=50, step=5, mode=selector.NumberSelectorMode.SLIDER)
-            ),
-            vol.Required(
-                CONF_BATTERY_DEMAND_SAFETY_MARGIN,
-                default=user_input.get(CONF_BATTERY_DEMAND_SAFETY_MARGIN, DEFAULT_BATTERY_DEMAND_SAFETY_MARGIN),
-            ): selector.NumberSelector(
-                selector.NumberSelectorConfig(min=0, max=100, step=5, mode=selector.NumberSelectorMode.SLIDER)
-            ),
-            vol.Required(
-                CONF_BATTERY_SOLAR_TRANSITION_BUFFER_MINUTES,
-                default=user_input.get(CONF_BATTERY_SOLAR_TRANSITION_BUFFER_MINUTES,
-                                       DEFAULT_BATTERY_SOLAR_TRANSITION_BUFFER_MINUTES),
-            ): selector.NumberSelector(selector.NumberSelectorConfig(
-                min=0, max=MAX_BATTERY_SOLAR_TRANSITION_BUFFER_MINUTES, step=1,
-                mode=selector.NumberSelectorMode.BOX,
-            )),
         }
     )
 

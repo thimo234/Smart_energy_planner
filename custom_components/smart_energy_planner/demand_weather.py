@@ -26,7 +26,8 @@ def temperature_c(value, unit):
 def temperature_hours(states, *, now):
     """Time-weight observed states; require full hours and gaps <=75 minutes."""
     points = {s.last_updated.astimezone(timezone.utc):
-              temperature_c(s.state, s.attributes.get('unit_of_measurement'))
+              temperature_c(s.attributes.get('temperature'), s.attributes.get('temperature_unit'))
+              if s.state not in ('unknown', 'unavailable') else None
               for s in states if s.last_updated <= now}
     weighted, coverage = defaultdict(float), defaultdict(float)
     for (a, value), (b, _) in zip(sorted(points.items()), sorted(points.items())[1:]):
@@ -42,20 +43,6 @@ def temperature_hours(states, *, now):
             cursor = end
     return {h: weighted[h]/coverage[h] for h in coverage
             if coverage[h] >= 3599.99 and h+timedelta(hours=1) <= now}
-
-
-def temperature_statistics(rows, *, now):
-    """Recorder mean statistics explicitly requested in Celsius; no gap filling."""
-    result = {}
-    for row in rows:
-        try:
-            at = datetime.fromtimestamp(float(row['start']), timezone.utc)
-            value = temperature_c(row['mean'], '°C')
-            if value is not None and at+timedelta(hours=1) <= now:
-                result[at] = value
-        except (KeyError, TypeError, ValueError, OverflowError):
-            continue
-    return result
 
 
 def forecast_temperatures(rows, unit):

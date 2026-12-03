@@ -24,21 +24,17 @@ _REDACTED = '**REDACTED**'
 _CONFIG_DEFAULTS = {
     'planner_kind': c.DEFAULT_PLANNER_KIND,
     'price_resolution': c.DEFAULT_PRICE_RESOLUTION,
-    'battery_enabled': c.DEFAULT_BATTERY_ENABLED,
     'battery_capacity_kwh': c.DEFAULT_BATTERY_CAPACITY_KWH,
     'battery_min_soc_percent': c.DEFAULT_BATTERY_MIN_SOC_PERCENT,
     'battery_min_profit_per_kwh': c.DEFAULT_BATTERY_MIN_PROFIT_PER_KWH,
     'battery_max_charge_kw': c.DEFAULT_BATTERY_MAX_CHARGE_KW,
     'battery_max_discharge_kw': c.DEFAULT_BATTERY_MAX_DISCHARGE_KW,
-    'battery_charge_safety_margin': c.DEFAULT_BATTERY_CHARGE_SAFETY_MARGIN,
-    'battery_solar_transition_buffer_minutes': c.DEFAULT_BATTERY_SOLAR_TRANSITION_BUFFER_MINUTES,
-    'battery_demand_safety_margin': c.DEFAULT_BATTERY_DEMAND_SAFETY_MARGIN,
     'export_price_tax_deduction': c.DEFAULT_EXPORT_PRICE_TAX_DEDUCTION,
 }
 _SOURCE_KEYS = (
     'price_sensor', 'export_price_sensor', 'solcast_today_sensor',
     'solcast_tomorrow_sensor', 'total_energy_sensor', 'battery_soc_sensor',
-    'demand_forecast_sensor', 'weather_entity', 'outdoor_temperature_sensor',
+    'demand_forecast_sensor', 'weather_entity', 'solar_energy_sensor',
 )
 _CYCLE_KEYS = (
     'charge_session_started', 'discharge_session_started', 'initialized',

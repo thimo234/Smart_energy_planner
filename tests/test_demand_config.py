@@ -100,17 +100,23 @@ class DemandConfigTest(unittest.IsolatedAsyncioTestCase):
         from test_support import install_package_stub
         install_package_stub()
         from custom_components.smart_energy_planner.const import SHARED_SOURCE_KEYS
-        self.assertTrue({'weather_entity','outdoor_temperature_sensor'} <= SHARED_SOURCE_KEYS)
+        self.assertTrue({'weather_entity','solar_energy_sensor','price_resolution'} <= SHARED_SOURCE_KEYS)
+        self.assertNotIn('outdoor_temperature_sensor', SHARED_SOURCE_KEYS)
         class Marker:
             def __init__(self,key,**kwargs):
                 self.schema,self.kwargs=key,kwargs
         vol=SimpleNamespace(Optional=Marker,Schema=lambda fields:SimpleNamespace(schema=fields))
         selector=SimpleNamespace(EntitySelector=lambda config:config,EntitySelectorConfig=lambda **kwargs:kwargs)
         build=load_function('config_flow.py','_build_household_schema',vol=vol,selector=selector,
-            _build_battery_schema=lambda hass,data:SimpleNamespace(schema={}))
+            _build_battery_schema=lambda hass,data:SimpleNamespace(schema={Marker('price_resolution', default='hourly'): 'contract'}),
+            _demand_meter_ids=lambda hass:['sensor.pv_total'],
+            _entity_selector=lambda entities, **kwargs:entities,
+            CONF_WEATHER_ENTITY='weather_entity', CONF_SOLAR_ENERGY_SENSOR='solar_energy_sensor')
         result=build(None).schema
-        self.assertEqual({m.schema for m in result},{'weather_entity','outdoor_temperature_sensor'})
-        self.assertTrue(all('default' not in m.kwargs for m in result))
+        self.assertEqual({m.schema:v for m,v in result.items()},
+            {'weather_entity':{'domain':'weather'}, 'solar_energy_sensor':['sensor.pv_total'],
+             'price_resolution':'contract'})
+        self.assertTrue(all('default' not in m.kwargs for m in result if m.schema != 'price_resolution'))
 
     def test_meter_filter_accepts_supplied_meters_and_rejects_wrong_semantics(self):
         states=[]

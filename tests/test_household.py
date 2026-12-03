@@ -10,7 +10,7 @@ from test_support import install_package_stub
 install_package_stub()
 from custom_components.smart_energy_planner.household import (
     PlannerBinding, SharedSources, adoption_conflicts, async_adopt_legacy,
-    child_data, planner_bindings,
+    PRICE_WINDOW_MEMBERS, child_data, migrate_household_price_resolution, planner_bindings,
 )
 from custom_components.smart_energy_planner.const import DOMAIN, SHARED_SOURCE_KEYS
 
@@ -25,6 +25,33 @@ def sub(identity='child', kind='battery', **data):
 
 
 class CompositionTest(unittest.TestCase):
+    def test_contract_migration_preserves_quarterly_for_all_household_children(self):
+        home = entry(solar_energy_sensor='sensor.pv_total')
+        home.subentries = {
+            'a': sub('a', price_resolution='quarter_hourly', battery_enabled=False),
+            'b': sub('b', 'price_window', **{PRICE_WINDOW_MEMBERS: {'p': {'price_resolution':'quarter_hourly'}}}),
+            'c': sub('c', 'demand'),
+        }
+        update = Mock(side_effect=lambda target, *, data: setattr(target, 'data', data))
+        hass = NS(config_entries=NS(async_update_entry=update))
+        migrate_household_price_resolution(hass, home)
+        self.assertEqual(home.data['price_resolution'], 'quarter_hourly')
+        self.assertEqual(len(planner_bindings(home)), 3)
+        for binding in planner_bindings(home):
+            self.assertEqual(binding.data['price_resolution'], 'quarter_hourly')
+            self.assertEqual(binding.data['solar_energy_sensor'], 'sensor.pv_total')
+            self.assertNotIn('battery_enabled', binding.data)
+        home.options = {'price_resolution':'hourly'}
+        migrate_household_price_resolution(hass, home)
+        update.assert_called_once()
+        self.assertTrue(all(b.data['price_resolution'] == 'hourly' for b in planner_bindings(home)))
+
+    def test_adoption_compares_saved_contract_to_household_default(self):
+        home = entry()
+        self.assertNotIn('price_resolution', adoption_conflicts(home, entry('old', 'battery', price_resolution='hourly')))
+        conflicts = adoption_conflicts(home, entry('old', 'battery', price_resolution='quarter_hourly'))
+        self.assertEqual(conflicts['price_resolution'], ('quarter_hourly', 'hourly'))
+
     def test_explicit_zero_tax_and_untyped_legacy_battery_are_not_erased(self):
         home = entry(export_price_tax_deduction=.11)
         old = entry('legacy', 'battery', export_price_tax_deduction=0)

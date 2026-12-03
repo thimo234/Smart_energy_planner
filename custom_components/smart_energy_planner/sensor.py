@@ -400,7 +400,7 @@ class BatteryStrategySensor(BatteryPlannerSensor):
     @property
     def extra_state_attributes(self):
         keys = ('price_sensor', 'export_price_sensor', 'solcast_today_sensor',
-                'solcast_tomorrow_sensor', 'total_energy_sensor', 'demand_forecast_sensor',
+                'solcast_tomorrow_sensor', 'solar_energy_sensor', 'total_energy_sensor', 'demand_forecast_sensor',
                 'battery_soc_sensor')
         sources = {key: value for key in keys
                    if (value := _configured_source_entity(self.coordinator, key))}

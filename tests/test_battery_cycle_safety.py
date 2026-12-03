@@ -143,25 +143,18 @@ class CycleSafetyTest(unittest.TestCase):
         self.assertFalse(c._discharge_session_started)
         self.assertTrue(c._charge_session_started)
 
-    def test_twenty_percent_margin_reduces_solar_in_actual_planner(self):
+    def test_legacy_solar_margin_does_not_reduce_forecast_or_refill(self):
         args = ('2026_09_24_cheap_solar', '2026-09-24T20:04:29.361358+02:00')
         settings = dict(soc=20, discharging=True, reserve=60, max_charge=2.5)
         _, _, baseline = replay_full_plan(*args, **settings)
-        now, slots, guarded = replay_full_plan(*args, **settings, solar_margin=20)
+        now, slots, legacy = replay_full_plan(*args, **settings, solar_margin=20)
         raw_forecast = baseline.estimated_hourly_solar_forecast
-        safe_forecast = guarded.estimated_hourly_solar_forecast
-        self.assertEqual(len(raw_forecast), len(safe_forecast))
         self.assertTrue(any(row['estimated_kwh'] > 0 for row in raw_forecast))
-        for raw, safe in zip(raw_forecast, safe_forecast):
-            self.assertAlmostEqual(safe['estimated_kwh'], .8*raw['estimated_kwh'], delta=.000001)
-        # A lower forecast constrains the energy, not the ordering of the
-        # optimizer's start times. Both plans must schedule an actual PV refill.
-        for plan in (baseline, guarded):
-            self.assertTrue(any(w['mode'] == 'laden_met_zonne_energie'
-                                for w in plan.planned_battery_mode_windows))
-        safe_slots = [{**s, 'solar_kwh': .8*s['solar_kwh'],
-                       'net_solar_kwh': .8*s['solar_kwh']-s['demand_kwh']} for s in slots]
-        trace = energy_trace(now, safe_slots, guarded.planned_battery_mode_windows,
+        self.assertEqual(legacy.estimated_hourly_solar_forecast, raw_forecast)
+        self.assertEqual(legacy.planned_battery_mode_windows, baseline.planned_battery_mode_windows)
+        self.assertTrue(any(w['mode'] == 'laden_met_zonne_energie'
+                            for w in legacy.planned_battery_mode_windows))
+        trace = energy_trace(now, slots, legacy.planned_battery_mode_windows,
                              initial=2., max_charge=2.5)
         self.assertGreater(max(row[1] for row in trace), 2.005)
         self.assertGreaterEqual(min(row[1] for row in trace), 2-.005)

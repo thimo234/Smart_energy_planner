@@ -10,8 +10,8 @@ from .const import (
     PLANNER_KIND_DEMAND,
 )
 from .demand_forecast import build_demand_forecast
-from .demand_weather import forecast_temperatures, temperature_c, temperature_hours, temperature_statistics
-from .const import CONF_WEATHER_ENTITY, CONF_OUTDOOR_TEMPERATURE_SENSOR
+from .demand_weather import forecast_temperatures, temperature_c, temperature_hours
+from .const import CONF_WEATHER_ENTITY, CONF_PRICE_RESOLUTION, DEFAULT_PRICE_RESOLUTION
 from .price_helpers import extract_price_windows
 
 
@@ -19,42 +19,25 @@ async def async_weather_inputs(coordinator, now):
     """Optional Recorder observations and a read-only HA hourly forecast query."""
     hass = coordinator.hass
     weather = coordinator._config_entity_id(CONF_WEATHER_ENTITY)
-    sensor = coordinator._config_entity_id(CONF_OUTDOOR_TEMPERATURE_SENSOR)
-    sources = {'weather_entity': weather, 'outdoor_temperature_sensor': sensor,
-               'forecast': 'not_configured', 'history': 'not_configured'}
+    sources = {'weather_entity': weather, 'forecast': 'not_configured', 'history': 'not_configured'}
     observed, predicted = {}, {}
     hour = int(now.timestamp() // 3600)
-    if sensor:
+    if weather:
         cache = getattr(coordinator, '_demand_temperature_cache', None)
-        if cache and cache[:2] == (sensor, hour):
-            observed = cache[2]
-            if len(cache) > 3:
-                sources.update(cache[3])
+        if cache and cache[:2] == (weather, hour):
+            observed, sources['history'] = cache[2:]
         else:
             try:
                 def load():
                     return history.get_significant_states(hass, now-timedelta(days=28), now,
-                        [sensor], include_start_time_state=True, significant_changes_only=False,
+                        [weather], include_start_time_state=True, significant_changes_only=False,
                         no_attributes=False)
                 rows = await get_instance(hass).async_add_executor_job(load)
-                observed = temperature_hours(rows.get(sensor, []), now=now)
+                observed = temperature_hours(rows.get(weather, []), now=now)
+                sources['history'] = 'ok' if observed else 'insufficient_coverage'
             except Exception as err:  # Optional input must not discard energy history.
                 sources['history'] = f'unavailable: {type(err).__name__}'
-            try:
-                rows = await get_instance(hass).async_add_executor_job(
-                    lambda: load_temperature_statistics(hass, sensor, now))
-                means = temperature_statistics(rows.get(sensor, []), now=now)
-                means.update(observed)  # Fine-grained observations take precedence.
-                observed = means
-                sources['statistics'] = 'ok' if means else 'insufficient_coverage'
-            except Exception as err:
-                sources['statistics'] = f'unavailable: {type(err).__name__}'
-            if sources['history'] == 'not_configured':
-                sources['history'] = 'ok' if observed else 'insufficient_coverage'
-            coordinator._demand_temperature_cache = (sensor, hour, observed,
-                {key: sources[key] for key in ('history', 'statistics')})
-        if sources['history'] == 'not_configured':
-            sources['history'] = 'ok' if observed else 'insufficient_coverage'
+            coordinator._demand_temperature_cache = (weather, hour, observed, sources['history'])
     sources['temperature_history_hours'] = len(observed)
     if weather:
         state = hass.states.get(weather)
@@ -89,25 +72,13 @@ async def async_weather_inputs(coordinator, now):
     sources['current_hour'] = 'forecast' if current_hour in combined else 'unavailable'
     # The current reading is a daily-mean proxy, never completed training data.
     # Query it on every refresh, independently of the hourly Recorder cache.
-    for entity, source, value_key, unit_key in (
-            (sensor, 'outdoor_temperature_sensor', None, 'unit_of_measurement'),
-            (weather, 'weather_entity', 'temperature', 'temperature_unit')):
-        state = hass.states.get(entity) if entity else None
-        if state is None or state.state in ('unknown', 'unavailable'):
-            continue
-        value = temperature_c(state.attributes.get(value_key) if value_key else state.state,
-                              state.attributes.get(unit_key))
+    state = hass.states.get(weather) if weather else None
+    if state is not None and state.state not in ('unknown', 'unavailable'):
+        value = temperature_c(state.attributes.get('temperature'), state.attributes.get('temperature_unit'))
         if value is not None:
             combined[current_hour] = value
-            sources['current_hour'] = source
-            break
+            sources['current_hour'] = 'weather_entity'
     return observed, combined, sources
-
-
-def load_temperature_statistics(hass, entity, now):
-    from homeassistant.components.recorder.statistics import statistics_during_period
-    return statistics_during_period(hass, now-timedelta(days=28), now,
-                                    {entity}, 'hour', {'temperature': '°C'}, {'mean'})
 
 
 def load_hourly_statistics(hass, entities, now):
@@ -154,16 +125,14 @@ async def async_demand_result(coordinator, now):
     price_entity = coordinator._config_entity_id(CONF_PRICE_SENSOR)
     price_state = hass.states.get(price_entity) if price_entity else None
     prices = extract_price_windows(price_state.attributes if price_state else {}, None,
-                                   'quarter_hourly', include_past=True, now=now)
+                                   config.get(CONF_PRICE_RESOLUTION, DEFAULT_PRICE_RESOLUTION),
+                                   include_past=True, now=now)
     observed, predicted, sources = await async_weather_inputs(coordinator, now)
     result.demand_weather_sources = sources
     # Optional-source degradation warns without invalidating energy history.
-    for config_key, source_key in ((CONF_WEATHER_ENTITY, 'forecast'),
-                                   (CONF_OUTDOOR_TEMPERATURE_SENSOR, 'history')):
-        if sources[config_key]:
-            result.source_status[config_key] = sources[source_key]
-    if sources.get('statistics', '').startswith('unavailable:'):
-        result.source_status['outdoor_temperature_statistics'] = sources['statistics']
+    if sources[CONF_WEATHER_ENTITY]:
+        result.source_status[CONF_WEATHER_ENTITY] = sources['forecast']
+        result.source_status['weather_temperature_history'] = sources['history']
     result.demand_accuracy = {}
     try:
         forecast, components, warnings = build_demand_forecast(

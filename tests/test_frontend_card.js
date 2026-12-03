@@ -40,6 +40,12 @@ for (const [reason, message] of [
 assert.equal(Card.prototype.plannerEngineNotice({attributes: {}}), '');
 const Mini = registered.get('smart-energy-planner-mini-card');
 assert.ok(Mini);
+const sharedSolar = new Mini();
+sharedSolar.config = {planner_entity:'sensor.strategy'};
+sharedSolar._hass = {states:{'sensor.strategy':{attributes:{source_entities:{solar_energy_sensor:'sensor.pv_total'}}}}};
+assert.equal(sharedSolar.historyEntities().solar, 'sensor.pv_total');
+sharedSolar.config.solar_entity = 'sensor.manual_pv';
+assert.equal(sharedSolar.historyEntities().solar, 'sensor.manual_pv');
 const mini = new Mini();
 mini.setConfig({planner_entity:'sensor.planner', consumption_entity:'sensor.house', solar_entity:'sensor.sun'});
 mini.config.soc_entity = 'sensor.soc';

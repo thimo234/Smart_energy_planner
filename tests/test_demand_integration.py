@@ -115,13 +115,13 @@ class DemandIntegrationTest(unittest.TestCase):
         self.assertEqual(result.source_status['demand_forecast_sensor'],'ok')
         c._async_get_average_daily_usage.assert_not_called()
 
-    def test_external_intervals_retained_with_margin_once(self):
+    def test_external_intervals_ignore_removed_demand_margin(self):
         now, forecast, result = demand_plan()
         self.assertEqual(result.source_status['demand_forecast_sensor'], 'ok')
         for source, actual in zip(forecast, result.estimated_hourly_home_demand):
             self.assertEqual(source['start'], actual['start'])
             self.assertEqual(source['end'], actual['end'])
-            self.assertAlmostEqual(actual['estimated_kwh'], source['estimated_kwh']*1.2, places=3)
+            self.assertAlmostEqual(actual['estimated_kwh'], source['estimated_kwh'], places=3)
         snapshot = asdict(result)
         snapshot.update(battery_capacity_kwh=10, battery_min_soc_percent=20)
         trace = plot_data(snapshot, 3, 3, 'Independent forecast')['soc']
@@ -170,18 +170,13 @@ class DemandIntegrationTest(unittest.TestCase):
             for h in range(24) if h != 10]}})
         c.hass = SimpleNamespace(states=SimpleNamespace(get=states.get),
                                  services=SimpleNamespace(async_call=service))
-        c._demand_temperature_cache = ('sensor.temp', int(now.timestamp()//3600), observed)
+        c._demand_temperature_cache = ('weather.test', int(now.timestamp()//3600), observed, 'ok')
         history, combined, sources = asyncio.run(demand_coordinator.async_weather_inputs(c,now))
         self.assertEqual(history, observed)
         self.assertEqual(combined[start], 5)
-        self.assertEqual(combined[start+timedelta(hours=10)], 10)
+        self.assertEqual(combined[start+timedelta(hours=10)], 8)
         self.assertEqual(len(combined), 24)
         self.assertNotIn(start+timedelta(hours=10), history)
-        self.assertEqual(sources['current_hour'], 'outdoor_temperature_sensor')
-        # Invalid sensor can use the weather entity's explicitly Celsius value.
-        states['sensor.temp'].state = 'unavailable'
-        _, combined, sources = asyncio.run(demand_coordinator.async_weather_inputs(c,now))
-        self.assertEqual(combined[start+timedelta(hours=10)], 8)
         self.assertEqual(sources['current_hour'], 'weather_entity')
         # A missing completed hour must not be fabricated from current weather.
         del observed[start+timedelta(hours=9)]
@@ -246,40 +241,35 @@ class DemandIntegrationTest(unittest.TestCase):
     def test_optional_recorder_error_cause_survives_same_hour_cache(self):
         now = fixtures()[0]
         c = coordinator()
-        c.config_entry = SimpleNamespace(data={'outdoor_temperature_sensor':'sensor.temp'}, options={})
+        c.config_entry = SimpleNamespace(data={'weather_entity':'weather.test'}, options={})
         c.hass = SimpleNamespace(states=SimpleNamespace(get=lambda entity: None))
         async def load(job):
             return job()
         with patch.object(demand_coordinator, 'get_instance', return_value=SimpleNamespace(async_add_executor_job=load)), \
-             patch.object(demand_coordinator.history, 'get_significant_states', side_effect=RuntimeError('private recorder cause'), create=True), \
-             patch.object(demand_coordinator, 'load_temperature_statistics', side_effect=ValueError('private stats cause')):
+             patch.object(demand_coordinator.history, 'get_significant_states', side_effect=RuntimeError('private recorder cause'), create=True):
             first = asyncio.run(demand_coordinator.async_weather_inputs(c, now))[2]
             again = asyncio.run(demand_coordinator.async_weather_inputs(c, now+timedelta(minutes=1)))[2]
         self.assertEqual(first['history'], 'unavailable: RuntimeError')
         self.assertEqual(again['history'], first['history'])
-        self.assertEqual(again['statistics'], 'unavailable: ValueError')
         self.assertNotIn('private', json.dumps(again))
 
-    def test_statistics_temperature_fallback_survives_purged_state_history(self):
-        now,histories,_,devices=fixtures()
-        c=coordinator()
-        c.config_entry=SimpleNamespace(data={'demand_devices':devices,'total_energy_sensor':'house',
-            'outdoor_temperature_sensor':'sensor.temp'},options={})
-        states={e:v[-1] for e,v in histories.items()}
-        c.hass=SimpleNamespace(states=SimpleNamespace(get=states.get))
+    def test_weather_history_uses_recorder_attributes(self):
+        now = fixtures()[0].replace(minute=0, second=0, microsecond=0)
+        c = coordinator()
+        c.config_entry = SimpleNamespace(data={'weather_entity':'weather.test'}, options={})
+        state = SimpleNamespace(state='cloudy', attributes={'temperature':50, 'temperature_unit':'°F'})
+        c.hass = SimpleNamespace(states=SimpleNamespace(get=lambda entity: state))
+        rows = [SimpleNamespace(**vars(state), last_updated=now-timedelta(hours=h))
+                for h in range(24, -1, -1)]
         async def load(job):
             return job()
-        rows={'sensor.temp':[{'start':(now-timedelta(hours=h)).replace(minute=0,second=0,microsecond=0).timestamp(),
-                              'mean':9.0} for h in range(1,25)]}
-        with patch.object(demand_coordinator,'get_instance',return_value=SimpleNamespace(async_add_executor_job=load)), \
-             patch.object(demand_coordinator,'load_hourly_statistics',return_value={}), \
-             patch.object(demand_coordinator,'load_temperature_statistics',return_value=rows) as stats, \
-             patch.object(demand_coordinator.history,'get_significant_states',return_value=histories,create=True):
-            result=asyncio.run(async_demand_result(c,now))
-        stats.assert_called_once_with(c.hass,'sensor.temp',now)
-        self.assertEqual(result.demand_weather_sources['history'],'ok')
-        self.assertEqual(result.demand_weather_sources['temperature_history_hours'],24)
-        self.assertTrue(result.estimated_hourly_home_demand)
+        with patch.object(demand_coordinator,'get_instance',return_value=SimpleNamespace(async_add_executor_job=load)),              patch.object(demand_coordinator.history,'get_significant_states',return_value={'weather.test':rows},create=True) as recorder:
+            observed, _, sources = asyncio.run(demand_coordinator.async_weather_inputs(c, now))
+        self.assertEqual(recorder.call_args.args[3], ['weather.test'])
+        self.assertFalse(recorder.call_args.kwargs['no_attributes'])
+        self.assertEqual(sources['history'], 'ok')
+        self.assertEqual(len(observed),24)
+        self.assertEqual(set(observed.values()), {10})
 
     def test_predictor_uses_recorder_and_caches_history(self):
         now, histories, prices, devices = fixtures()

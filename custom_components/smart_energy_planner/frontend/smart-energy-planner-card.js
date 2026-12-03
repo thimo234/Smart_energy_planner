@@ -1816,12 +1816,13 @@ class SmartEnergyPlannerMiniCard extends SmartEnergyPlannerCard {
   historyEntities() {
     const config = this.config || {};
     const planner = this.plannerEntity;
-    const sources = config.planner_device ? this._hass?.states?.[planner]?.attributes?.source_entities : undefined;
+    const plannerSources = this._hass?.states?.[planner]?.attributes?.source_entities;
+    const sources = config.planner_device ? plannerSources : undefined;
     const demand = this._hass?.states?.[sources?.demand_forecast_sensor]?.attributes;
     return {
       planner,
       consumption: config.consumption_entity || sources?.total_energy_sensor || demand?.source_entities?.total_energy_sensor,
-      solar: config.solar_entity,
+      solar: config.solar_entity || plannerSources?.solar_energy_sensor,
       soc: config.soc_entity || sources?.battery_soc_sensor,
     };
   }

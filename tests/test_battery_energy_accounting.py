@@ -62,7 +62,7 @@ def replay_full_plan(snapshot="2026_09_17", timestamp="2026-09-17T12:33:32+02:00
                      discharging=False, reserve=20, max_charge=3, profit=.08, instance=None,
                      solar_margin=0, tax_deduction=.10, estimate_tomorrow=False, isolated_cycles=False,
                      snapshot_exports=False, external_demand=None, demand_margin=0,
-                     optimizer_v2=False, optimizer_solar_only=False, fixture_data=None):
+                     optimizer_v2=False, optimizer_solar_only=False, fixture_data=None, legacy_options=None):
     """Exercise final sensor scheduling with the already computed demand input."""
     data = fixture_data if fixture_data is not None else json.loads(
         (Path(__file__).parent / f"fixtures/battery_{snapshot}.json").read_text())
@@ -96,7 +96,7 @@ def replay_full_plan(snapshot="2026_09_17", timestamp="2026-09-17T12:33:32+02:00
                                           "battery_charge_safety_margin": solar_margin,
                                           "battery_optimizer_v2_full": optimizer_v2,
                                           "battery_optimizer_v2": optimizer_solar_only,
-                                          "battery_no_charge_min_soc_percent": reserve}, options={})
+                                          "battery_no_charge_min_soc_percent": reserve}, options=legacy_options or {})
     namespace = c._build_plan_for_horizon.__globals__
     with patch.object(namespace["dt_util"], "now", return_value=now), patch.dict(namespace, {
         "build_hourly_home_demand_forecast": lambda **kwargs: data["estimated_hourly_home_demand"],
@@ -140,6 +140,18 @@ def energy_trace(now, slots, windows, initial=6.8, max_charge=3, max_discharge=3
 
 
 class EnergyAccountingTest(unittest.TestCase):
+    def test_removed_battery_controls_do_not_change_forecast_or_dispatch(self):
+        options = dict(battery_enabled=False, battery_charge_safety_margin=50,
+                       battery_demand_safety_margin=100, battery_solar_transition_buffer_minutes=30)
+        _, _, expected = replay_full_plan(isolated_cycles=True)
+        _, _, actual = replay_full_plan(isolated_cycles=True, legacy_options=options)
+        self.assertTrue(expected.estimated_hourly_solar_forecast)
+        self.assertTrue(expected.estimated_hourly_home_demand)
+        self.assertTrue(expected.planned_battery_mode_windows)
+        self.assertEqual(actual.estimated_hourly_solar_forecast, expected.estimated_hourly_solar_forecast)
+        self.assertEqual(actual.estimated_hourly_home_demand, expected.estimated_hourly_home_demand)
+        self.assertEqual(actual.planned_battery_mode_windows, expected.planned_battery_mode_windows)
+
     def test_solar_moves_to_cheapest_sufficient_daytime_slots(self):
         now, slots, result = replay_full_plan(
             "2026_09_24_cheap_solar", "2026-09-24T20:04:29.361358+02:00",

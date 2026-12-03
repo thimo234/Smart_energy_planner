@@ -150,7 +150,7 @@ geverifieerd is. Lees ook de open punten onderaan.
   uitzondering niet.
 - Kies deze uitzondering alleen als de uitvoeringsprognose eerst het minimum
   bereikt en de accu daarna uitsluitend op zon tot 100% kan laden. Herbereken
-  daarvoor de zonnevensters met de ingestelde tijdsmarge. Bewijs dit opnieuw bij
+  daarvoor de onverkorte zonnevensters. Bewijs dit opnieuw bij
   een nieuwe prognose of na herstel; gedeeltelijke zonlading op zichzelf is geen
   toestemming om de hogere reserve los te laten. Als de prijsselectie slechts
   een deel kiest, toets ook aaneengesloten volledige zonneblokken met dezelfde
@@ -158,10 +158,22 @@ geverifieerd is. Lees ook de open punten onderaan.
 - Voer de vaste regressies zonder Home Assistant uit met
   `PYTHONPATH=tests python -m unittest test_battery_complete_cycle_policy -q`.
   Hergebruik de fixture `solar_reserve_cycle` voor wijzigingen aan tarieven,
-  voorspeld overschot, overgangsmarge en gemeten SOC. De gedeelde uitvoerder
+  voorspeld overschot en gemeten SOC. De gedeelde uitvoerder
   toetst de energie uit de geplande opdrachten, niet alleen de gekozen modus.
 
-## Instelbare tijdsmarge bij zonne-overschot
+## Hoofdsetup en onbewerkte accuprognoses
+
+- Een toegevoegde accu doet altijd mee; de vroegere aan/uit-instelling telt
+  niet meer mee. Gebruik de zonne- en verbruiksprognoses zonder extra
+  veiligheidsmarges en kort zonnevensters niet meer in. Negeer opgeslagen
+  waarden van deze drie instellingen. SOC-reserves, fysieke limieten en
+  winstvoorwaarden blijven van toepassing.
+- Stel het contractinterval (uur of kwartier) één keer in bij de hoofdsetup.
+  Gebruik de gekozen weerentiteit voor buitentemperatuur. Een optionele
+  cumulatieve zonneproductiemeter levert de gemeten historie op de kaart;
+  Solcast blijft de prognosebron.
+
+## Historisch: instelbare tijdsmarge bij zonne-overschot (vervallen)
 
 - Kort elke aaneengesloten voorspelde periode met netto zonne-overschot aan
   beide kanten met dezelfde instelbare tijd in. Standaard is 0 minuten; bij

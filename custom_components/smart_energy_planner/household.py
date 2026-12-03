@@ -12,7 +12,8 @@ from time import monotonic
 from types import SimpleNamespace
 
 from .const import (
-    CONF_EXPORT_PRICE_TAX_DEDUCTION, CONF_PLANNER_KIND, CONF_PLANNER_NAME,
+    CONF_EXPORT_PRICE_TAX_DEDUCTION, CONF_PLANNER_KIND, CONF_PLANNER_NAME, CONF_PRICE_RESOLUTION,
+    DEFAULT_PRICE_RESOLUTION, PRICE_RESOLUTION_HOURLY, PRICE_RESOLUTION_QUARTER_HOURLY, RETIRED_CONFIG_KEYS,
     DEFAULT_EXPORT_PRICE_TAX_DEDUCTION, DOMAIN, PLANNER_KIND_HOUSEHOLD, SHARED_SOURCE_KEYS,
 )
 
@@ -151,6 +152,31 @@ def merged_data(entry):
     return {**entry.data, **entry.options}
 
 
+def migrate_household_price_resolution(hass, entry):
+    """Preserve a unanimous old contract before any price-window regrouping."""
+    if CONF_PRICE_RESOLUTION in merged_data(entry):
+        return
+    resolutions = set()
+    for child in entry.subentries.values():
+        if price_window_source_retired(entry, child.subentry_id):
+            continue
+        if child.subentry_type == 'battery':
+            configurations = [child.data]
+        elif child.subentry_type == 'price_window':
+            configurations = (child.data[PRICE_WINDOW_MEMBERS].values()
+                              if PRICE_WINDOW_MEMBERS in child.data else [child.data])
+        else:
+            continue
+        resolutions.update(data.get(CONF_PRICE_RESOLUTION, DEFAULT_PRICE_RESOLUTION)
+                           for data in configurations)
+    supported = {PRICE_RESOLUTION_HOURLY, PRICE_RESOLUTION_QUARTER_HOURLY}
+    resolution = next(iter(resolutions)) if len(resolutions) == 1 and resolutions <= supported else DEFAULT_PRICE_RESOLUTION
+    if len(resolutions) > 1:
+        _LOGGER.warning('Existing planners have different contract intervals; select the correct interval in household settings')
+    if resolution != DEFAULT_PRICE_RESOLUTION:
+        hass.config_entries.async_update_entry(entry, data={**entry.data, CONF_PRICE_RESOLUTION: resolution})
+
+
 def is_self_forecast(hass, identity, entity_id):
     """Use stable registry identity, not names, to reject an own forecast source."""
     if not identity or not entity_id:
@@ -162,7 +188,7 @@ def is_self_forecast(hass, identity, entity_id):
 
 def child_data(data):
     """Remove household-owned fields, retaining all planner policy and metadata."""
-    return {k: v for k, v in data.items() if k not in SHARED_SOURCE_KEYS}
+    return {k: v for k, v in data.items() if k not in SHARED_SOURCE_KEYS and k not in RETIRED_CONFIG_KEYS}
 
 
 class PlannerBinding:
@@ -253,6 +279,8 @@ def adoption_conflicts(parent, legacy):
         if key == CONF_EXPORT_PRICE_TAX_DEDUCTION and old.get(CONF_PLANNER_KIND, 'battery') != 'battery':
             continue
         before, after = _source_value(old, key), _source_value(shared, key)
+        if key == CONF_PRICE_RESOLUTION and after is None:
+            after = DEFAULT_PRICE_RESOLUTION
         if before is not None and before != after:
             conflicts[key] = (before, after)
     return conflicts

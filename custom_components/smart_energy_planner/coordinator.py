@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from datetime import date, datetime, timedelta
-from dataclasses import replace
 from copy import copy
 import asyncio
 import logging
@@ -58,10 +57,6 @@ from .battery_planner import (
 from .const import (
     CONF_BATTERY_NO_CHARGE_MIN_SOC_PERCENT,
     CONF_BATTERY_CAPACITY_KWH,
-    CONF_BATTERY_DEMAND_SAFETY_MARGIN,
-    CONF_BATTERY_ENABLED,
-    CONF_BATTERY_CHARGE_SAFETY_MARGIN,
-    CONF_BATTERY_SOLAR_TRANSITION_BUFFER_MINUTES,
     CONF_BATTERY_MAX_CHARGE_KW,
     CONF_BATTERY_MAX_DISCHARGE_KW,
     CONF_BATTERY_MIN_SOC_PERCENT,
@@ -79,12 +74,7 @@ from .const import (
     CONF_TOTAL_ENERGY_SENSOR,
     COORDINATOR_UPDATE_INTERVAL,
     DEFAULT_BATTERY_CAPACITY_KWH,
-    DEFAULT_BATTERY_DEMAND_SAFETY_MARGIN,
-    DEFAULT_BATTERY_ENABLED,
-    DEFAULT_BATTERY_CHARGE_SAFETY_MARGIN,
     DEFAULT_BATTERY_MAX_CHARGE_KW,
-    DEFAULT_BATTERY_SOLAR_TRANSITION_BUFFER_MINUTES,
-    MAX_BATTERY_SOLAR_TRANSITION_BUFFER_MINUTES,
     DEFAULT_BATTERY_MAX_DISCHARGE_KW,
     DEFAULT_BATTERY_MIN_SOC_PERCENT,
     DEFAULT_BATTERY_MIN_PROFIT_PER_KWH,
@@ -1261,11 +1251,6 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
             self._charge_session_started = False
             self._discharge_session_started = True
 
-    def _solar_transition_buffer_minutes(self) -> float:
-        minutes = _coerce_float(self._config.get(CONF_BATTERY_SOLAR_TRANSITION_BUFFER_MINUTES),
-                                default=DEFAULT_BATTERY_SOLAR_TRANSITION_BUFFER_MINUTES)
-        return max(0.0, min(minutes or 0.0, MAX_BATTERY_SOLAR_TRANSITION_BUFFER_MINUTES))
-
     def _build_plan(self, **inputs) -> PlannerResult:
         """Execute two cycles; calculate any later outlook on isolated state."""
         if inputs["planner_kind"] != PLANNER_KIND_BATTERY:
@@ -1385,16 +1370,11 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
         # after all live decisions, summaries and persistent cycle state updates.
         prices = inputs["battery_switch_windows"] or inputs["all_windows"]
         exports = inputs["all_export_windows"] or inputs["export_windows"] or prices
-        margin = max(0.0, min(0.5, float(self._config.get(
-            CONF_BATTERY_CHARGE_SAFETY_MARGIN, DEFAULT_BATTERY_CHARGE_SAFETY_MARGIN,
-        )) / 100.0))
-        solar = [replace(w, forecast_kwh=max(0.0, w.forecast_kwh * (1.0 - margin)))
-                 for w in inputs["all_solar_windows"]]
+        solar = inputs["all_solar_windows"]
         demand = result.estimated_hourly_home_demand
         slots = build_energy_balance_slots(
             price_windows=prices, export_price_windows=exports, solar_windows=solar,
             hourly_demand=demand, horizon_start=now, demand_safety_margin=0.0,
-            solar_transition_buffer_minutes=self._solar_transition_buffer_minutes(),
         )
         margin_state = getattr(self, "_battery_margin_state", None)
         if margin_state is not None:
@@ -1646,24 +1626,7 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
             estimated_hourly_home_demand = align_price_responsive_demand_to_cheap_hours(
                 estimated_hourly_home_demand, all_windows, now=now,
             )
-        demand_safety_margin = (
-            self._battery_demand_safety_margin()
-            if planner_kind == PLANNER_KIND_BATTERY
-            else 0.0
-        )
-        estimated_hourly_home_demand = self._apply_hourly_demand_safety_margin(
-            estimated_hourly_home_demand,
-            demand_safety_margin=demand_safety_margin,
-        )
-        charge_safety_margin = (
-            max(0.0, min(0.5, float(self._config.get(
-                CONF_BATTERY_CHARGE_SAFETY_MARGIN, DEFAULT_BATTERY_CHARGE_SAFETY_MARGIN,
-            )) / 100.0)) if planner_kind == PLANNER_KIND_BATTERY else 0.0
-        )
-        planning_solar_windows = [
-            replace(window, forecast_kwh=max(0.0, window.forecast_kwh * (1.0 - charge_safety_margin)))
-            for window in all_solar_windows
-        ]
+        planning_solar_windows = all_solar_windows
         estimated_hourly_solar_forecast = self._serialize_solar_windows(
             planning_solar_windows,
             horizon_start=planning_start,
@@ -1724,7 +1687,7 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
             if current_price is not None and future_max_price is not None
             else None
         )
-        battery_enabled = bool(self._config.get(CONF_BATTERY_ENABLED, DEFAULT_BATTERY_ENABLED))
+        battery_enabled = planner_kind == PLANNER_KIND_BATTERY
         battery_capacity = float(
             self._config.get(CONF_BATTERY_CAPACITY_KWH, DEFAULT_BATTERY_CAPACITY_KWH)
         )
@@ -1764,8 +1727,6 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
             hourly_demand=estimated_hourly_home_demand,
             horizon_start=now,
             demand_safety_margin=0.0,
-            solar_transition_buffer_minutes=(self._solar_transition_buffer_minutes()
-                                             if planner_kind == PLANNER_KIND_BATTERY else 0.0),
         )
         battery_planner = self
         if battery_soc_percent is None:
@@ -1779,7 +1740,6 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
             max_charge_kw=max_charge,
             max_discharge_kw=max_discharge,
             battery_min_profit=battery_min_profit,
-            # Solar uncertainty is already included in the energy balance.
             charge_safety_margin=0.0,
             no_charge_reserve_kwh=no_charge_reserve_kwh,
         )
@@ -2229,39 +2189,6 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                 "estimated_kw": round(float(window.forecast_kwh) / duration_hours, 6),
             })
         return serialized
-
-    def _battery_demand_safety_margin(self) -> float:
-        configured_margin = _coerce_float(
-            self._config.get(CONF_BATTERY_DEMAND_SAFETY_MARGIN),
-            DEFAULT_BATTERY_DEMAND_SAFETY_MARGIN,
-        )
-        configured_margin = (
-            DEFAULT_BATTERY_DEMAND_SAFETY_MARGIN
-            if configured_margin is None
-            else configured_margin
-        )
-        return max(0.0, min(1.0, configured_margin / 100.0))
-
-    def _apply_hourly_demand_safety_margin(
-        self,
-        hourly_demand: list[dict[str, str | float]],
-        *,
-        demand_safety_margin: float,
-    ) -> list[dict[str, str | float]]:
-        if demand_safety_margin <= 0:
-            return hourly_demand
-
-        demand_multiplier = 1.0 + demand_safety_margin
-        return [
-            {
-                **slot,
-                "estimated_kwh": round(
-                    float(slot.get("estimated_kwh", 0.0)) * demand_multiplier,
-                    3,
-                ),
-            }
-            for slot in hourly_demand
-        ]
 
     def _build_battery_switch_windows(
         self,

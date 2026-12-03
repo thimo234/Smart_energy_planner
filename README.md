@@ -62,25 +62,27 @@ The default fraction is 1 for backward compatibility with existing full-cycle
 schedules; fixed starts and existing non-heating schedules are unchanged. No live
 configuration or device control is changed automatically.
 
-### Optional weather-aware consumption forecasts
+### Shared household sources and contract
 
-The household form also accepts **Weather forecast (optional, hourly)** and
-**Outdoor temperature history (optional)**. Select your own weather entity and
-outdoor temperature sensor; neither has a default. Weather must support Home
-Assistant's hourly `weather.get_forecasts` read API. Temperature history is read
-from Recorder states and hourly mean statistics, including older observations
-after detailed state history has been purged; the current sensor value is never
-substituted for missing completed history. Completed observations take precedence
-over overlapping provider forecasts. For the **current hour only**, a valid
-current outdoor sensor reading (or the weather entity's current temperature)
-can supply an explicit Celsius daily-mean proxy; it is never added to training
-history or used to fill arbitrary past gaps. `demand_weather_sources.current_hour`
-identifies that input; without it, current-hour provider coverage is used.
-Celsius and Fahrenheit are supported. No appliances are switched, no entities
-are configured automatically, and battery policies are unchanged.
+Choose the energy contract price interval (hourly or quarter-hourly) once in
+household settings. All household planners use it. If old planners used different
+intervals, verify the household setting after updating. A unanimous saved interval
+is preserved.
 
-Consumption forecasts continue working without either source. Historical
-completed-day component consumption is compared with same-day outdoor
+The household form accepts an optional cumulative solar generation meter (kWh or
+Wh). The dashboard uses it for measured solar history; Solcast remains the
+forecast source. An explicit card-level `solar_entity` still overrides the meter.
+
+Choose an optional weather entity for outdoor temperature history and forecasts.
+The planner reads temperature attributes from Recorder weather states and uses
+Home Assistant's hourly `weather.get_forecasts` API for forecast temperatures.
+Completed observations take precedence over overlapping forecasts; the current
+weather temperature is only used for the current hour, never for past gaps.
+Celsius and Fahrenheit are supported. Weather-dependent training requires enough
+retained weather states; otherwise the consumption model falls back to history
+without weather correction.
+
+Historical completed-day component consumption is compared with same-day outdoor
 temperature. A bounded heating-degree correction is enabled **per component**
 only after at least 14 earlier complete training days, seven chronological
 held-out predictions, positive heating sensitivity, and held-out MAE reduced by
@@ -241,13 +243,9 @@ boundary is reached. A cheaper opportunity can be skipped while discharge is
 incomplete. Charging may pause across gaps but does not reverse before the full
 target is reached. A simulated endpoint is not measured completion.
 
-**Solar forecast safety margin (%)** now reduces the solar energy used throughout
-the battery plan, instead of merely padding charging duration. The default is
-20%: plan with 80% of forecast solar. An explicitly saved 0% stays disabled.
-The separate demand safety margin defaults to 20% extra demand. These margins
-can bring charging and evening discharge forward while keeping price and cycle
-constraints. They are forecast safeguards, not an instantaneous power controller;
-unexpected peaks can still require grid power between updates or at power limits.
+An added battery always participates in planning. The planner uses forecast
+solar and consumption as supplied, without extra safety margins or trimming the
+solar charging window. Price profitability and SOC reserves still apply.
 
 New charging must meet the configured minimum tariff margin against executable
 later demand or export. Existing stored energy is scheduled at the most valuable
@@ -431,7 +429,7 @@ attributes. These large arrays are excluded from Recorder.
 
 In the battery planner options, select this sensor as **Consumption forecast**.
 It takes precedence over the old household meter calculation. Appliance timing
-is retained; only the battery's consumption safety margin is applied, once.
+is retained without a battery-specific consumption margin.
 An unavailable, malformed, incomplete or more than two-hour-old forecast puts
 the battery planner into a waiting state instead of assuming zero consumption.
 Existing battery entries keep their current internal forecast until an external

@@ -44,22 +44,12 @@ class DemandWeatherTest(unittest.TestCase):
         from zoneinfo import ZoneInfo
         zone=ZoneInfo('Europe/Amsterdam')
         start=datetime(2026,10,24,22,tzinfo=timezone.utc)
-        states=[SimpleNamespace(last_updated=start+timedelta(hours=h),state='10',
-                attributes={'unit_of_measurement':'°C'}) for h in range(26)]
+        states=[SimpleNamespace(last_updated=start+timedelta(hours=h),state='sunny',
+                attributes={'temperature':10, 'temperature_unit':'°C'}) for h in range(26)]
         hours=temperature_hours(states,now=start+timedelta(hours=25))
         self.assertEqual(len(hours),25)
         from custom_components.smart_energy_planner.demand_forecast import _days
         self.assertEqual(_days(hours,zone),{})
-
-    def test_recorder_temperature_statistics_are_completed_celsius_hours(self):
-        from custom_components.smart_energy_planner.demand_weather import temperature_statistics
-        start=self.now.replace(hour=0)
-        rows=[{'start':(start+timedelta(hours=h)).timestamp(),'mean':10+h} for h in range(13)]
-        rows += [{'start':start.timestamp()+3600,'mean':None}, {'start':start.timestamp()+7200,'mean':float('nan')}]
-        hours=temperature_statistics(rows,now=self.now)
-        self.assertEqual(len(hours),10)
-        self.assertEqual(hours[start],10)
-        self.assertTrue(all(t+timedelta(hours=1)<=self.now for t in hours))
 
     def test_conversion_and_invalid_values(self):
         self.assertEqual(temperature_c(50, '°F'), 10)
@@ -69,8 +59,8 @@ class DemandWeatherTest(unittest.TestCase):
 
     def test_hourly_history_requires_coverage_and_does_not_bridge_invalid(self):
         at = self.now-timedelta(hours=3)
-        states = [SimpleNamespace(last_updated=at+timedelta(minutes=m), state=v,
-                    attributes={'unit_of_measurement':'°F'}) for m,v in [(0,'50'),(60,'50'),(90,'unavailable'),(120,'50'),(180,'50')]]
+        states = [SimpleNamespace(last_updated=at+timedelta(minutes=m), state='unavailable' if v == 'unavailable' else 'cloudy',
+                    attributes={'temperature':v, 'temperature_unit':'°F'}) for m,v in [(0,'50'),(60,'50'),(90,'unavailable'),(120,'50'),(180,'50')]]
         self.assertEqual(temperature_hours(states, now=self.now), {at:10, at+timedelta(hours=2):10})
 
     def test_forecast_is_timezone_aware_hourly_only(self):
