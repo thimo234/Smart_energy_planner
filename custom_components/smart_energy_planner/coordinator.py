@@ -118,6 +118,7 @@ from .battery_optimizer import (
     battery_direction, battery_timing_context, command_key, enforce_battery_block_timing,
     evaluate_battery_plan, executable_windows, instant, next_battery_timing_state, night_topup_target,
     dynamic_reserve_windows, home_discharge_commitment, optimize_battery_plan,
+    reserve_followup_in_cycle, reserve_followup_windows, reserve_night_start,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -1453,18 +1454,33 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
         result.planned_battery_mode_schedule = [w for w in result.planned_battery_mode_schedule
                                                if instant(w["at"]) < instant(cutoff)]
         result.planned_battery_mode_schedule.append({"at": cutoff.isoformat(), "mode": "accu_uit"})
-        if (getattr(self, '_exceptional_reserve_day', None) == now.date()
-                and not cycle_requested and not self._has_grid_fill_latch()
-                and not result.source_errors
+        midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
+        previous = getattr(self, '_battery_block_timing', {}).get('windows', ())
+        continuing_reserve = any(reserve_followup_in_cycle(w, midnight)
+                                 and instant(w['end']) > instant(now) for w in previous)
+        # The delivery-day HOME block remains the cycle anchor after the
+        # evening refill drops out of the published executable schedule.
+        pending_reserve_home = (
+            any(w['mode'] == 'ontladen' and reserve_followup_in_cycle(w, tomorrow)
+                and instant(w['end']) > instant(now) for w in previous)
+            and not any(w.get('dynamic_reserve') and instant(w['end']) > instant(now) for w in previous)
+        )
+        exceptional = getattr(self, '_exceptional_reserve_day', None) == now.date() and not self._has_grid_fill_latch()
+        if ((exceptional or continuing_reserve or pending_reserve_home)
+                and not cycle_requested and not result.source_errors
                 and result.battery_planner_engine_reason not in
                 ('optimizer_error', 'no_valid_plan', 'missing_data', 'publication_mismatch',
                  'manual_plan_selected')):
             baseline = result.planned_battery_mode_windows
-            result = self._apply_exceptional_reserve(result, inputs, now, min(tomorrow, cutoff))
+            result = self._apply_exceptional_reserve(
+                result, inputs, now, min(tomorrow, cutoff),
+                night=midnight if continuing_reserve else tomorrow,
+                exceptional=exceptional and not (continuing_reserve or pending_reserve_home),
+            )
             if result.planned_battery_mode_windows is not baseline:
                 cutoff = datetime.fromisoformat(result.planned_battery_mode_windows[-1]['end'])
                 if any(w['mode'] == 'laden_van_net' for w in baseline):
-                    # The pending partial fill was replaced, not deferred.
+                    # Reject stale bounds and recipes belonging to the replaced fill.
                     self._bounded_grid_window = None
                     self._bounded_grid_prefill_floor_kwh = None
                     self._published_battery_recipe = None
@@ -1555,7 +1571,7 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
         result.estimated_hourly_home_demand = demand
         return result
 
-    def _apply_exceptional_reserve(self, result, inputs, now, cutoff):
+    def _apply_exceptional_reserve(self, result, inputs, now, cutoff, *, night=None, exceptional=True):
         tick, limit = instant(now), instant(cutoff)
         if limit <= tick:
             return result
@@ -1585,16 +1601,71 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
         config = self._config
         baseline = result.planned_battery_mode_windows
         prior = getattr(self, '_battery_block_timing', {})
+        settings = dict(now=now, initial=result.battery_energy_available_kwh, reserve=reserve,
+                        capacity=capacity-minimum,
+                        max_charge=float(config.get(CONF_BATTERY_MAX_CHARGE_KW, DEFAULT_BATTERY_MAX_CHARGE_KW)),
+                        max_discharge=float(config.get(CONF_BATTERY_MAX_DISCHARGE_KW, DEFAULT_BATTERY_MAX_DISCHARGE_KW)),
+                        minimum_profit=result.battery_min_profit_per_kwh, timing=self._battery_block_context(now),
+                        grid_cost=getattr(self, '_battery_grid_charge_price', None), previous=prior.get('windows', ()))
         windows = dynamic_reserve_windows(
-            slots, baseline, import_tariffs=prices, now=now, cutoff=limit, previous=prior.get('windows', ()),
-            initial=result.battery_energy_available_kwh, reserve=reserve, capacity=capacity-minimum,
-            max_charge=float(config.get(CONF_BATTERY_MAX_CHARGE_KW, DEFAULT_BATTERY_MAX_CHARGE_KW)),
-            max_discharge=float(config.get(CONF_BATTERY_MAX_DISCHARGE_KW, DEFAULT_BATTERY_MAX_DISCHARGE_KW)),
-            minimum_profit=result.battery_min_profit_per_kwh, timing=self._battery_block_context(now),
-            grid_cost=getattr(self, '_battery_grid_charge_price', None), exceptional_day=True,
-        )
+            slots, baseline, import_tariffs=prices, cutoff=limit, exceptional_day=True, **settings,
+        ) if exceptional else baseline
+        combined = None
+        if night is not None:
+            peak = []
+            if exceptional:
+                # The night tariff band is not the peak boundary. Keep the
+                # peak before midnight and before any earlier baseline fill.
+                active = [w for w in baseline if w['mode'] != 'accu_uit']
+                night_start = reserve_night_start(night)
+                night_end = instant(night.replace(hour=7))
+                first_night_grid = next((instant(w['start']) for w in active
+                                         if w['mode'] == 'laden_van_net'
+                                         and night_start <= instant(w['start']) < night_end),
+                                        instant(night))
+                peak_end = min(instant(night), first_night_grid)
+                later = [w for w in active if instant(w['start']) >= peak_end]
+                earlier = [w for w in active if instant(w['start']) < peak_end]
+                # Only one ordinary overnight pair competes with the peak;
+                # never treat subsequent or unrelated orders as that pair.
+                later_commands = command_key(later, now)
+                later_modes = tuple(mode for _, _, (mode, _) in later_commands)
+                if (all(w['mode'] == 'ontladen' and instant(w['end']) <= peak_end for w in earlier)
+                        and not any(w.get('standby') for w in later)
+                        and later_modes in ((), ('laden_van_net',), ('laden_van_net', 'ontladen'))
+                        and all((night_start <= start < night_end if mode == 'laden_van_net'
+                                 else instant(night) <= start < end <= instant(night + timedelta(days=1)))
+                                for start, end, (mode, _) in later_commands)
+                        and peak_end > tick):
+                    peak = dynamic_reserve_windows(slots, earlier, import_tariffs=prices, cutoff=peak_end,
+                                                   exceptional_day=True, **settings)
+                    if (windows is baseline and later and any(w.get('dynamic_reserve') for w in peak)):
+                        # Unknown or unprofitable night tariffs must not block
+                        # today's independently profitable reserve exception.
+                        score = dict(now=now, initial=settings['initial'], capacity=settings['capacity'],
+                                     max_charge=settings['max_charge'], max_discharge=settings['max_discharge'],
+                                     allow_export=False)
+                        for solar_factor in (1., .75):
+                            before = evaluate_battery_plan(slots, baseline, **score, solar_factor=solar_factor,
+                                                           bounded_grid_fill=True, discharge_floor=reserve)
+                            after = evaluate_battery_plan(slots, peak, **score, solar_factor=solar_factor)
+                            if (before is None or before.completed_grid_fill or after is None
+                                    or after.cost >= before.cost - 1e-9):
+                                break
+                        else:
+                            windows = peak
+            if peak or not exceptional:
+                combined = reserve_followup_windows(slots, baseline, peak, night=night, **settings)
+        if combined is not None:
+            windows = combined
         if windows is baseline:
             return result
+        if combined is not None or not any(w['mode'] == 'laden_van_net' for w in windows):
+            result.planned_solar_charge_windows = []
+            result.planned_grid_charge_windows = [dict(w) for w in windows if w['mode'] == 'laden_van_net']
+            result.next_charge_opportunity_start = next(
+                (w['start'] for w in result.planned_grid_charge_windows), None)
+        cutoff = datetime.fromisoformat(windows[-1]['end'])
         result.planned_battery_mode_windows = _serialize_mode_windows(windows)
         # Exceptional windows are already ordered by instant; ISO wall-clock
         # strings are not chronological through the repeated autumn hour.
@@ -1608,6 +1679,8 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
         if schedule[-1]['mode'] != 'accu_uit':
             schedule.append({'at': cutoff.isoformat(), 'mode': 'accu_uit'})
         result.planned_battery_mode_schedule = schedule
+        if combined is not None:
+            result.battery_strategy = schedule[0]['mode']
         if any(w.get('dynamic_reserve') and instant(w['start']) <= instant(now) < instant(w['end'])
                for w in windows):
             result.battery_strategy = 'ontladen'
@@ -6403,6 +6476,10 @@ def _serialize_mode_windows(windows: list[dict[str, str | datetime | float]]) ->
             serialized_window["price"] = round(price, 6)
         if window.get("standby"):
             serialized_window["standby"] = True
+        if window.get("reserve_followup"):
+            serialized_window["reserve_followup"] = True
+            if window.get("reserve_followup_date"):
+                serialized_window["reserve_followup_date"] = window["reserve_followup_date"]
         if window.get("dynamic_reserve"):
             serialized_window["dynamic_reserve"] = True
             if "reserve_price_threshold" in window:

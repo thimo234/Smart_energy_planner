@@ -416,6 +416,230 @@ def dynamic_reserve_windows(slots, baseline, *, import_tariffs, now, initial, re
     return windows
 
 
+def reserve_night_start(night):
+    """The overnight tariff band can start on the evening before midnight."""
+    return instant((night - timedelta(days=1)).replace(hour=22))
+
+
+def reserve_followup_in_cycle(window, night):
+    """Match the delivery date, with mode-specific bounds for older plans."""
+    if not window.get('reserve_followup'):
+        return False
+    cycle_date = window.get('reserve_followup_date')
+    if cycle_date is not None and cycle_date != night.date().isoformat():
+        return False
+    start = instant(window['start'])
+    if window['mode'] == GRID:
+        return reserve_night_start(night) <= start < instant(night.replace(hour=7))
+    return window['mode'] == HOME and instant(night) <= start < instant(night + timedelta(days=1))
+
+
+def reserve_followup_windows(slots, baseline, peak, *, now, night, initial, reserve,
+                             capacity, max_charge, max_discharge, minimum_profit, timing,
+                             previous=(), grid_cost=None):
+    """Size a full night fill after the peak and rank known household blocks."""
+    tick = instant(now)
+    midnight = instant(night)
+    night_start = reserve_night_start(night)
+    night_end = instant(night.replace(hour=7))
+    followup_end = instant(night + timedelta(days=1))
+    carried = [w for w in previous if reserve_followup_in_cycle(w, night)
+               and instant(w['end']) > tick]
+    if not (0 <= initial <= capacity and 0 < reserve < capacity
+            and min(max_charge, max_discharge) > 0 and minimum_profit >= 0):
+        return None
+    if peak:
+        if tick >= midnight or not any(w.get('dynamic_reserve') for w in peak):
+            return None
+        prefix = [w for w in peak if w['mode'] == HOME]
+    elif carried and tick < followup_end:
+        prefix = []
+    else:
+        return None
+    prior_grid = next((w for w in carried if w['mode'] == GRID), None)
+    prior_home = next((w for w in carried if w['mode'] == HOME), None)
+    compare_baseline = bool(peak)
+    if not peak:
+        if prior_home is None:
+            return None
+        # A carry must not replace another published command or a new
+        # executable charge/export. The ordinary planner can regenerate a
+        # different, as yet unpublished, HOME alternative for this same fill.
+        if any(w['mode'] != IDLE and instant(w['end']) > tick and w not in carried for w in previous):
+            return None
+        prior_by_mode = {GRID: prior_grid, HOME: prior_home}
+        alternative_home_end = None
+        alternative_refill = False
+        for w in baseline:
+            if w['mode'] == IDLE:
+                continue
+            old = prior_by_mode.pop(w['mode'], None)
+            start, end = instant(w['start']), instant(w['end'])
+            if w.get('standby'):
+                return None
+            if old is None:
+                # With a full battery, a new fill after the alternative HOME
+                # depends on that discharge. Compare the entire alternative;
+                # do not drop a published or independently executable fill.
+                if (w['mode'] != GRID or prior_grid is not None or alternative_refill
+                        or initial < capacity - EPSILON or alternative_home_end is None
+                        or not (alternative_home_end <= start < end <= followup_end)):
+                    return None
+                alternative_refill = True
+                continue
+            if max(tick, start) != max(tick, instant(old['start'])):
+                if (w['mode'] != HOME or start <= tick or instant(old['start']) <= tick
+                        or not (midnight <= start < end <= followup_end)):
+                    return None
+                alternative_home_end = end
+                compare_baseline = True
+
+    def command(start, end, mode, price):
+        return {'start': start.astimezone(now.tzinfo).isoformat(),
+                'end': end.astimezone(now.tzinfo).isoformat(), 'mode': mode, 'price': price,
+                'usable_hours': (end-start).total_seconds()/3600,
+                **({'reserve_followup': True, 'reserve_followup_date': night.date().isoformat()}
+                   if mode != IDLE else {})}
+
+    def with_idle(commands):
+        result, cursor = [], tick
+        for w in commands:
+            start = instant(w['start'])
+            if cursor < start:
+                result.append(command(cursor, start, IDLE, 0.))
+            result.append(w)
+            cursor = instant(w['end'])
+        return result
+
+    def band(start, end):
+        return [(max(start, instant(s['start'])), min(end, instant(s['end'])), s)
+                for s in slots if s.get('price_known', True) and isfinite(s['import_price'])
+                and instant(s['start']) < end and start < instant(s['end'])]
+
+    settings = dict(now=now, initial=initial, capacity=capacity, max_charge=max_charge,
+                    max_discharge=max_discharge, allow_export=False)
+    peak_score = evaluate_battery_plan(slots, prefix, **settings)
+    peak_cloud = evaluate_battery_plan(slots, prefix, **settings, solar_factor=.75)
+    if peak_score is None or peak_cloud is None:
+        return None
+    if compare_baseline:
+        baseline_settings = {**settings, 'bounded_grid_fill': True, 'discharge_floor': reserve}
+        before = evaluate_battery_plan(slots, baseline, **baseline_settings)
+        before_cloud = evaluate_battery_plan(slots, baseline, **baseline_settings, solar_factor=.75)
+        if before is None or before_cloud is None:
+            return None
+    else:
+        before, before_cloud = peak_score, peak_cloud
+
+    need = capacity - peak_score.end
+    fills = []
+    historical_basis = grid_cost if not peak and initial > EPSILON else None
+    # Once the fill has ended, don't start another on the strength of the old
+    # exception. Revalidate only its remaining household block against live SOC.
+    if not peak and (prior_grid is None or need <= EPSILON):
+        fills.append((None, tick, 0., grid_cost or 0., initial))
+    elif need > EPSILON and tick < night_end:
+        earliest = max(night_start, tick, timing[1])
+        if prefix:
+            earliest = max(earliest, instant(prefix[-1]['end']) + MIN_BATTERY_PAUSE)
+        continuing = (not peak and timing[0] and timing[0][0] == 'charge'
+                      and instant(prior_grid['start']) <= tick < instant(prior_grid['end']))
+        if continuing:
+            earliest = tick
+        charge_time = timedelta(hours=need/max_charge)
+        elapsed = tick - timing[0][1] if continuing else timedelta()
+        rows = band(earliest, night_end)
+        if charge_time + elapsed >= MIN_BATTERY_BLOCK:
+            for i, (start, _, _) in enumerate(rows):
+                if continuing and start != tick:
+                    break  # Never interrupt an active fill to hunt for a better rate.
+                end = start + charge_time
+                if end > night_end:
+                    break
+                cursor, cost, rate = start, 0., float('-inf')
+                for begin, until, row in rows[i:]:
+                    if begin != cursor:
+                        break
+                    cursor = min(end, until)
+                    tariff = row['import_price']
+                    cost += (cursor-begin).total_seconds()/3600 * max_charge * tariff
+                    rate = max(rate, tariff)
+                    if cursor == end:
+                        grid = command(start, end, GRID, cost/need)
+                        # The outlet must pay for existing stock as well as
+                        # the most expensive remaining purchase quarter.
+                        basis = max(rate, historical_basis) if historical_basis is not None else rate
+                        fills.append((grid, end, cost, basis, capacity))
+                        break
+
+    rows = band(max(tick, midnight), followup_end)
+    best = None
+    best_rank = (True, float('inf'))
+    for grid, fill_end, cost, rate, stock in fills:
+        if peak and stock < capacity-EPSILON:
+            continue
+        start_from = fill_end + MIN_BATTERY_PAUSE if grid else tick
+        stop_at = followup_end
+        if not peak and grid is None:
+            start_from = max(start_from, instant(prior_home['start']))
+            stop_at = min(stop_at, instant(prior_home['end']))
+        for i, (start, row_end, _) in enumerate(rows):
+            if row_end <= start_from:
+                continue
+            start = max(start, start_from)
+            remaining = max(0., stock-reserve)
+            cursor, avoided, lowest_tariff = start, 0., float('inf')
+            for begin, end, row in rows[i:]:
+                begin, end = max(begin, start), min(end, stop_at)
+                if end <= begin or begin != cursor or remaining <= 1e-9:
+                    break
+                tariff = row['import_price']
+                load = min(max_discharge, max(0., -row['net_solar_kwh']/row['hours']))
+                if tariff <= 0 or tariff + 1e-9 < rate + minimum_profit or load <= 0:
+                    break
+                # Bound by forecast coverage before converting energy to time.
+                hours = (end-begin).total_seconds()/3600
+                cursor = end if hours * load <= remaining else begin + timedelta(hours=remaining/load)
+                drawn = (cursor-begin).total_seconds()/3600 * load
+                if drawn <= 0.:
+                    break
+                remaining -= drawn
+                lowest_tariff = min(lowest_tariff, tariff)
+                avoided += drawn * tariff
+                if cursor < end or cursor == stop_at:
+                    break
+            if cursor <= start or avoided <= cost + EPSILON:
+                continue
+            home = command(start, cursor, HOME, lowest_tariff)
+            suffix = [*([grid] if grid else []), home]
+            commands = [*prefix, *suffix]
+            candidate = with_idle(commands)
+            checked = enforce_battery_block_timing(candidate, now=now, context=timing,
+                                                  completing_grid_fill=grid is not None)
+            if [w for w in checked if w['mode'] != IDLE] != commands:
+                continue
+            # Score the refill as a separate leg so it cannot borrow the peak's
+            # savings to justify an unprofitable purchase. Do not book any value
+            # for charge left at the ordinary reserve tomorrow.
+            scores = []
+            for factor, peak_only, comparator in ((1., peak_score, before), (.75, peak_cloud, before_cloud)):
+                score = evaluate_battery_plan(slots, suffix, **{**settings, 'initial': peak_only.end},
+                                              discharge_floor=reserve, solar_factor=factor,
+                                              bounded_grid_fill=True)
+                if (score is None or (grid and not score.completed_grid_fill) or score.cost >= -EPSILON
+                        or peak_only.cost + score.cost >= comparator.cost - EPSILON):
+                    break
+                scores.append((score.end, peak_only.cost + score.cost))
+            if len(scores) == 2:
+                # Prefer reaching the reserve in both forecasts. Rank savings
+                # only among plans with the same target-completion status.
+                rank = (any(end > reserve + EPSILON for end, _ in scores),
+                        max(cost for _, cost in scores))
+                if rank < best_rank:
+                    best, best_rank = candidate, rank
+    return best
+
+
 def evaluate_battery_plan(slots, windows, *, now, initial, capacity, max_charge,
                           max_discharge, solar_factor=1., solar_factors=None,
                           allow_export=True, discharge_floor=0., fallback_reserve=None,

@@ -768,11 +768,33 @@ gedeeltelijke laadfase of een herlading boven de geldende ondergrens toestonden.
   reserveblok opnieuw aan de actuele drempel.
   De uitzondering onderbreekt geen lopende laadopdracht, vervangt geen
   terugleveropdracht en loopt nooit door na middernacht zonder een nieuwe dagtoets.
-  Een geplande gedeeltelijke netlaadcyclus die pas na middernacht begint,
-  blokkeert de piek van vandaag niet bij voorbaat. Kies de piek in plaats van
-  dat laad-/ontlaadpaar alleen als die over dezelfde bekende tarieven meer
-  bespaart bij normale én lagere zonneopbrengst. Voeg geen derde uitvoerbare
-  cyclus toe en herbereken de vooruitblik vanaf de nieuwe plangrens.
+  Een ongebruikte nachtlaadmogelijkheid mag de piek van vandaag niet bij
+  voorbaat blokkeren. Reken in de automatische modus drie opties door: het
+  bestaande plan, alleen de reservepiek, en reservepiek gevolgd door netladen
+  tot 100% in de nacht en ontladen voor eigen verbruik tot de gewone reserve
+  in dure kwartieren van de volgende dag. Gebruik voor het nachtvenster
+  22:00–07:00 en alleen bekende, aaneengesloten tarieven. Een piek na 22:00
+  kan nog vóór middernacht en vóór een latere nachtlaadbeurt vallen; laat
+  een eerder laadblok niet voor die piek onderbreken. Baseer de laadduur
+  op de forecast-SOC ná de piek en bij herberekening op gemeten SOC.
+  Publiceer de combinatie alleen als de aanvulling vol én afzonderlijk
+  rendabel is en het geheel meer bespaart dan het bestaande plan, bij normale
+  én lagere zonneopbrengst. Bij herberekening vervangt het vervolg alleen
+  laad- en ontlaadblokken van dezelfde cyclus, geen andere uitvoerbare opdrachten.
+  Bewaar de leveringsdatum van het vervolg ook als het laden vóór middernacht
+  klaar is. Vergelijk een nieuw berekend ontlaadblok op die dag, inclusief een
+  eventuele daarvan afhankelijke netlading, met het eerder gepubliceerde
+  vervolg onder beide zonneprognoses voordat het tijdstip wijzigt.
+  Toets bij voortzetting van het laden ook de bekende inkoopprijs van de
+  aanwezige voorraad. Ontlaad voor de voorspelde netto huisvraag, begrensd door
+  het ontlaadvermogen en de gewone reserve, binnen aaneengesloten rendabele
+  kwartieren van de hele lokale leveringsdag (ook na 22:00). Het vervolg geeft
+  voorrang aan een rendabel blok dat de gewone reserve bij beide
+  zonneprognoses bereikt, boven een korter blok dat erboven stopt.
+  Het vervolg geeft geen nieuwe reservevrijgave na middernacht.
+  Als alleen de piek rendabel is, mag een ongebruikte
+  gedeeltelijke netlaadcyclus vervallen. Voeg geen derde uitvoerbare cyclus
+  toe en herbereken de vooruitblik vanaf de nieuwe plangrens.
 
 - De normale minimum-SOC is de absolute veilige ondergrens. In de aangeleverde
   voorbeelden is dit **20%** bij een accu van **10 kWh**. Dit zijn voorbeeldwaarden,

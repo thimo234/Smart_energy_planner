@@ -156,6 +156,342 @@ class ReservePriceGateTest(unittest.TestCase):
         self.assertTrue(any(w.get('dynamic_reserve') for w in result.planned_battery_mode_windows))
         self.assertFalse(any(w['mode'] == 'laden_van_net' for w in result.planned_battery_mode_windows))
 
+    def test_expensive_day_can_publish_full_night_refill_and_reserved_discharge(self):
+        from test_battery_energy_accounting import coordinator, energy_trace
+
+        c = coordinator()
+        now = self.now.replace(hour=16, minute=15)
+        peak = now.replace(minute=45)
+        night = (now + timedelta(days=1)).replace(hour=3, minute=0)
+        discharge = night.replace(hour=17)
+        end = discharge + timedelta(hours=2)
+        step = timedelta(minutes=15)
+
+        def scenario(charge_price, cheap_slots=16, cheap_start=night, known_until=end):
+            rows = []
+            demand = []
+            for i in range((end-now)//step):
+                t = now + i*step
+                times = dict(start=t.isoformat(), end=(t+step).isoformat())
+                price = (.99 if t == peak-step else 1.012 if t == peak else
+                         charge_price if cheap_start <= t < cheap_start+cheap_slots*step else
+                         .551 if discharge <= t else .48)
+                rows.append(dict(times, price=price, price_known=t < known_until))
+                demand.append(dict(times, estimated_kwh=.75 if peak-step <= t < peak+step
+                                   or discharge <= t else 0.))
+            return dict(upcoming_energy_price_windows=rows, estimated_hourly_home_demand=demand,
+                        estimated_hourly_solar_forecast=[])
+
+        data = scenario(.20)
+
+        def replay(at, soc, data=data):
+            from test_battery_energy_accounting import replay_full_plan
+
+            return replay_full_plan(timestamp=at.isoformat(), fixture_data=data, soc=soc,
+                                    discharging=True, reserve=60, profit=.10, tax_deduction=2.,
+                                    isolated_cycles=True, instance=c)
+
+        c._exceptional_reserve_day = now.date()
+        _, slots, result = replay(now, 60)
+        windows = result.planned_battery_mode_windows
+        self.assertTrue(any(w.get('dynamic_reserve') and w['start'] <= peak.isoformat() < w['end']
+                            for w in windows))
+        grid = next(w for w in windows if w['mode'] == 'laden_van_net')
+        self.assertEqual(result.planned_grid_charge_windows[0]['start'], grid['start'])
+        self.assertEqual(result.next_charge_opportunity_start, grid['start'])
+        self.assertAlmostEqual(result.grid_charge_needed_until_sunset_kwh, 5.5, places=2)
+        trace = energy_trace(now, slots, windows, initial=6.)
+        self.assertAlmostEqual(max(e for _, e, _ in trace), 10., places=2)
+        self.assertAlmostEqual(trace[-1][1], 6., places=2)
+        self.assertGreaterEqual(min(e for _, e, _ in trace), 2.)
+        self.assertFalse(any('naar_net' in w['mode'] for w in windows))
+        self.assertEqual(result.planned_battery_mode_schedule[-1]['mode'], 'accu_uit')
+
+        _, _, refreshed = replay(peak + timedelta(minutes=5), 52)
+        self.assertTrue(any(w.get('dynamic_reserve') for w in refreshed.planned_battery_mode_windows),
+                        (refreshed.battery_planner_engine_reason, refreshed.planned_battery_mode_windows,
+                         c._battery_block_timing, c._has_grid_fill_latch()))
+        _, _, before_midnight = replay(peak + timedelta(minutes=45), 45)
+        self.assertTrue(any(w.get('reserve_followup') and w['mode'] == 'laden_van_net'
+                            for w in before_midnight.planned_battery_mode_windows))
+        c._exceptional_reserve_day = None  # The old exception no longer applies after midnight.
+        _, _, overnight = replay(night.replace(hour=0, minute=10), 45)
+        self.assertTrue(any(w.get('reserve_followup') and w['mode'] == 'laden_van_net'
+                            for w in overnight.planned_battery_mode_windows))
+        _, _, charging = replay(night + timedelta(minutes=45), 65)
+        self.assertEqual(charging.battery_strategy, 'laden_van_net')
+        self.assertTrue(any(w.get('reserve_followup') and w['mode'] == 'laden_van_net'
+                            for w in charging.planned_battery_mode_windows))
+        _, _, after_charge = replay(night.replace(hour=8), 100)
+        self.assertTrue(any(w.get('reserve_followup') and w['mode'] == 'ontladen'
+                            for w in after_charge.planned_battery_mode_windows))
+        _, _, after_discharge = replay(discharge + timedelta(hours=1, minutes=20), 60)
+        self.assertFalse(any(w.get('reserve_followup') for w in after_discharge.planned_battery_mode_windows))
+
+        c = coordinator()
+        c._exceptional_reserve_day = now.date()
+        early_night = now.replace(hour=22, minute=45)
+        early_data = scenario(.20, cheap_start=early_night)
+        _, _, early = replay(now, 60, early_data)
+        self.assertEqual(early.planned_grid_charge_windows[0]['start'], early_night.isoformat())
+        _, _, across_midnight = replay(night.replace(hour=0, minute=5), 85, early_data)
+        self.assertTrue(any(w.get('reserve_followup') and w['mode'] == 'laden_van_net'
+                            for w in across_midnight.planned_battery_mode_windows))
+
+        c = coordinator()
+        c._exceptional_reserve_day = now.date()
+        _, _, unknown = replay(now, 60, scenario(.20, cheap_start=early_night, known_until=night.replace(hour=0)))
+        self.assertTrue(any(w.get('dynamic_reserve') for w in unknown.planned_battery_mode_windows))
+        self.assertFalse(any(w.get('reserve_followup') for w in unknown.planned_battery_mode_windows))
+
+        for charge_price, cheap_slots in ((.389, 2), (.10, 0), (.52, 16)):
+            with self.subTest(charge_price=charge_price, cheap_slots=cheap_slots):
+                c = coordinator()
+                c._exceptional_reserve_day = now.date()
+                _, _, rejected = replay(now, 60, scenario(charge_price, cheap_slots))
+                self.assertTrue(any(w.get('dynamic_reserve') for w in rejected.planned_battery_mode_windows))
+                self.assertFalse(any(w.get('reserve_followup') for w in rejected.planned_battery_mode_windows))
+
+    def test_followup_prefers_reaching_reserve_over_higher_savings_from_partial_discharge(self):
+        from custom_components.smart_energy_planner.battery_optimizer import (
+            evaluate_battery_plan, reserve_followup_windows,
+        )
+
+        now = self.now.replace(hour=16, minute=45)
+        night = (now + timedelta(days=1)).replace(hour=0, minute=0)
+        fill, full, partial = (night + timedelta(hours=h) for h in (3, 17, 21))
+        step = timedelta(minutes=15)
+
+        def slot(start, price, load=0.):
+            return dict(start=start, end=start+step, hours=.25, import_price=price,
+                        export_price=0., solar_kwh=0., demand_kwh=load, net_solar_kwh=-load)
+
+        peak = [dict(start=now, end=now+2*step, mode='ontladen', dynamic_reserve=True)]
+        settings = dict(now=now, initial=6., reserve=6., capacity=10., max_charge=3.,
+                        max_discharge=3., minimum_profit=.10, timing=(None, now))
+        partial_slots = [slot(partial+i*step, 2., .75) for i in range(2)]
+        full_slots = [slot(full+i*step, .55, .75) for i in range(6)]
+        start = [slot(now, 1.012, .75), slot(now+step, .99, .75),
+                 *[slot(fill+i*step, .20) for i in range(8)]]
+        for outlets, expected_start, expected_end in (
+                (partial_slots, partial, 8.5), (full_slots + partial_slots, full, 6.)):
+            with self.subTest(expected_end=expected_end):
+                slots = start + outlets
+                plan = reserve_followup_windows(slots, [], peak, night=night, **settings)
+                self.assertIsNotNone(plan)
+                home = next(w for w in plan if w['mode'] == 'ontladen' and w.get('reserve_followup'))
+                self.assertEqual(home['start'], expected_start.isoformat())
+                suffix = [w for w in plan if w.get('reserve_followup')]
+                for factor in (1., .75):
+                    score = evaluate_battery_plan(slots, suffix, now=now, initial=4.5,
+                                                  capacity=10., max_charge=3., max_discharge=3.,
+                                                  discharge_floor=6., bounded_grid_fill=True,
+                                                  allow_export=False, solar_factor=factor)
+                    self.assertTrue(score.completed_grid_fill)
+                    self.assertAlmostEqual(score.end, expected_end)
+                    self.assertLess(score.cost, 0.)
+
+    def reserve_followup_scenario(self, *, peak_hour=16, early_fill=False, late_home=False,
+                                  exceptional=True, publish_earlier_fill=False):
+        from test_battery_energy_accounting import coordinator, replay_full_plan
+
+        now = self.now.replace(hour=peak_hour, minute=15)
+        peak = now.replace(minute=30)
+        day = (now + timedelta(days=1)).replace(hour=0, minute=0)
+        fill = now.replace(hour=22, minute=0) if early_fill else day.replace(hour=3)
+        home = day.replace(hour=22 if late_home else 17)
+        step = timedelta(minutes=15)
+        end = home + timedelta(hours=2)
+        prices, demand = [], []
+        start = fill-timedelta(minutes=15) if publish_earlier_fill else now
+        for i in range((end-start)//step):
+            at = start + i*step
+            times = dict(start=at.isoformat(), end=(at+step).isoformat())
+            peak_load = peak <= at < peak+2*step
+            evening = day.replace(hour=17) <= at < day.replace(hour=19)
+            if peak_load:
+                price = .99 if at == peak else 1.012
+            elif publish_earlier_fill and fill <= at < peak:
+                price = -1.
+            elif fill <= at < fill+16*step:
+                price = .20
+            elif at >= home:
+                price = 1.50 if late_home else .551
+            else:
+                price = .551 if evening else .48
+            prices.append(dict(times, price=price, price_known=True))
+            demand.append(dict(times, estimated_kwh=.75 if peak_load or evening or at >= home else 0.))
+        data = dict(upcoming_energy_price_windows=prices, estimated_hourly_home_demand=demand,
+                    estimated_hourly_solar_forecast=[])
+        c = coordinator()
+        if exceptional and not publish_earlier_fill:
+            c._exceptional_reserve_day = now.date()
+
+        def replay(at, soc):
+            if publish_earlier_fill and at >= now:
+                c._exceptional_reserve_day = now.date()
+            return replay_full_plan(timestamp=at.isoformat(), fixture_data=data, soc=soc,
+                                    discharging=True, reserve=60, profit=.10, tax_deduction=2.,
+                                    isolated_cycles=True, instance=c)
+
+        return now, peak, day, fill, home, replay
+
+    def assert_followup_home(self, result, home):
+        self.assertEqual([(w['start'], w['end']) for w in result.planned_battery_mode_windows
+                          if w.get('reserve_followup') and w['mode'] == 'ontladen'],
+                         [(home.isoformat(), (home+timedelta(minutes=80)).isoformat())],
+                         result.planned_battery_mode_windows)
+        self.assertEqual({w.get('reserve_followup_date') for w in result.planned_battery_mode_windows
+                          if w.get('reserve_followup')}, {home.date().isoformat()})
+
+    def test_completed_evening_fill_keeps_pending_home_before_and_after_midnight(self):
+        now, _, day, fill, home, replay = self.reserve_followup_scenario(early_fill=True)
+        _, _, initial = replay(now, 60)
+        self.assertEqual([(w['start'], w['end']) for w in initial.planned_battery_mode_windows
+                          if w.get('reserve_followup') and w['mode'] == 'laden_van_net'],
+                         [(fill.isoformat(), (fill+timedelta(minutes=110)).isoformat())])
+        self.assert_followup_home(initial, home)
+        replay(fill-timedelta(minutes=5), 45)
+        replay(fill+timedelta(minutes=105), 97.5)
+        for at in (day-timedelta(minutes=5), day+timedelta(minutes=5)):
+            with self.subTest(at=at):
+                _, _, refreshed = replay(at, 100)
+                self.assert_followup_home(refreshed, home)
+                self.assertFalse(any(w['mode'] == 'laden_van_net'
+                                     for w in refreshed.planned_battery_mode_windows))
+
+    def test_peak_after_22_can_precede_later_full_refill(self):
+        from custom_components.smart_energy_planner.battery_optimizer import evaluate_battery_plan
+        from test_battery_energy_accounting import energy_trace
+
+        now, peak, _, fill, home, replay = self.reserve_followup_scenario(peak_hour=22)
+        _, slots, result = replay(now, 60)
+        windows = result.planned_battery_mode_windows
+        self.assertEqual([(w['start'], w['end']) for w in windows if w.get('dynamic_reserve')],
+                         [(peak.isoformat(), (peak+timedelta(minutes=30)).isoformat())])
+        self.assertEqual([(w['start'], w['end']) for w in windows
+                          if w.get('reserve_followup') and w['mode'] == 'laden_van_net'],
+                         [(fill.isoformat(), (fill+timedelta(minutes=110)).isoformat())])
+        self.assert_followup_home(result, home)
+        trace = energy_trace(now, slots, windows, initial=6.)
+        self.assertAlmostEqual(min(e for _, e, _ in trace), 4.5)
+        self.assertAlmostEqual(max(e for _, e, _ in trace), 10.)
+        self.assertAlmostEqual(trace[-1][1], 6.)
+        _, _, _, _, _, replay_baseline = self.reserve_followup_scenario(peak_hour=22, exceptional=False)
+        _, _, baseline = replay_baseline(now, 60)
+        for solar in (1., .75):
+            settings = dict(now=now, capacity=10., max_charge=3., max_discharge=3., solar_factor=solar)
+            peak_only = [w for w in windows if w.get('dynamic_reserve')]
+            suffix = [w for w in windows if w.get('reserve_followup')]
+            before = evaluate_battery_plan(slots, baseline.planned_battery_mode_windows, initial=6.,
+                                           discharge_floor=6., bounded_grid_fill=True, **settings)
+            peak_score = evaluate_battery_plan(slots, peak_only, initial=6., **settings)
+            fill_score = evaluate_battery_plan(slots, suffix, initial=peak_score.end,
+                                               discharge_floor=6., bounded_grid_fill=True, **settings)
+            self.assertAlmostEqual(before.cost, -1.404)
+            self.assertAlmostEqual(fill_score.cost, -1.104)
+            self.assertAlmostEqual(peak_score.cost + fill_score.cost, -2.6055)
+
+    def test_late_peak_does_not_interrupt_published_earlier_grid_fill(self):
+        now, _, _, fill, _, replay = self.reserve_followup_scenario(
+            peak_hour=22, early_fill=True, publish_earlier_fill=True)
+        _, _, baseline = replay(fill-timedelta(minutes=5), 60)
+        first_fill = next(w for w in baseline.planned_battery_mode_windows if w['mode'] == 'laden_van_net')
+        self.assertEqual(first_fill['start'], fill.isoformat())
+        self.assertGreater(first_fill['end'], now.isoformat())
+        _, _, refreshed = replay(now, 67.5)
+        self.assertEqual(refreshed.battery_strategy, 'laden_van_net')
+        self.assertFalse(any(w.get('dynamic_reserve') for w in refreshed.planned_battery_mode_windows))
+
+    def test_better_carried_home_survives_regenerated_earlier_home(self):
+        now, _, day, fill, home, replay = self.reserve_followup_scenario(late_home=True)
+        _, _, initial = replay(now, 60)
+        self.assert_followup_home(initial, home)
+        _, _, overnight = replay(day+timedelta(minutes=10), 45)
+        self.assert_followup_home(overnight, home)
+        self.assertEqual([w['start'] for w in overnight.planned_battery_mode_windows
+                          if w['mode'] == 'laden_van_net'], [fill.isoformat()])
+        _, _, after_fill = replay(day.replace(hour=8), 100)
+        self.assert_followup_home(after_fill, home)
+        self.assertFalse(any(w['mode'] == 'laden_van_net'
+                             for w in after_fill.planned_battery_mode_windows))
+
+    def replay_carried_followup(self, *, hour=8, minute=0, home_hour=17, soc=100,
+                                cost=.20, load=3., baseline_export=False, restore=False):
+        from test_battery_energy_accounting import PlannerWindow, coordinator, replay_full_plan
+        from custom_components.smart_energy_planner import coordinator as module
+        import json
+
+        night = (self.now + timedelta(days=1)).replace(hour=0)
+        now = night.replace(hour=hour, minute=minute)
+        home = night.replace(hour=home_hour)
+        step = timedelta(minutes=15)
+        end = home + timedelta(hours=2)
+
+        def window(start, finish, mode, price, **fields):
+            return dict(start=start.isoformat(), end=finish.isoformat(), mode=mode, price=price, **fields)
+
+        prices = []
+        demand = []
+        for i in range((end-now)//step):
+            t = now + i*step
+            prices.append(PlannerWindow(t, t+step, .551 if t >= home else .20))
+            demand.append(dict(start=t.isoformat(), end=(t+step).isoformat(),
+                               estimated_kwh=load/4 if t >= home else 0.))
+        c = coordinator()
+        _, slots, result = replay_full_plan(timestamp=now.isoformat(), fixture_data=dict(
+            upcoming_energy_price_windows=[window(w.start, w.end, 'accu_uit', w.price, price_known=True)
+                                           for w in prices],
+            estimated_hourly_home_demand=demand, estimated_hourly_solar_forecast=[]),
+            soc=soc, discharging=True, reserve=60, profit=.10, tax_deduction=2., isolated_cycles=True, instance=c)
+        charge = night.replace(hour=3)
+        prior = [window(charge, night.replace(hour=4, minute=15), 'laden_van_net', .20, reserve_followup=True),
+                 window(home, end, 'ontladen', .551, reserve_followup=True)]
+        c._battery_block_timing = dict(windows=prior)
+        if restore:
+            c._battery_block_timing = json.loads(json.dumps(c._battery_block_timing))
+        c._battery_grid_charge_price = cost
+        result.planned_battery_mode_windows = ([window(now, now+2*step, 'ontladen_naar_net', .20)]
+                                               if baseline_export else [])
+        result.planned_battery_mode_schedule = []
+        result.planned_grid_charge_windows = []
+        result.estimated_hourly_home_demand = demand
+        with patch.object(module.dt_util, 'now', return_value=now), patch.object(
+            c, '_build_plan_for_horizon', return_value=result
+        ), patch.object(c, '_estimate_unknown_price_plan', return_value=[]):
+            result = c._build_plan(planner_kind='battery', battery_soc_percent=soc,
+                                   all_windows=prices, export_windows=prices, all_export_windows=prices,
+                                   battery_switch_windows=prices, all_solar_windows=[])
+        return now, home, slots, result
+
+    def test_carried_followup_does_not_replace_unrelated_export(self):
+        now, _, _, result = self.replay_carried_followup(baseline_export=True)
+        self.assertEqual([(w['start'], w['end'], w['mode']) for w in result.planned_battery_mode_windows],
+                         [(now.isoformat(), (now + timedelta(minutes=30)).isoformat(), 'ontladen_naar_net')])
+
+    def test_late_carried_home_keeps_its_delivery_day(self):
+        _, home, _, result = self.replay_carried_followup(home_hour=22, restore=True)
+        self.assertEqual([(w['start'], w['end']) for w in result.planned_battery_mode_windows
+                          if w.get('reserve_followup') and w['mode'] == 'ontladen'],
+                         [(home.isoformat(), (home + timedelta(minutes=80)).isoformat())])
+
+    def test_active_carried_fill_checks_historical_acquisition_price(self):
+        _, _, _, result = self.replay_carried_followup(hour=3, minute=45, soc=90, cost=.60)
+        self.assertFalse(any(w['mode'] == 'laden_van_net' for w in result.planned_battery_mode_windows))
+        _, _, _, profitable = self.replay_carried_followup(hour=3, minute=45, soc=90, cost=.20)
+        self.assertEqual(profitable.battery_strategy, 'laden_van_net')
+
+    def test_carried_home_integrates_actual_demand_to_reserve(self):
+        from test_battery_energy_accounting import energy_trace
+
+        now, home, slots, result = self.replay_carried_followup(load=2.)
+        self.assertEqual([(w['start'], w['end']) for w in result.planned_battery_mode_windows
+                          if w.get('reserve_followup') and w['mode'] == 'ontladen'],
+                         [(home.isoformat(), (home + timedelta(hours=2)).isoformat())])
+        trace = energy_trace(now, slots, result.planned_battery_mode_windows, initial=10.)
+        self.assertAlmostEqual(trace[-1][1], 6.)
+        self.assertGreaterEqual(min(energy for _, energy, _ in trace), 6.)
+
     def test_exact_threshold_and_invalid_reference(self):
         self.assertTrue(reserve_price_gate(.75, .50, 50))
         self.assertFalse(reserve_price_gate(.74999, .50, 50))
