@@ -101,6 +101,7 @@ class DemandIntegrationTest(unittest.TestCase):
             'prices':SimpleNamespace(state='.4',attributes={'raw_today':[
                 dict(start=p.start.isoformat(),end=p.end.isoformat(),value=p.price) for p in prices]})}
         c.hass=SimpleNamespace(data={},states=SimpleNamespace(get=states.get,async_all=lambda:[]))
+        c._start_background_battery_search=Mock()
         c._schedule_source_error_retry=Mock()
         c._cancel_source_error_retry=Mock()
         c._async_persist_runtime_state=AsyncMock()
@@ -134,11 +135,20 @@ class DemandIntegrationTest(unittest.TestCase):
         c.hass = SimpleNamespace(states=SimpleNamespace(get=lambda entity: None, async_all=lambda: []))
         c._schedule_source_error_retry=Mock()
         c._cancel_source_error_retry=Mock()
+        stop = Mock()
+        c._background_battery_job = stop
+        c._background_battery_proposal = ('stale',)
+        c._published_battery_recipe = ('stale',)
         with patch.object(c._async_update_data.__globals__['dt_util'],'now',return_value=fixtures()[0]):
             result = asyncio.run(c._async_update_data())
         self.assertEqual(result.status, 'waiting_for_demand_forecast')
         self.assertFalse(result.planned_battery_mode_windows)
         self.assertTrue(any('forecast_unavailable' in e for e in result.source_errors))
+        self.assertIsNone(result.battery_soc_percent)
+        stop.set.assert_called_once_with()
+
+        self.assertIsNone(c._background_battery_proposal)
+        self.assertIsNone(c._published_battery_recipe)
 
     def test_recorder_refreshes_on_completed_hour_boundary(self):
         now,histories,_,devices=fixtures()

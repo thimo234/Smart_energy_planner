@@ -100,6 +100,22 @@
   één keer het restant tot de oorspronkelijke eindtijd opnieuw toetsen. Behoud
   het alleen als het vanaf nu ononderbroken uitvoerbaar is met actuele tarieven
   en de geldende reserve. Start, verleng of hervat hiermee geen ander blok.
+- De automatische herberekening zoekt op de achtergrond met een budget van
+  60 seconden, gecontroleerd tussen kandidaten. De uitvoering wacht niet op
+  die zoekslag. Het nog niet verstreken deel van de laatst gepubliceerde
+  opdrachten is het uitgangspunt, ook als het bronrecept die
+  opdrachten niet meer kan genereren. Toets de oorspronkelijke eindtijden en
+  modi opnieuw met actuele SOC, vermogen, tarieven, reserve en blokpauzes.
+  Een achtergrondvoorstel mag een geldig restant alleen vervangen als de
+  uitvoerbare opdrachten aantoonbaar voordeel opleveren zonder verslechtering
+  of extra voorraadverbruik in het nominale of het bewolkte scenario.
+  Niet-gepubliceerde prognoseblokken tellen niet mee bij die vergelijking.
+  Zonneladen vereist opnieuw bewijs van rendabiliteit uit de bronvariant;
+  alleen voldoende zonneoverschot is geen bewijs. Een voltooiingsuitzondering
+  voor teruglevering blijft beperkt tot de bestaande regels voor een gebonden
+  cyclus. Bij een timeout mag een al bewezen verbetering alsnog ter actuele
+  herbeoordeling worden voorgesteld; anders blijft het geldige plan staan.
+  Bij ontbrekende SOC of verbruiksprognose vervalt de achtergrondzoekslag.
 
 Dit is de blijvende afsprakenlijst voor werkzaamheden aan de accuplanner.
 De eisen hieronder komen uit het gesprek met de gebruiker. Ze beschrijven het

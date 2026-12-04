@@ -141,6 +141,7 @@ async def _async_setup_planner(hass, entry, shared=None):
         if coordinator.data is None and shared is None:
             raise ConfigEntryNotReady("Planner data is not ready yet")
     except BaseException:
+        coordinator._cancel_background_battery_search()
         await coordinator.async_shutdown()
         raise
 
@@ -259,6 +260,7 @@ async def _async_setup_planner(hass, entry, shared=None):
     )
 
     entry.async_on_unload(coordinator._cancel_source_error_retry)
+    entry.async_on_unload(coordinator._cancel_background_battery_search)
     return coordinator
 
 

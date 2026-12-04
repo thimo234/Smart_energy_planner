@@ -382,6 +382,7 @@ class CoordinatorDouble:
         self.source_entities = set()
         self.async_request_refresh = AsyncMock()
         self._cancel_source_error_retry = Mock()
+        self._cancel_background_battery_search = Mock()
         self.async_shutdown = AsyncMock()
 
     async def async_refresh(self):
@@ -429,6 +430,18 @@ def load_runtime(feedback=None):
 
 
 class RuntimeContractTest(unittest.IsolatedAsyncioTestCase):
+    async def test_failed_first_refresh_stops_background_battery_search(self):
+        runtime, _, _ = load_runtime()
+        planner = entry('battery', 'battery')
+        hass = NS(data={})
+        coordinator = CoordinatorDouble(hass, planner)
+        coordinator.async_refresh = AsyncMock(side_effect=RuntimeError('first refresh failed'))
+        with patch.object(runtime, 'SmartEnergyPlannerCoordinator', return_value=coordinator):
+            with self.assertRaisesRegex(RuntimeError, 'first refresh failed'):
+                await runtime._async_setup_planner(hass, planner)
+        coordinator._cancel_background_battery_search.assert_called_once_with()
+        coordinator.async_shutdown.assert_awaited_once_with()
+
     async def test_saved_approval_is_visible_on_first_refresh_and_buttons_reuse_store(self):
         for household in (False, True):
             with self.subTest(household=household):
@@ -583,12 +596,13 @@ class RuntimeContractTest(unittest.IsolatedAsyncioTestCase):
         home = entry()
         binding = self.module_binding(home)
         failed = NS(async_refresh=AsyncMock(side_effect=ValueError('refresh failed')),
-                    async_shutdown=AsyncMock())
+                    _cancel_background_battery_search=Mock(), async_shutdown=AsyncMock())
         hass = NS(data={})
         with patch.object(runtime, 'SmartEnergyPlannerCoordinator', return_value=failed):
             with self.assertRaisesRegex(ValueError, 'refresh failed'):
                 await runtime._async_setup_planner(hass, binding, object())
         failed.async_shutdown.assert_awaited_once()
+        failed._cancel_background_battery_search.assert_called_once_with()
         self.assertNotIn('a', hass.data.get(DOMAIN, {}))
 
     @staticmethod

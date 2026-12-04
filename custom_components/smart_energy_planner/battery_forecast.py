@@ -291,10 +291,12 @@ def _optional_window_price(
     start: datetime,
     end: datetime,
     windows: list[Any],
+    use_lowest: bool = False,
 ) -> float | None:
     weighted_price = 0.0
     weighted_hours = 0.0
     cursor = start
+    lowest = float('inf')
     for window in sorted(windows, key=lambda w: w.start):
         overlap_hours = _overlap_hours(start, end, window.start, window.end)
         if overlap_hours <= 0:
@@ -302,12 +304,14 @@ def _optional_window_price(
         if not getattr(window, "price_known", True) or max(start, window.start) != cursor:
             return None
         cursor = min(end, window.end)
-        weighted_price += float(window.price) * overlap_hours
+        price = float(window.price)
+        weighted_price += price * overlap_hours
+        lowest = min(lowest, price)
         weighted_hours += overlap_hours
 
     if weighted_hours <= 0 or cursor != end:
         return None
-    return round(weighted_price / weighted_hours, 6)
+    return round(lowest if use_lowest else weighted_price / weighted_hours, 6)
 
 
 def observed_hourly_demand_table(
@@ -911,6 +915,10 @@ def build_energy_balance_slots(
                 "import_price": window.price,
                 "price_known": window.price_known,
                 "export_price": export_price,
+                # The blended export value can hide an unknown or losing
+                # sub-interval. Retained commands need a floor for every instant.
+                "export_price_floor": _optional_window_price(start=max(horizon_start, window.start),
+                    end=window.end, windows=export_price_windows, use_lowest=True),
                 "hours": slot_hours,
                 "solar_kwh": round(solar_kwh, 3),
                 "demand_kwh": round(demand_kwh, 3),
@@ -952,6 +960,8 @@ def build_energy_balance_slots(
                     part["export_price"] = match_window_price(
                         start=left, end=right, windows=export_price_windows, default=slot["import_price"],
                     )
+                    part["export_price_floor"] = _optional_window_price(start=max(horizon_start, left),
+                        end=right, windows=export_price_windows, use_lowest=True)
                 if right <= lead_end:
                     part["solar_transition"] = "lead"
                 elif left >= tail_start:
