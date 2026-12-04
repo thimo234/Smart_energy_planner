@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import date, datetime, timedelta
 from copy import copy
+from dataclasses import replace
 import asyncio
 import logging
 import statistics
@@ -92,6 +93,8 @@ from .const import (
     STORAGE_VERSION,
 )
 from .price_helpers import (
+    complete_daily_import_price, historical_import_price, quarter_hour_state_matches_tariff,
+    reserve_price_gate,
     deduct_export_prices,
     export_price_deduction,
     aggregate_price_windows_to_hourly,
@@ -103,6 +106,7 @@ from .price_helpers import (
 )
 from .price_peaks import STATE_KEY as PRICE_PEAK_STATE_KEY, plan_price_peaks
 from .const import (
+    CONF_BATTERY_RESERVE_DAY_PREMIUM_PERCENT, DEFAULT_BATTERY_RESERVE_DAY_PREMIUM_PERCENT,
     CONF_PRICE_PEAK_MIN_DURATION_MINUTES, DEFAULT_PRICE_PEAK_MIN_DURATION_MINUTES,
     CONF_PRICE_PEAK_MIN_GAP_HOURS, DEFAULT_PRICE_PEAK_MIN_GAP_HOURS,
     CONF_PRICE_PEAK_MIN_PROMINENCE_PERCENT, DEFAULT_PRICE_PEAK_MIN_PROMINENCE_PERCENT,
@@ -113,7 +117,7 @@ from .battery_optimizer import (
     MIN_BATTERY_PAUSE,
     battery_direction, battery_timing_context, command_key, enforce_battery_block_timing,
     evaluate_battery_plan, executable_windows, instant, next_battery_timing_state, night_topup_target,
-    home_discharge_commitment, optimize_battery_plan,
+    dynamic_reserve_windows, home_discharge_commitment, optimize_battery_plan,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -621,6 +625,20 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                         or 1.0
                     )
 
+            self._exceptional_reserve_day = None
+            if planner_kind == PLANNER_KIND_BATTERY and price_state and battery_soc_percent is not None:
+                day_price = complete_daily_import_price(price_state.attributes, now)
+                if day_price is not None:
+                    from_quarter_states = quarter_hour_state_matches_tariff(
+                        price_state.attributes, now, price_state.state,
+                    )
+                    week_price = await self._async_reserve_week_price(
+                        price_sensor, now, from_quarter_states=from_quarter_states,
+                    )
+                    premium = float(self._config.get(CONF_BATTERY_RESERVE_DAY_PREMIUM_PERCENT,
+                                                     DEFAULT_BATTERY_RESERVE_DAY_PREMIUM_PERCENT))
+                    if reserve_price_gate(day_price, week_price, premium):
+                        self._exceptional_reserve_day = now.date()
             result = self._build_plan(
                 external_hourly_demand=external_demand,
                 planner_kind=planner_kind,
@@ -1126,6 +1144,33 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
             await store.async_save(data)
 
 
+    async def _async_reserve_week_price(self, entity_id, now, *, from_quarter_states):
+        end = now.replace(hour=0, minute=0, second=0, microsecond=0, fold=0)
+        start = end - timedelta(days=7)
+
+        def load_price():
+            # Recorder's lower bound is exclusive; samples at midnight belong to the week.
+            recorded = history.get_significant_states(
+                self.hass, start - timedelta(seconds=1), end, [entity_id],
+                include_start_time_state=False,
+                significant_changes_only=False, no_attributes=False,
+            )
+            return historical_import_price(
+                recorded.get(entity_id, ()), now, from_quarter_states=from_quarter_states,
+            )
+
+        async def load():
+            return await get_recorder_instance(self.hass).async_add_executor_job(load_price)
+
+        try:
+            shared = getattr(self, 'shared_sources', None)
+            key = ('reserve_import_price', entity_id, end.date(), from_quarter_states)
+            return (await shared.async_cached(key, load, ttl=900)
+                    if shared else await load())
+        except Exception:
+            _LOGGER.debug('Reserve price history unavailable for %s', entity_id, exc_info=True)
+            return None
+
     async def _async_get_average_daily_usage(self, entity_id: str) -> float:
         """Estimate average daily usage from recorder history of a cumulative kWh sensor."""
         lookback_days = _HISTORY_LOOKBACK_DAYS
@@ -1326,13 +1371,17 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
             self._background_battery_proposal = None
             inputs['background_proposal'] = proposal
             inputs['published_plan'] = getattr(getattr(self, 'data', None), 'planned_battery_mode_windows', ())
+            if any(w.get('dynamic_reserve') for w in inputs['published_plan']):
+                inputs['published_plan'] = ()  # Revalidate against live inputs.
             inputs['incumbent_recipe'] = getattr(self, '_published_battery_recipe', None)
             if proposal is None:
                 inputs['start_background_search'] = self._start_background_battery_search
         if cycle_requested:
             if live:
                 self._cancel_background_battery_search()
-            inputs['cycle_from'] = getattr(getattr(self, 'data', None), 'planned_battery_mode_windows', [])
+            inputs['cycle_from'] = [w for w in getattr(getattr(self, 'data', None),
+                                                       'planned_battery_mode_windows', [])
+                                    if not w.get('dynamic_reserve')]
             inputs['incumbent_recipe'] = getattr(self, '_published_battery_recipe', None)
         self._manual_battery_refresh_pending = False
         now = dt_util.now()
@@ -1404,6 +1453,13 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
         result.planned_battery_mode_schedule = [w for w in result.planned_battery_mode_schedule
                                                if instant(w["at"]) < instant(cutoff)]
         result.planned_battery_mode_schedule.append({"at": cutoff.isoformat(), "mode": "accu_uit"})
+        if (getattr(self, '_exceptional_reserve_day', None) == now.date()
+                and not cycle_requested and not self._has_grid_fill_latch()
+                and not result.source_errors
+                and result.battery_planner_engine_reason not in
+                ('optimizer_error', 'no_valid_plan', 'missing_data', 'publication_mismatch',
+                 'manual_plan_selected')):
+            result = self._apply_exceptional_reserve(result, inputs, now, min(tomorrow, cutoff))
         prior_timing = getattr(self, '_battery_block_timing', {})
         published = home_discharge_commitment(prior_timing, prior_timing.get('windows', ()), now)
         if not prior_timing.get('home_discharge_commitment') and published and instant(published[2]) <= instant(now):
@@ -1480,6 +1536,64 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
             horizon_end=horizon_end,
         )
         result.estimated_hourly_home_demand = demand
+        return result
+
+    def _apply_exceptional_reserve(self, result, inputs, now, cutoff):
+        tick, limit = instant(now), instant(cutoff)
+        if limit <= tick:
+            return result
+        # Compare forecast boundaries by instant, not by the repeated local
+        # wall clock. Leave the published commands in the original time zone.
+        source_prices = inputs['battery_switch_windows'] or inputs['all_windows']
+        prices = sorted((replace(w, start=instant(w.start), end=instant(w.end))
+                         for w in source_prices), key=lambda w: w.start)
+        solar = [replace(w, start=instant(w.start), end=instant(w.end))
+                 for w in inputs['all_solar_windows']]
+        demand = []
+        for row in result.estimated_hourly_home_demand:
+            try:
+                demand.append({**row, 'start': instant(row['start']), 'end': instant(row['end'])})
+            except (KeyError, AttributeError, ValueError):
+                continue
+        slots = build_energy_balance_slots(
+            price_windows=prices, export_price_windows=prices, solar_windows=solar,
+            hourly_demand=demand, horizon_start=tick, demand_safety_margin=0.0,
+        )
+        capacity = result.battery_total_energy_kwh + result.battery_remaining_capacity_kwh
+        minimum = capacity * result.battery_min_soc_percent / 100
+        reserve = max(0., capacity * result.battery_no_charge_min_soc_percent / 100 - minimum)
+        config = self._config
+        baseline = result.planned_battery_mode_windows
+        prior = getattr(self, '_battery_block_timing', {})
+        windows = dynamic_reserve_windows(
+            slots, baseline, import_tariffs=prices, now=now, cutoff=limit, previous=prior.get('windows', ()),
+            initial=result.battery_energy_available_kwh, reserve=reserve, capacity=capacity-minimum,
+            max_charge=float(config.get(CONF_BATTERY_MAX_CHARGE_KW, DEFAULT_BATTERY_MAX_CHARGE_KW)),
+            max_discharge=float(config.get(CONF_BATTERY_MAX_DISCHARGE_KW, DEFAULT_BATTERY_MAX_DISCHARGE_KW)),
+            minimum_profit=result.battery_min_profit_per_kwh, timing=self._battery_block_context(now),
+            grid_cost=getattr(self, '_battery_grid_charge_price', None), exceptional_day=True,
+        )
+        if windows is baseline:
+            return result
+        result.planned_battery_mode_windows = _serialize_mode_windows(windows)
+        # Exceptional windows are already ordered by instant; ISO wall-clock
+        # strings are not chronological through the repeated autumn hour.
+        schedule = [{'at': now.isoformat(), 'mode': 'accu_uit'}]
+        for window in windows:
+            transition = {'at': window['start'], 'mode': window['mode']}
+            if instant(transition['at']) == instant(schedule[-1]['at']):
+                schedule[-1] = transition
+            elif transition['mode'] != schedule[-1]['mode']:
+                schedule.append(transition)
+        if schedule[-1]['mode'] != 'accu_uit':
+            schedule.append({'at': cutoff.isoformat(), 'mode': 'accu_uit'})
+        result.planned_battery_mode_schedule = schedule
+        if any(w.get('dynamic_reserve') and instant(w['start']) <= instant(now) < instant(w['end'])
+               for w in windows):
+            result.battery_strategy = 'ontladen'
+            result.battery_reserved_energy_kwh = 0.
+            result.battery_energy_available_for_discharge_kwh = result.battery_energy_available_kwh
+            result.battery_exportable_energy_kwh = 0.
         return result
 
     def _build_plan_for_horizon(
@@ -6269,6 +6383,10 @@ def _serialize_mode_windows(windows: list[dict[str, str | datetime | float]]) ->
             serialized_window["price"] = round(price, 6)
         if window.get("standby"):
             serialized_window["standby"] = True
+        if window.get("dynamic_reserve"):
+            serialized_window["dynamic_reserve"] = True
+            if "reserve_price_threshold" in window:
+                serialized_window["reserve_price_threshold"] = window["reserve_price_threshold"]
         serialized.append(serialized_window)
     return serialized
 

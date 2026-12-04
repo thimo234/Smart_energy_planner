@@ -4,6 +4,7 @@ from collections import deque
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from math import isfinite
+from statistics import median
 from time import monotonic
 
 SOLAR = 'laden_met_zonne_energie'
@@ -261,6 +262,141 @@ def night_topup_target(slots, now, initial, capacity, max_charge):
                   and instant(now) < instant(s['end']) <= min(instant(night_end), instant(solar[0]['start']))
                   and s.get('price_known', True))
     return (solar[0]['start'], solar[-1]['end'], pv), night
+
+
+def dynamic_reserve_windows(slots, baseline, *, import_tariffs, now, initial, reserve, capacity,
+                            max_charge, max_discharge, minimum_profit, timing,
+                            cutoff, grid_cost=None, previous=(),
+                            exceptional_day=False):
+    """Use measured reserve stock only for exceptional household peaks."""
+    if not (0 < initial <= capacity and reserve > 0 and max_discharge > 0
+            and max_charge > 0 and minimum_profit >= 0):
+        return baseline
+    if not exceptional_day:
+        return baseline
+    # Keep admitted charge/export, standby and already committed discharge
+    # unchanged. Standby is not a forecast transaction and cannot be rescored.
+    active = [w for w in baseline if w['mode'] != IDLE]
+    if any(w['mode'] != HOME or w.get('standby') or instant(w['end']) > instant(cutoff)
+           for w in active):
+        return baseline
+    tick = instant(now)
+    limit = instant(cutoff)
+    price_floor = 0. if grid_cost is None else max(0., grid_cost + minimum_profit)
+    known = [(s, float(s['import_price'])) for s in slots
+             if instant(s['end']) > tick and s.get('price_known', True)
+             and isfinite(float(s['import_price']))]
+    settings = dict(now=now, initial=initial, capacity=capacity, max_charge=max_charge,
+                    max_discharge=max_discharge, allow_export=False)
+    # Forecast boundaries can split one tariff into several balance slots.
+    # Each source tariff contributes exactly once to the price reference.
+    reference_prices = [float(w.price) for w in import_tariffs
+                        if instant(w.end) > tick and w.price_known and isfinite(float(w.price))]
+    threshold = median(reference_prices) + minimum_profit if len(reference_prices) >= 2 else float('inf')
+
+    def eligible(price, reference):
+        return price > 0 and price >= price_floor and price > reference + EPSILON
+
+    def command(start, end, price, mode, reference=threshold):
+        return dict(start=start.astimezone(now.tzinfo).isoformat(),
+                    end=end.astimezone(now.tzinfo).isoformat(), mode=mode,
+                    price=round(price, 6), usable_hours=(end-start).total_seconds()/3600,
+                    **({'dynamic_reserve': True, 'reserve_price_threshold': reference}
+                       if mode == HOME else {}))
+
+    # Only finish our own published block; do not extend it or take over
+    # another cycle. Recheck measured stock and every remaining tariff.
+    running = timing[0]
+    continuation = None
+    if running:
+        if running[0] != 'discharge' or active:
+            return baseline
+        index = next((i for i, w in enumerate(previous) if w['mode'] == HOME
+                      and w.get('dynamic_reserve') and instant(w['start']) <= tick < instant(w['end'])), None)
+        if index is None:
+            return baseline
+        old = previous[index]
+        end = instant(old['end'])
+        for window in previous[index + 1:]:
+            if (window['mode'] != HOME or not window.get('dynamic_reserve')
+                    or instant(window['start']) != end):
+                break
+            end = instant(window['end'])
+
+        overlapping = [(s, price) for s, price in known
+                       if instant(s['start']) < end and instant(s['end']) > tick]
+        covered = tick
+        for s, price in overlapping:
+            if (instant(s['start']) > covered or not eligible(price, threshold)
+                    or s['net_solar_kwh'] >= 0):
+                return baseline
+            covered = max(covered, instant(s['end']))
+        if covered < end or (limit is not None and end > limit):
+            return baseline
+        continuation = command(tick, end, min(price for _, price in overlapping), HOME)
+
+    groups = []
+    for slot, price in known:
+        start, end = max(tick, instant(slot['start'])), instant(slot['end'])
+        if limit is not None:
+            end = min(limit, end)
+        if (start >= end or not eligible(price, threshold)
+                or slot['net_solar_kwh'] >= 0
+                or any(start < instant(w['end']) and end > instant(w['start']) for w in active)):
+            continue
+        if not groups or groups[-1][-1][1] != start:
+            groups.append([])
+        groups[-1].append((start, end, price))
+
+    # Consider contiguous 30-minute blocks first, ranked by their least
+    # expensive quarter. Recheck timing and worst-case physical energy on
+    # every addition; household load can exceed the demand forecast.
+    choices = []
+    for group in groups:
+        for offset, (start, _, _) in enumerate(group):
+            end = start + MIN_BATTERY_BLOCK
+            if end <= group[-1][1]:
+                prices = [price for begin, _, price in group[offset:] if begin < end]
+                choices.append((min(prices), sum(prices) / len(prices), start, end))
+    if not choices and continuation is None:
+        return baseline
+    picked = [continuation, *active] if continuation is not None else list(active)
+    def duration(window):
+        return (instant(window['end']) - instant(window['start'])).total_seconds() / 3600
+    if continuation is not None:
+        if max_discharge * duration(continuation) > initial + 1e-9:
+            return baseline
+        if [w for w in enforce_battery_block_timing(picked, now=now, context=timing)
+                if w['mode'] != IDLE] != picked:
+            return baseline
+    for _, price, start, end in sorted(choices if not running else [], key=lambda x: (-x[0], -x[1], x[2])):
+        if any(start < instant(w['end']) and end > instant(w['start']) for w in picked):
+            continue
+        trial = sorted([*picked, command(start, end, price, HOME)], key=lambda w: instant(w['start']))
+        if max_discharge * sum(duration(w) for w in trial) > initial + 1e-9:
+            continue
+        timed = enforce_battery_block_timing(trial, now=now, context=timing)
+        if [window for window in timed if window['mode'] != IDLE] == trial:
+            picked = trial
+    if picked == active:
+        return baseline
+    cursor, windows = tick, []
+    for window in picked:
+        start = instant(window['start'])
+        if cursor < start:
+            windows.append(command(cursor, start, window.get('price', 0.), IDLE))
+        windows.append(window)
+        cursor = instant(window['end'])
+    # The scheduler consumes transitions, not durations. Always publish the
+    # stop, even if the peak is the last command in the planning horizon.
+    stop = limit
+    if cursor < stop:
+        windows.append(command(cursor, stop, 0., IDLE))
+    before = evaluate_battery_plan(slots, baseline, **settings)
+    after = evaluate_battery_plan(slots, windows, **settings)
+    if before is None or after is None or after.cost >= before.cost - EPSILON:
+        return baseline
+    return windows
 
 
 def evaluate_battery_plan(slots, windows, *, now, initial, capacity, max_charge,

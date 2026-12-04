@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from dataclasses import replace
+from math import fsum, isfinite
 from typing import Any
 
 from .const import (
@@ -11,6 +12,116 @@ from .const import (
     CONF_EXPORT_PRICE_TAX_DEDUCTION, DEFAULT_EXPORT_PRICE_TAX_DEDUCTION,
 )
 from .price_models import PlannerWindow
+
+
+def _local_midnight(now: datetime) -> datetime:
+    return now.replace(hour=0, minute=0, second=0, microsecond=0, fold=0)
+
+
+def _finite_price_mean(weighted, total_weight):
+    try:
+        value = fsum(weighted) / total_weight
+    except (OverflowError, ValueError):
+        return None
+    return value if isfinite(value) else None
+
+
+def complete_daily_import_price(attributes, local_day):
+    """Time-weight a complete tariff day without estimated or current-price tails."""
+    midnight = _local_midnight(local_day)
+    start = midnight.astimezone(UTC)
+    end = (midnight + timedelta(days=1)).astimezone(UTC)
+    # A Recorder update time does not date an untimestamped tariff list.
+    raw = attributes.get('raw_today')
+    if raw:
+        if not isinstance(raw, (tuple, list)):
+            return None
+        try:
+            intervals = []
+            for row in raw:
+                left, right = _parse_datetime(row['start']), _parse_datetime(row['end'])
+                if left is None or right is None or left.tzinfo is None or right.tzinfo is None:
+                    return None
+                intervals.append((left.astimezone(UTC), right.astimezone(UTC), float(row['value'])))
+        except (TypeError, ValueError, OverflowError, KeyError, AttributeError):
+            return None
+        cursor = start
+        weighted = []
+        for left, right, tariff in sorted(intervals):
+            if left != cursor or not left < right <= end or not isfinite(tariff):
+                return None
+            weighted.append(tariff * (right - left).total_seconds())
+            cursor = right
+        return _finite_price_mean(weighted, (end - start).total_seconds()) if cursor == end else None
+
+    return None
+
+
+_QUARTER = timedelta(minutes=15)
+_RECORDER_SETTLING_TIME = timedelta(seconds=10)
+
+
+def quarter_hour_state_matches_tariff(attributes, now, value):
+    """Use quarter-hour Recorder states only on the same basis as raw tariffs."""
+    state_price = _coerce_float(value)
+    if state_price is None or not isfinite(state_price):
+        return False
+    # Caller already validated complete, timestamped coverage for today.
+    tick = now.astimezone(UTC)
+    for row in attributes['raw_today']:
+        start = _parse_datetime(row['start']).astimezone(UTC)
+        end = _parse_datetime(row['end']).astimezone(UTC)
+        if end - start != _QUARTER:
+            return False
+        if start <= tick < end:
+            tariff = _coerce_float(row['value'])
+            if tariff is None or not isfinite(tariff) or abs(tariff - state_price) > 1e-9:
+                return False
+    return True
+
+
+def historical_import_price(states, now, *, from_quarter_states=False):
+    """Use each of the prior seven complete local tariff days from Recorder."""
+    midnight = _local_midnight(now)
+    days = {(midnight - timedelta(days=i)).date(): midnight - timedelta(days=i)
+            for i in range(1, 8)}
+    samples = {}
+    quarters = {}
+    for state in sorted(states, key=lambda state: state.last_updated, reverse=True):
+        day = state.last_updated.astimezone(now.tzinfo).date()
+        if day in days and day not in samples:
+            price = complete_daily_import_price(state.attributes, days[day])
+            if price is not None:
+                hours = ((days[day] + timedelta(days=1)).astimezone(UTC)
+                         - days[day].astimezone(UTC)).total_seconds() / 3600
+                samples[day] = (price, hours)
+            elif from_quarter_states:
+                tick = state.last_updated.astimezone(UTC)
+                start = days[day].astimezone(UTC)
+                boundary = start + ((tick - start) // _QUARTER) * _QUARTER
+                if tick - boundary <= _RECORDER_SETTLING_TIME and boundary not in quarters:
+                    quarters[boundary] = _coerce_float(state.state)
+    for day, local_start in days.items():
+        if day in samples:
+            continue
+        start = local_start.astimezone(UTC)
+        end = (local_start + timedelta(days=1)).astimezone(UTC)
+        count = (end - start) // _QUARTER
+        values = [quarters.get(start + i * _QUARTER) for i in range(count)]
+        if not values or any(value is None or not isfinite(value) for value in values):
+            return None
+        price = _finite_price_mean(values, count)
+        if price is None:
+            return None
+        samples[day] = (price, count / 4)
+    return _finite_price_mean((p * h for p, h in samples.values()), fsum(h for _, h in samples.values()))
+
+
+def reserve_price_gate(today, week, minimum_increase_percent):
+    """A positive, fully known week is required for a relative increase."""
+    return (today is not None and week is not None and isfinite(today) and isfinite(week)
+            and week > 0 and isfinite(minimum_increase_percent) and minimum_increase_percent >= 0
+            and today + 1e-12 >= week * (1 + minimum_increase_percent / 100))
 
 
 def export_price_deduction(config: dict[str, Any]) -> float:
@@ -347,5 +458,5 @@ def _coerce_float(value: Any, default: float | None = None) -> float | None:
         return default
     try:
         return float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default

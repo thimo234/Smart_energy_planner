@@ -751,6 +751,24 @@ gedeeltelijke laadfase of een herlading boven de geldende ondergrens toestonden.
 
 ## 4. Veilige ondergrens en extra reserve
 
+- Zonder uitvoerbare volledige herlading mag de planner op uitzonderlijk dure
+  dagen toch extra reserve inzetten, uitsluitend voor eigen verbruik en nooit
+  onder de ingestelde veilige ondergrens. De gemiddelde afnameprijs van de
+  volledige lokale dag moet minstens de ingestelde stijging (standaard 50%)
+  boven het tijdgewogen gemiddelde van de zeven voorafgaande lokale dagen liggen.
+  Vandaag telt niet mee in de referentie. Als Recorder geen tarieftabellen
+  bewaart, mogen kwartierstanden van dezelfde prijsbron meetellen als de actuele
+  stand overeenkomt met de tarieftabel. Gebruik per kwartier de laatste stand
+  binnen tien seconden van de grens. Bij onvolledige dekking of een
+  niet-positief weekgemiddelde geldt de uitzondering niet.
+- Alleen aaneengesloten bekende tarieven boven de mediaan van de bekende
+  planningstarieven plus minimumwinst komen in aanmerking; de bestaande minimumduur,
+  pauze, actuele energie, kostprijs en vermogenslimieten blijven van toepassing.
+  Toets bij een herberekening ook de resterende kwartieren van een lopend
+  reserveblok opnieuw aan de actuele drempel.
+  De uitzondering vervangt geen uitvoerbare laad- of terugleveropdrachten en
+  loopt nooit door na middernacht zonder een nieuwe dagtoets.
+
 - De normale minimum-SOC is de absolute veilige ondergrens. In de aangeleverde
   voorbeelden is dit **20%** bij een accu van **10 kWh**. Dit zijn voorbeeldwaarden,
   geen universele vaste instellingen.
