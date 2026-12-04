@@ -274,14 +274,23 @@ def dynamic_reserve_windows(slots, baseline, *, import_tariffs, now, initial, re
         return baseline
     if not exceptional_day:
         return baseline
-    # Keep admitted charge/export, standby and already committed discharge
-    # unchanged. Standby is not a forecast transaction and cannot be rescored.
+    # Keep today's charge/export and standby unchanged. A future partial
+    # grid/home pair is an alternative, not a third executable cycle.
     active = [w for w in baseline if w['mode'] != IDLE]
-    if any(w['mode'] != HOME or w.get('standby') or instant(w['end']) > instant(cutoff)
+    limit = instant(cutoff)
+    modes = [w['mode'] for w in active]
+    partial_next_day = (
+        limit is not None and GRID in modes and HOME in modes
+        and all(instant(w['start']) >= limit for w in active)
+        and modes == [GRID] * modes.count(GRID) + [HOME] * modes.count(HOME)
+        and not any(w.get('standby') for w in active)
+    )
+    if partial_next_day:
+        active = []
+    if any(w['mode'] != HOME or w.get('standby') or instant(w['end']) > limit
            for w in active):
         return baseline
     tick = instant(now)
-    limit = instant(cutoff)
     price_floor = 0. if grid_cost is None else max(0., grid_cost + minimum_profit)
     known = [(s, float(s['import_price'])) for s in slots
              if instant(s['end']) > tick and s.get('price_known', True)
@@ -392,10 +401,18 @@ def dynamic_reserve_windows(slots, baseline, *, import_tariffs, now, initial, re
     stop = limit
     if cursor < stop:
         windows.append(command(cursor, stop, 0., IDLE))
-    before = evaluate_battery_plan(slots, baseline, **settings)
+    comparison = dict(bounded_grid_fill=True, discharge_floor=reserve) if partial_next_day else {}
+    before = evaluate_battery_plan(slots, baseline, **settings, **comparison)
     after = evaluate_battery_plan(slots, windows, **settings)
     if before is None or after is None or after.cost >= before.cost - EPSILON:
         return baseline
+    if partial_next_day:
+        if before.completed_grid_fill:
+            return baseline
+        cloudy_before = evaluate_battery_plan(slots, baseline, solar_factor=.75, **settings, **comparison)
+        cloudy_after = evaluate_battery_plan(slots, windows, solar_factor=.75, **settings)
+        if cloudy_before is None or cloudy_after is None or cloudy_after.cost >= cloudy_before.cost - EPSILON:
+            return baseline
     return windows
 
 

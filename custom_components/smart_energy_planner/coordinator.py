@@ -1459,7 +1459,15 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                 and result.battery_planner_engine_reason not in
                 ('optimizer_error', 'no_valid_plan', 'missing_data', 'publication_mismatch',
                  'manual_plan_selected')):
+            baseline = result.planned_battery_mode_windows
             result = self._apply_exceptional_reserve(result, inputs, now, min(tomorrow, cutoff))
+            if result.planned_battery_mode_windows is not baseline:
+                cutoff = datetime.fromisoformat(result.planned_battery_mode_windows[-1]['end'])
+                if any(w['mode'] == 'laden_van_net' for w in baseline):
+                    # The pending partial fill was replaced, not deferred.
+                    self._bounded_grid_window = None
+                    self._bounded_grid_prefill_floor_kwh = None
+                    self._published_battery_recipe = None
         prior_timing = getattr(self, '_battery_block_timing', {})
         published = home_discharge_commitment(prior_timing, prior_timing.get('windows', ()), now)
         if not prior_timing.get('home_discharge_commitment') and published and instant(published[2]) <= instant(now):
@@ -1505,12 +1513,21 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
         for key in ("planned_solar_charge_windows", "planned_grid_charge_windows"):
             setattr(result, key, [w for w in getattr(result, key)
                                   if datetime.fromisoformat(w["end"]) <= cutoff])
+        grid_hours = sum(float(w.get('usable_hours', 0.0)) for w in result.planned_grid_charge_windows)
+        result.grid_charge_needed_until_sunset_kwh = round(
+            grid_hours * float(self._config.get(CONF_BATTERY_MAX_CHARGE_KW, DEFAULT_BATTERY_MAX_CHARGE_KW)), 3)
+        result.battery_charge_hours_needed_until_sunset = round(grid_hours, 3)
+        result.battery_charge_hours_needed_total = round(
+            grid_hours + sum(float(w.get('usable_hours', 0.0)) for w in result.planned_solar_charge_windows), 3)
         for key, value in summarize_battery_cycles(
             full_planned_mode_windows=result.planned_battery_mode_windows,
             energy_balance_slots=slots, now=now,
         ).items():
             if hasattr(result, key):
                 setattr(result, key, value)
+        result.battery_simulated_remaining_kwh_after_discharge = round(max(
+            0.0, result.battery_energy_available_kwh
+            - result.current_relevant_battery_window_expected_demand_kwh), 3)
         if (result.next_charge_opportunity_start is not None
                 and datetime.fromisoformat(result.next_charge_opportunity_start) >= cutoff):
             result.next_charge_opportunity_start = None
@@ -1555,8 +1572,11 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                 demand.append({**row, 'start': instant(row['start']), 'end': instant(row['end'])})
             except (KeyError, AttributeError, ValueError):
                 continue
+        source_exports = inputs.get('all_export_windows') or inputs.get('export_windows') or source_prices
+        exports = sorted((replace(w, start=instant(w.start), end=instant(w.end))
+                          for w in source_exports), key=lambda w: w.start)
         slots = build_energy_balance_slots(
-            price_windows=prices, export_price_windows=prices, solar_windows=solar,
+            price_windows=prices, export_price_windows=exports, solar_windows=solar,
             hourly_demand=demand, horizon_start=tick, demand_safety_margin=0.0,
         )
         capacity = result.battery_total_energy_kwh + result.battery_remaining_capacity_kwh

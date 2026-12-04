@@ -766,8 +766,13 @@ gedeeltelijke laadfase of een herlading boven de geldende ondergrens toestonden.
   pauze, actuele energie, kostprijs en vermogenslimieten blijven van toepassing.
   Toets bij een herberekening ook de resterende kwartieren van een lopend
   reserveblok opnieuw aan de actuele drempel.
-  De uitzondering vervangt geen uitvoerbare laad- of terugleveropdrachten en
-  loopt nooit door na middernacht zonder een nieuwe dagtoets.
+  De uitzondering onderbreekt geen lopende laadopdracht, vervangt geen
+  terugleveropdracht en loopt nooit door na middernacht zonder een nieuwe dagtoets.
+  Een geplande gedeeltelijke netlaadcyclus die pas na middernacht begint,
+  blokkeert de piek van vandaag niet bij voorbaat. Kies de piek in plaats van
+  dat laad-/ontlaadpaar alleen als die over dezelfde bekende tarieven meer
+  bespaart bij normale én lagere zonneopbrengst. Voeg geen derde uitvoerbare
+  cyclus toe en herbereken de vooruitblik vanaf de nieuwe plangrens.
 
 - De normale minimum-SOC is de absolute veilige ondergrens. In de aangeleverde
   voorbeelden is dit **20%** bij een accu van **10 kWh**. Dit zijn voorbeeldwaarden,

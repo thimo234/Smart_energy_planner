@@ -65,6 +65,97 @@ class ReservePriceGateTest(unittest.TestCase):
         self.assertFalse(any(w['mode'] == 'ontladen' for w in replanned.planned_battery_mode_windows))
         self.assertEqual(replanned.battery_strategy, 'accu_uit')
 
+    def test_exceptional_peak_competes_with_the_next_days_partial_grid_cycle(self):
+        from test_battery_energy_accounting import PlannerWindow, coordinator
+        from custom_components.smart_energy_planner import coordinator as module
+
+        now = self.now.replace(hour=14, minute=0)
+        peak = now.replace(hour=16, minute=30)
+        midnight = now.replace(hour=0) + timedelta(days=1)
+        charge = midnight + timedelta(hours=4)
+        discharge = midnight + timedelta(hours=16, minutes=45)
+        end = discharge + timedelta(hours=1, minutes=45)
+        step = timedelta(minutes=15)
+
+        def window(start, finish, mode, price):
+            return dict(start=start.isoformat(), end=finish.isoformat(), mode=mode, price=price)
+
+        baseline = [window(now, charge, 'accu_uit', 0),
+                    window(charge, charge + 2*step, 'laden_van_net', .389),
+                    window(charge + 2*step, discharge, 'accu_uit', 0),
+                    window(discharge, end, 'ontladen', .551)]
+        ticks = [now + i*step for i in range((end-now)//step)]
+        prices = [PlannerWindow(t, t+step, .99 if t == peak else 1.012 if t == peak+step
+                                else .389 if charge <= t < charge+2*step
+                                else .551 if discharge <= t else .48) for t in ticks]
+        demand = [dict(start=t.isoformat(), end=(t+step).isoformat(), estimated_kwh=
+                       .75 if peak <= t < peak+2*step else .30 if discharge <= t else 0.)
+                  for t in ticks]
+        c = coordinator()
+        _, _, result = self.replay(c, now=now, soc=66)
+        result.estimated_hourly_home_demand = demand
+        inputs = {'battery_switch_windows': prices, 'all_solar_windows': []}
+        for change in ('export', 'same_day', 'low_savings', 'missing_price', None):
+            with self.subTest(change=change):
+                plan = [dict(w) for w in baseline]
+                if change == 'export':
+                    plan[-1]['mode'] = 'terugleveren'
+                elif change == 'same_day':
+                    plan[0]['end'] = (peak + timedelta(hours=1)).isoformat()
+                    plan[1]['start'] = plan[0]['end']
+                result.planned_battery_mode_windows = plan
+                result.estimated_hourly_home_demand = [
+                    {**r, 'estimated_kwh': .075} if change == 'low_savings'
+                    and peak.isoformat() <= r['start'] < (peak+2*step).isoformat() else r
+                    for r in demand]
+                scenario = inputs
+                if change == 'missing_price':
+                    scenario = {**inputs, 'battery_switch_windows': [
+                        PlannerWindow(w.start, w.end, w.price, w.start != charge) for w in prices]}
+                result = c._apply_exceptional_reserve(result, scenario, now, midnight)
+                if change:
+                    self.assertIs(result.planned_battery_mode_windows, plan)
+                else:
+                    self.assertEqual([(w['start'], w['end']) for w in result.planned_battery_mode_windows
+                                      if w.get('dynamic_reserve')],
+                                     [(peak.isoformat(), (peak+2*step).isoformat())])
+                    self.assertEqual({w['mode'] for w in result.planned_battery_mode_windows},
+                                     {'accu_uit', 'ontladen'})
+                    self.assertEqual(result.planned_battery_mode_schedule[-1],
+                                     {'at': (peak+2*step).isoformat(), 'mode': 'accu_uit'})
+
+        # Replay the publication path with the observed shape of the admitted
+        # plan. The controlled demand above is not a recorded forecast.
+        _, _, result = self.replay(c, now=now, soc=66)
+        c._exceptional_reserve_day = now.date()
+        result.estimated_hourly_home_demand = demand
+        result.planned_battery_mode_windows = baseline
+        result.planned_grid_charge_windows = [{**baseline[1], 'usable_hours': .5}]
+        result.battery_charge_hours_needed_until_sunset = .5
+        result.battery_charge_hours_needed_total = .5
+        result.grid_charge_needed_until_sunset_kwh = 1.5
+        result.next_charge_opportunity_start = charge.isoformat()
+        c._bounded_grid_window = (charge, charge+2*step)
+        c._bounded_grid_prefill_floor_kwh = 4.
+        c._published_battery_recipe = ('partial_overnight_refill',)
+        with patch.object(module.dt_util, 'now', return_value=now), patch.object(
+            c, '_build_plan_for_horizon', return_value=result
+        ), patch.object(c, '_estimate_unknown_price_plan', return_value=[]) as outlook:
+            result = c._build_plan(planner_kind='battery', battery_soc_percent=66,
+                                   all_windows=prices, export_windows=prices,
+                                   all_export_windows=prices, **inputs)
+        self.assertEqual(result.planned_grid_charge_windows, [])
+        self.assertEqual(result.battery_charge_hours_needed_until_sunset, 0.)
+        self.assertEqual(result.battery_charge_hours_needed_total, 0.)
+        self.assertEqual(result.grid_charge_needed_until_sunset_kwh, 0.)
+        self.assertIsNone(c._bounded_grid_window)
+        self.assertIsNone(c._bounded_grid_prefill_floor_kwh)
+        self.assertIsNone(c._published_battery_recipe)
+        self.assertIsNone(result.next_charge_opportunity_start)
+        self.assertEqual(outlook.call_args.kwargs['preview_start'], midnight)
+        self.assertTrue(any(w.get('dynamic_reserve') for w in result.planned_battery_mode_windows))
+        self.assertFalse(any(w['mode'] == 'laden_van_net' for w in result.planned_battery_mode_windows))
+
     def test_exact_threshold_and_invalid_reference(self):
         self.assertTrue(reserve_price_gate(.75, .50, 50))
         self.assertFalse(reserve_price_gate(.74999, .50, 50))
