@@ -1355,7 +1355,8 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
         def search():
             selected, reason = planner._select_battery_plan(
                 **select_args, diagnostics=set(), background_search=True, stop_requested=job.is_set)
-            if selected is not None and reason not in ('plan_retained', 'plan_retained_timeout'):
+            if selected is not None and reason not in (
+                    'plan_retained', 'plan_retained_timeout', 'no_battery_action', 'no_battery_action_timeout'):
                 return selected[4]
             return None
 

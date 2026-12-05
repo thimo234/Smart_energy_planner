@@ -1090,7 +1090,8 @@ def optimize_battery_plan(*, candidates, simulate, settings, clock=monotonic,
     if not background_search:
         candidate, score, key = replay(replay_proposal)
         if (score is not None and not (rejected_published and key == published_key)
-                and (published is None or (key != published_key and strictly_better(score, published_score)))):
+                and (bool(key) if published is None
+                     else key != published_key and strictly_better(score, published_score))):
             return candidate, 'plan_improved' if published else 'background_plan_validated'
         if published is not None:
             return published, 'plan_retained'

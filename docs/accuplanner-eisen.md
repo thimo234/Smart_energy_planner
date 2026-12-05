@@ -96,6 +96,8 @@
 - Bij overschrijding van het rekenbudget behoudt v2 het beste plan dat al
   gevalideerd is. Zonder geldig plan volgen geen nieuwe laad- of
   ontlaadopdrachten. De kaart en Battery Strategy-attributen tonen de reden.
+  Een terugvalplan met alleen `Accu uit` zonder eerder geldig actief plan is
+  geen gevalideerd achtergrondvoorstel en vraagt geen extra verversing aan.
 - Zou een time-out een lopend ontlaadblok voor het huis onderbreken, dan mag v2
   één keer het restant tot de oorspronkelijke eindtijd opnieuw toetsen. Behoud
   het alleen als het vanaf nu ononderbroken uitvoerbaar is met actuele tarieven

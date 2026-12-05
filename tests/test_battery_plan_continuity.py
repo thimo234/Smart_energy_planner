@@ -63,6 +63,25 @@ class PlanContinuityTest(unittest.TestCase):
         self.now = self.slots[1]['end']
         self.assertIsNone(self.select(self.new)[0])
 
+    def test_idle_only_background_replay_does_not_report_a_validated_plan(self):
+        idle = ('grid', 'without_grid')
+        slot = self.slots[0]
+        windows = [dict(start=slot['start'].isoformat(), end=slot['end'].isoformat(), mode='accu_uit')]
+        winner, reason = optimize_battery_plan(candidates=iter((idle,)), simulate=lambda v: windows,
+            settings=dict(slots=self.slots, now=self.now, initial=0., capacity=2.,
+                max_charge=2., max_discharge=2., minimum_profit=.04),
+            published_plan=windows, replay_proposal=lambda: idle)
+        self.assertEqual((winner, reason), (idle, 'no_battery_action'))
+
+    def test_profitable_background_proposal_replaces_idle_only_plan(self):
+        slot = self.slots[0]
+        idle = [dict(start=slot['start'].isoformat(), end=slot['end'].isoformat(), mode='accu_uit')]
+        winner, reason = optimize_battery_plan(candidates=iter(()), simulate=self.plans.get,
+            settings=dict(slots=self.slots, now=self.now, initial=0., capacity=2.,
+                max_charge=2., max_discharge=2., minimum_profit=.04),
+            published_plan=idle, replay_proposal=lambda: self.new)
+        self.assertEqual((winner, reason), (self.new, 'background_plan_validated'))
+
     def test_strictly_cheaper_proposal_replaces_current_plan(self):
         self.assertEqual(self.select(self.new), (self.new, 'plan_improved'))
 
@@ -350,6 +369,27 @@ class ExactPublishedSuffixTest(unittest.TestCase):
 
 
 class BackgroundJobTest(unittest.IsolatedAsyncioTestCase):
+    async def test_only_actionable_background_results_trigger_a_refresh(self):
+        for reason in ('no_battery_action', 'no_battery_action_timeout', 'plan_improved'):
+            with self.subTest(reason=reason):
+                c = coordinator()
+                create = Mock(side_effect=asyncio.create_task)
+                c.hass = SimpleNamespace(async_add_executor_job=AsyncMock(side_effect=lambda search: search()),
+                                         async_create_task=create)
+                c.async_request_refresh = AsyncMock()
+                planner = Mock()
+                recipe = ('grid',)
+                planner._select_battery_plan.return_value = (([], [], [], None, recipe), reason)
+                c._start_background_battery_search(planner, {})
+                await asyncio.sleep(0)
+                self.assertIsNone(c._background_battery_job)
+                if reason == 'plan_improved':
+                    self.assertEqual(c._background_battery_proposal, recipe)
+                    c.async_request_refresh.assert_awaited_once()
+                else:
+                    self.assertIsNone(getattr(c, '_background_battery_proposal', None))
+                    c.async_request_refresh.assert_not_called()
+
     async def test_soc_outage_discards_background_work(self):
         c = coordinator()
         entered, finish = asyncio.Event(), asyncio.Event()
