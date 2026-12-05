@@ -1,6 +1,7 @@
 """An automatic replan must earn the right to replace executable commands."""
 import asyncio
 import json
+from functools import partial
 from types import SimpleNamespace
 from threading import Event
 from unittest.mock import AsyncMock, Mock, patch
@@ -114,6 +115,47 @@ class PlanContinuityTest(unittest.TestCase):
 
     def test_coordinator_revalidates_saved_grid_charge_after_tariffs_return(self):
         self.check_grid_charge_survives_refresh(restart=True, overnight=True, tariff_outage=True)
+
+    def test_fragmented_cheap_tariffs_allow_an_executable_full_grid_fill(self):
+        self.check_contiguous_grid_fill()
+
+    def test_cheaper_grid_blocks_after_final_discharge_do_not_displace_valid_fill(self):
+        self.check_contiguous_grid_fill(late_cheaper=True)
+
+    def check_contiguous_grid_fill(self, late_cheaper=False):
+        now = datetime.fromisoformat('2026-12-05T22:00:00+01:00')
+        def point(i):
+            start = now + timedelta(minutes=15 * i)
+            return dict(start=start.isoformat(), end=(start + timedelta(minutes=15)).isoformat())
+
+        prices = [.65] * 96
+        prices[21:36] = [.14] * 15
+        prices[24], prices[30] = .16, .16
+        demand_end = 63 if late_cheaper else len(prices)
+        if late_cheaper:
+            prices[70:86] = [.08] * 16
+        data = dict(
+            upcoming_energy_price_windows=[dict(point(i), price=p, price_known=True)
+                                           for i, p in enumerate(prices)],
+            estimated_hourly_home_demand=[dict(point(i), estimated_kwh=.625 if 45 <= i < demand_end else 0.)
+                                          for i in range(len(prices))],
+            estimated_hourly_solar_forecast=[],
+        )
+        c = coordinator()
+        c._charge_session_started = False
+        # Exercise candidate ordering without depending on machine speed.
+        with patch.dict(c._build_plan_for_horizon.__globals__, optimize_battery_plan=partial(
+                optimize_battery_plan, clock=lambda: 0.)):
+            _, _, result = replay_full_plan(timestamp=now.isoformat(), fixture_data=data,
+                soc=27., reserve=60., max_charge=2.5, profit=.1, tax_deduction=1.,
+                instance=c, isolated_cycles=True)
+        charge = [w for w in result.planned_battery_mode_windows if w['mode'] == 'laden_van_net']
+        self.assertTrue(charge, result.battery_planner_engine_reason)
+        self.assertEqual(len(charge), 1, charge)
+        self.assertEqual(result.next_charge_window_start, charge[0]['start'])
+        hours = (datetime.fromisoformat(charge[0]['end']) - datetime.fromisoformat(charge[0]['start'])
+                 ).total_seconds() / 3600
+        self.assertAlmostEqual(hours * 2.5, 7.3, delta=.005)
 
     def check_grid_charge_survives_refresh(self, restart=False, soc_gap=False, tariff_gap=False,
                                            overnight=False, tariff_outage=False):

@@ -3103,6 +3103,35 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                             yield 'partial_overnight_refill', bounded_fill, key
             if not grid_first:
                 yield unrestricted
+            # Below reserve, a fragmented purchase can lose energy when the
+            # command timing enforces pauses. Try a contiguous full refill
+            # through the same source admission and executable profit checks.
+            if (initial < plan['no_charge_reserve_kwh'] - .005
+                    and (recipe is None or recipe[:2] == ('grid', 'contiguous'))):
+                slots = plan['slots']
+                power = plan['max_charge_kw']
+                options = []
+                if power > 0 and (capacity - initial) / power >= .5:
+                    # No new purchase can pay back after the last possible
+                    # discharge. Filter before spending the two trial slots;
+                    # the executable replay still decides whether it pays.
+                    last_outlet = max((instant(s['end']) for s in slots
+                        if s.get('price_known', True) and (float(s['net_solar_kwh']) < -1e-9
+                            or (self._cycle_export_enabled and float(s['export_price']) > 0.))),
+                        default=instant(now))
+                    duration = timedelta(hours=(capacity - initial) / power)
+                    for slot in slots:
+                        start = max(now, slot['start'])
+                        key = ('grid', 'contiguous', instant(start))
+                        if (slot['end'] <= now or key[2] + duration >= last_outlet
+                                or (recipe is not None and key != recipe)):
+                            continue
+                        block = self._contiguous_grid_extension(slots, start, capacity - initial, power)
+                        if block:
+                            options.append((block[0]['price'], key, instant(block[0]['end'])))
+                for _, key, end in sorted(options)[:2]:
+                    yield 'grid', frozenset(s['start'] for s in slots
+                        if instant(s['end']) > key[2] and instant(s['start']) < end), key
             # Keep additional matched trials behind the existing grid trial.
             for bounded_fill, key in partial_with_matching_stock:
                 yield 'partial_overnight_refill', bounded_fill, key
