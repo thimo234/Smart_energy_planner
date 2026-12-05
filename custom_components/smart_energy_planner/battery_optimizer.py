@@ -33,6 +33,7 @@ class BatteryScore:
     spent_grid_kwh: float = 0.
     retained_initial_kwh: float = 0.
     completed_grid_fill: bool = False
+    reserve_grid_cost: float = 0.
 
 
 @dataclass(slots=True)
@@ -646,7 +647,7 @@ def evaluate_battery_plan(slots, windows, *, now, initial, capacity, max_charge,
                           committed_full=False, topup_target=None,
                           minimum_profit=None, allow_refill_backed_discharge=False,
                           committed_grid_fill=False, bounded_grid_fill=False, on_reject=None,
-                          fixed_history=None, require_known_export=False):
+                          fixed_history=None, require_known_export=False, physical_reserve=None):
     """Replay published commands using import and export rates separately.
 
     Baseline and candidates have identical idle-grid costs, so only battery
@@ -668,6 +669,7 @@ def evaluate_battery_plan(slots, windows, *, now, initial, capacity, max_charge,
     nominal = solar_factor == 1. and solar_factors is None
     now = instant(now)
     reserve = discharge_floor if fallback_reserve is None else fallback_reserve
+    held_floor = reserve if physical_reserve is None or not bounded_grid_fill else physical_reserve
     initial_full = committed_full or initial >= capacity - EPSILON
     # A future refill cannot justify draining stock already below the reserve.
     provisional_floor = allow_refill_backed_discharge and not initial_full and initial >= reserve - EPSILON
@@ -682,11 +684,11 @@ def evaluate_battery_plan(slots, windows, *, now, initial, capacity, max_charge,
     # Reserve stock is not an outlet for new purchases. Only the initially
     # dispatchable stock competes with new energy for scheduled demand. Retained
     # initial stock is decremented if commands actually discharge below it.
-    retained_initial = min(initial, max(0., reserve)) if check_margin else 0.
+    retained_initial = min(initial, max(0., held_floor)) if check_margin else 0.
     inventory = deque([(initial - retained_initial, None)]) if check_margin else deque()
     batches = []
     grid_batch = None
-    cost = 0.
+    cost = reserve_grid_cost = 0.
     switches = 0
     grid_fill = committed_grid_fill and initial < capacity - EPSILON
     incomplete_grid_fill = False
@@ -748,7 +750,11 @@ def evaluate_battery_plan(slots, windows, *, now, initial, capacity, max_charge,
                 energy = min(max(0., capacity - stock), energy)
                 solar = energy * (solar_kw / power) if power else 0.
                 grid = energy - solar
-                if fixed_history is not None and grid > 1e-9:
+                deficit = max(0., held_floor - stock) if bounded_grid_fill else 0.
+                solar_to_reserve = min(solar, deficit)
+                grid_to_reserve = min(grid, deficit - solar_to_reserve)
+                trade_grid = grid - grid_to_reserve
+                if fixed_history is not None and trade_grid > 1e-9:
                     fixed_basis = tariff_in if fixed_basis is None else max(tariff_in, fixed_basis)
                 if energy > EPSILON:
                     provisional_floor = False
@@ -761,16 +767,20 @@ def evaluate_battery_plan(slots, windows, *, now, initial, capacity, max_charge,
                         solar_in_fill += solar
                 stock += energy
                 if check_margin:
-                    if solar > 0:
-                        inventory.append((solar, None))
-                    if grid > 0:
+                    # In a bounded refill the physical reserve cannot be sold.
+                    # Credit simultaneous solar to that reserve first; only
+                    # newly purchased dispatchable energy needs to earn margin.
+                    reserve_grid_cost += grid_to_reserve * tariff_in
+                    if solar > solar_to_reserve:
+                        inventory.append((solar - solar_to_reserve, None))
+                    if trade_grid > 0:
                         if grid_batch is None:
                             grid_batch = _GridBatch()
                             batches.append(grid_batch)
-                        grid_batch.bought += grid
-                        grid_batch.cost += grid * tariff_in
+                        grid_batch.bought += trade_grid
+                        grid_batch.cost += trade_grid * tariff_in
                         grid_batch.highest_price = max(grid_batch.highest_price, tariff_in)
-                        inventory.append((grid, grid_batch))
+                        inventory.append((trade_grid, grid_batch))
                 cost += tariff_out * solar + tariff_in * grid
                 if stock >= capacity - EPSILON:
                     needs_refill = False
@@ -866,7 +876,7 @@ def evaluate_battery_plan(slots, windows, *, now, initial, capacity, max_charge,
     unspent_grid = sum(quantity for quantity, batch in inventory if batch is not None)
     return BatteryScore(cost, peak, stock, switches, incomplete_grid_fill or grid_fill,
                         completed_solar_fill, topup_completed, unspent_grid, sum(batch.used for batch in batches),
-                        retained_initial, completed_grid_fill)
+                        retained_initial, completed_grid_fill, reserve_grid_cost)
 
 
 def optimize_battery_plan(*, candidates, simulate, settings, clock=monotonic,
@@ -933,6 +943,7 @@ def optimize_battery_plan(*, candidates, simulate, settings, clock=monotonic,
         policy['committed_grid_fill'] = continuing
         policy['bounded_grid_fill'] = bounded
         if bounded:
+            policy['physical_reserve'] = settings.get('fallback_reserve')
             policy['discharge_floor'] = policy.get('fallback_reserve') or 0.
             policy['allow_refill_backed_discharge'] = False
         profit_outlook = policy.pop('profit_outlook', windows)
@@ -986,7 +997,8 @@ def optimize_battery_plan(*, candidates, simulate, settings, clock=monotonic,
                      else 'grid_unproven_profit')
                 return None
             if bounded:
-                # Compare the complete horizon without valuing any extra stock.
+                # Compare dispatch savings separately from the authorized
+                # purchase to replenish reserve. Keep the actual bill for ranking.
                 cloudy_outlook = evaluate_battery_plan(windows=profit_outlook, solar_factor=.75,
                     solar_factors=cloudy_solar_factors, **policy)
                 if (cloudy_outlook is None
@@ -997,8 +1009,8 @@ def optimize_battery_plan(*, candidates, simulate, settings, clock=monotonic,
                 if (reserve_outlook is None
                         or profit.end < reserve_outlook[0].end - EPSILON
                         or cloudy_outlook.end < reserve_outlook[1].end - EPSILON
-                        or profit.cost >= reserve_outlook[0].cost - 1e-9
-                        or cloudy_outlook.cost >= reserve_outlook[1].cost - 1e-9):
+                        or profit.cost - profit.reserve_grid_cost >= reserve_outlook[0].cost - 1e-9
+                        or cloudy_outlook.cost - cloudy_outlook.reserve_grid_cost >= reserve_outlook[1].cost - 1e-9):
                     mark('partial_grid_no_equivalent_savings')
                     return None
                 normal, cloudy = profit, cloudy_outlook

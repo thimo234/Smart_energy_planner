@@ -157,6 +157,99 @@ class PlanContinuityTest(unittest.TestCase):
                  ).total_seconds() / 3600
         self.assertAlmostEqual(hours * 2.5, 7.3, delta=.005)
 
+    def test_partial_night_fill_is_found_on_both_sides_of_midnight(self):
+        start = datetime.fromisoformat('2026-12-05T22:00:00+01:00')
+        points = [start + timedelta(minutes=15 * i) for i in range(193)]
+        cases = ((0, 60., .625, 0, False, True), (9, 60., .625, 0, False, True),
+                 (9, 60., .625, 0, True, True), (9, 60., .625, 96, False, True),
+                 (9, 60., 0., 0, False, False))
+        for first, soc, demand, offset, rejected, expected in cases:
+            with self.subTest(first=first, soc=soc, demand=demand, offset=offset, rejected=rejected):
+                now = points[first]
+                intervals = [dict(start=a.isoformat(), end=b.isoformat())
+                             for a, b in zip(points[:96 + offset], points[1:97 + offset])]
+                fixture = dict(
+                    upcoming_energy_price_windows=[dict(interval, price=.14 if 21 <= i - offset < 25 else .65,
+                                                        price_known=True)
+                                                   for i, interval in enumerate(intervals)],
+                    estimated_hourly_home_demand=[dict(interval, estimated_kwh=demand if 45 <= i - offset < 49 else 0.)
+                                                  for i, interval in enumerate(intervals)],
+                    estimated_hourly_solar_forecast=[],
+                )
+                c = coordinator()
+                c._charge_session_started = False
+                def search(**kwargs):
+                    if rejected:
+                        kwargs['published_plan'] = [dict(intervals[9], mode='ontladen_naar_net')]
+                    return optimize_battery_plan(clock=lambda: 0., **kwargs)
+
+                with patch.dict(c._build_plan_for_horizon.__globals__, optimize_battery_plan=search):
+                    _, _, result = replay_full_plan(timestamp=now.isoformat(), fixture_data=fixture,
+                        soc=soc, reserve=60., max_charge=2.5, profit=.1, tax_deduction=1.,
+                        instance=c, isolated_cycles=True)
+                charge = [(datetime.fromisoformat(w['start']), datetime.fromisoformat(w['end']))
+                          for w in result.planned_battery_mode_windows if w['mode'] == 'laden_van_net']
+                self.assertEqual(charge, [(points[21 + offset], points[25 + offset])] if expected else [],
+                                 result.battery_planner_engine_reason)
+
+    def test_partial_night_fill_can_buy_missing_reserve_but_not_unprofitable_surplus(self):
+        midnight = datetime.fromisoformat('2026-12-06T00:00:00+01:00')
+        points = [midnight + timedelta(minutes=15 * i) for i in range(-8, 64)]
+        intervals = [dict(start=a.isoformat(), end=b.isoformat()) for a, b in zip(points, points[1:])]
+        for now_index, later_price, expected in ((0, .34, True), (9, .34, True), (9, .28, False)):
+            with self.subTest(now_index=now_index, later_price=later_price):
+                fixture = dict(
+                    upcoming_energy_price_windows=[dict(interval, price=.20 if 20 <= i < 30 else later_price,
+                                                        price_known=True)
+                                                   for i, interval in enumerate(intervals)],
+                    estimated_hourly_home_demand=[dict(interval, estimated_kwh=.625 if 45 <= i < 49 else 0.)
+                                                  for i, interval in enumerate(intervals)],
+                    estimated_hourly_solar_forecast=[],
+                )
+                c = coordinator()
+                c._charge_session_started = False
+                def search(**kwargs):
+                    return optimize_battery_plan(clock=lambda: 0., **kwargs)
+                with patch.dict(c._build_plan_for_horizon.__globals__, optimize_battery_plan=search):
+                    _, _, result = replay_full_plan(timestamp=points[now_index].isoformat(), fixture_data=fixture,
+                        soc=27., reserve=60., max_charge=2.5, profit=.1, tax_deduction=1.,
+                        instance=c, isolated_cycles=True)
+                charged = sum((datetime.fromisoformat(w['end']) - datetime.fromisoformat(w['start'])).total_seconds()
+                              / 3600 * 2.5 for w in result.planned_battery_mode_windows if w['mode'] == 'laden_van_net')
+                self.assertAlmostEqual(charged, 5.8 if expected else 0., delta=.005)
+
+    def test_expensive_reserve_slots_do_not_raise_dispatch_margin_on_replan(self):
+        night = datetime.fromisoformat('2026-12-06T00:00:00+01:00')
+        points = [night + timedelta(minutes=15 * i) for i in range(72)]
+        intervals = [dict(start=a.isoformat(), end=b.isoformat()) for a, b in zip(points, points[1:])]
+        prices = [dict(w, price=.28 if 13 <= i < 18 else .20 if 18 <= i < 22 else .34,
+                       price_known=True) for i, w in enumerate(intervals)]
+        fixture = dict(upcoming_energy_price_windows=prices, estimated_hourly_solar_forecast=[],
+            estimated_hourly_home_demand=[dict(w, estimated_kwh=.625 if 47 <= i < 51 else 0.)
+                                          for i, w in enumerate(intervals)])
+        c = coordinator()
+        c._charge_session_started = False
+        def build(index, soc, live=False):
+            return replay_full_plan(timestamp=points[index].isoformat(), fixture_data=fixture,
+                soc=soc, reserve=60., max_charge=2.5, profit=.1, tax_deduction=1., instance=c,
+                isolated_cycles=True, live_battery_replan=live)[2]
+        def search(**kwargs):
+            return optimize_battery_plan(clock=lambda: 0., **kwargs)
+        with patch.dict(c._build_plan_for_horizon.__globals__, optimize_battery_plan=search):
+            c._start_background_battery_search = Mock()
+            c.data = build(1, 28.75)
+            self.assertEqual(datetime.fromisoformat(c.data.planned_grid_charge_windows[0]['start']), points[14])
+            self.assertEqual(datetime.fromisoformat(c.data.planned_grid_charge_windows[0]['end']), points[22])
+            for i in (14, 15, 18, 19, 21):
+                with self.subTest(slot=i):
+                    # Increase the tariff of a slot that feeds only reserve.
+                    prices[15]['price'] = .30
+                    c.data = build(i, 28.75 + 6.25 * (i - 14), True)
+                    self.assertEqual(c.data.battery_strategy, 'laden_van_net')
+                    self.assertEqual(datetime.fromisoformat(c.data.planned_grid_charge_windows[0]['end']), points[22])
+            self.assertEqual(c._battery_margin_state['held_cost'], .30)
+            self.assertEqual({cost for _, cost in c._battery_margin_state['lots']}, {.20})
+
     def check_grid_charge_survives_refresh(self, restart=False, soc_gap=False, tariff_gap=False,
                                            overnight=False, tariff_outage=False):
         now = datetime.fromisoformat('2026-11-24T22:00:00+01:00' if overnight

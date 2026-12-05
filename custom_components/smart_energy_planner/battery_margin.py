@@ -19,10 +19,13 @@ class MarginStock:
         self.lots = [lot[:] for lot in lots if lot[0] > 1e-9] if lots is not None else (
             [[energy-reserve, None]] if energy-reserve > 1e-9 else [])
         self.credit = credit
+        self.held_cost = None
         self.pending_actions = []
 
     def charge(self, amount, cost):
         held = min(amount, max(0., self.reserve-self.energy))
+        if held > 1e-9 and cost is not None:
+            self.held_cost = cost if self.held_cost is None else max(cost, self.held_cost)
         self.energy += amount
         if amount-held > 1e-9:
             self.lots.append([amount-held, cost])
@@ -97,9 +100,10 @@ def observed_stock(previous, now, energy, reserve, minimum):
     A mismatch cannot mint profit credit. Unexplained energy is conservatively
     valued at the highest known acquisition cost rather than marked as free PV.
     """
-    if not previous or previous['at'] > now.isoformat() or previous['reserve'] < reserve:
+    if not previous or previous['at'] > now.isoformat():
         return MarginStock(energy, reserve)
     stock = MarginStock(previous['energy'], previous['reserve'], previous['lots'], previous['credit'])
+    stock.held_cost = previous.get('held_cost')
     at = datetime.fromisoformat(previous['at'])
     evidence = []
     # Previously clipped intervals retain their historical prices even when
@@ -158,6 +162,8 @@ def observed_stock(previous, now, energy, reserve, minimum):
         # Retain purchased FIFO lots and realized debt; a policy migration is
         # not a new free battery. Price untracked stock conservatively.
         costs = [cost for _, cost in stock.lots if cost is not None]
+        if stock.held_cost is not None:
+            costs.append(stock.held_cost)
         costs += [a['import_price'] for a in previous['actions'] if a['grid_kw'] > 0]
         exposed = max(0., stock.energy-reserve) - sum(q for q, _ in stock.lots)
         if exposed > 1e-9:
@@ -167,6 +173,8 @@ def observed_stock(previous, now, energy, reserve, minimum):
     if abs(difference) > 1e-6:
         stock.credit = min(0., stock.credit)
         costs = [cost for _, cost in stock.lots if cost is not None]
+        if stock.held_cost is not None:
+            costs.append(stock.held_cost)
         costs += [a['import_price'] for a in previous['actions'] if a['grid_kw'] > 0]
         if difference > 0:
             stock.charge(difference, max(costs) if costs else None)
@@ -177,15 +185,33 @@ def observed_stock(previous, now, energy, reserve, minimum):
             stock.discharge(-difference, 0., minimum)
             stock.credit = credit
     stock.energy = energy
+    if stock.reserve < reserve:
+        # Hide the bottom of the FIFO inventory only while it is reserved.
+        held = min(energy, reserve) - min(energy, stock.reserve)
+        while held > 1e-9 and stock.lots:
+            quantity, cost = stock.lots[0]
+            used = min(held, quantity)
+            if cost is not None:
+                stock.held_cost = cost if stock.held_cost is None else max(cost, stock.held_cost)
+            stock.lots[0][0] -= used
+            held -= used
+            if stock.lots[0][0] <= 1e-9:
+                stock.lots.pop(0)
+        stock.reserve = reserve
     return stock
 
 
 def charge_stock(stock, slots, start, end, mode, max_charge):
+    ceiling = None
     for action in execution_actions([dict(start=start.isoformat(), end=end.isoformat(), mode=mode)],
                                     slots, max_charge, 0.):
         hours = (datetime.fromisoformat(action['end'])-datetime.fromisoformat(action['start'])).total_seconds()/3600
         stock.charge(action['solar_kw']*hours, None)
+        if action['grid_kw']*hours > max(0., stock.reserve - stock.energy) + 1e-9:
+            price = action['import_price']
+            ceiling = price if ceiling is None else max(ceiling, price)
         stock.charge(action['grid_kw']*hours, action['import_price'])
+    return ceiling
 
 
 def execution_actions(windows, slots, max_charge, max_discharge):

@@ -50,14 +50,19 @@
   na de uitvoerbare ontlaadcommando's. Netladen wordt pas toegelaten als het
   blok de accu volledig vult, of aan de voorwaarden voor deelinkoop hieronder voldoet.
   In beide gevallen moet het daaropvolgende prijs- en verbruiksprofiel
-  de inkoop volgens de bestaande winst- en voorraadregels rechtvaardigt.
+  de inkoop volgens de toepasselijke winst- en voorraadregels rechtvaardigen.
   De volgende ontlaadfase blijft een vooruitblik tot de nieuwe cyclus begint.
 - Zonder gevonden uitvoerbare, rendabele volledige herlading blijft de ingestelde
   ontlaadreserve (60% in de huidige configuratie) gelden. Een aaneengesloten
-  nachtelijk netlaadblok mag dan gedeeltelijk bijladen als alle ingekochte energie
-  binnen de bekende prijshorizon de ingestelde winstmarge haalt. De variant moet
-  goedkoper zijn dan wachten zonder netinkoop en minstens dezelfde eindvoorraad
-  behouden, ook met 25% minder zon. De planner toetst ook een laadduur op basis
+  nachtelijk netlaadblok mag dan gedeeltelijk bijladen, ook als de gemeten SOC
+  onder de reserve ligt. Alleen het netdeel dat de reserve daadwerkelijk aanvult
+  hoeft zich niet binnen de bekende prijshorizon terug te verdienen. Alle inkoop
+  boven de reserve moet wél binnen die horizon de ingestelde marge halen; zonder
+  rendabel deel komt er geen blok. Zonder de kosten van reserveaanvulling moet
+  de variant goedkoper zijn dan wachten zonder netinkoop en minstens dezelfde
+  eindvoorraad behouden, ook met 25% minder zon. Het werkelijke vergelijkingsbedrag
+  tussen goedgekeurde laadblokken bevat de kosten van reserveaanvulling wel.
+  De planner toetst ook een laadduur op basis
   van de verwachte voorraad ná de uitvoerbare ontlading vóór het laadblok.
   Die voorraad mag boven de reserve liggen en telt eerst mee: voor elke
   bijgekochte kWh moet daarna rendabel gebruik overblijven. Dit geldt ook voor
@@ -71,7 +76,10 @@
   afname ná het laden is geen reden om goedkoop huisverbruik ervóór uit de accu
   te voeden. Een volledige navulling kan dan vanuit een hogere voorraad korter duren.
   Een gepland blok wordt ook na middernacht opnieuw getoetst aan de actuele
-  gegevens. Zo nodig probeert de planner minder vroeg te
+  gegevens. Vóór 06:00 kan de planner ook in het resterende deel van de
+  lopende nacht zoeken, zonder de volgende nacht uit te sluiten. Verstreken
+  tijd telt niet mee en bestaande geldige opdrachten worden niet overgeslagen.
+  Zo nodig probeert de planner minder vroeg te
   ontladen om de extra voorraad van het wachtplan te behouden; die extra
   voorraad krijgt geen geldwaarde in de vergelijking. Deelinkoop geeft de
   reserve niet vrij. Bij herberekening wordt de
