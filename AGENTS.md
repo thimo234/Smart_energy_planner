@@ -31,6 +31,33 @@ Verifieer daarna dat `origin/main` de fixcommit bevat: lees de remote tip terug
  wat al is gecontroleerd en of er iets is gecommit of gepusht. Publicatie geeft
  geen toestemming om Home Assistant bij te werken of opnieuw te starten.
 
+Bij feedback van de gebruiker op een planning:
+
+1. Leg de feedback vast bij de betreffende planversie en raadpleeg relevante
+   eerdere feedback. Speel de gemelde planning offline na op de gebruikte
+   revisie, met waar mogelijk de oorspronkelijke invoer, instellingen, SOC,
+   opgeslagen cyclus- en boekhoudstaat en gepubliceerde opdrachten. Noteer of
+   de fout reproduceert. Benoem ontbrekende gegevens; een synthetische proef
+   of replay met nieuwere invoer is geen exacte reproductie.
+2. Vergelijk op dezelfde invoer en tijdshorizon de gepubliceerde uitvoerbare
+   opdrachten met alternatieven volgens de geldende planningsdoelen. Tel de
+   vooruitblik niet mee als uitvoering. Laat elk alternatief door de normale
+   fysieke, reserve- en winstcontroles gaan. Onderzoek waarom de planner een
+   beter geldig alternatief niet kiest: is het niet gegenereerd, afgewezen,
+   niet meer getest binnen het zoekbudget, lager gerangschikt of niet
+   gepubliceerd? Een time-out bewijst niet dat er geen beter plan bestaat.
+3. Meld vóór het wijzigen van code aan de gebruiker wat wel en niet
+   reproduceert, of een beter uitvoerbaar plan is gevonden, waar het proces
+   op stukloopt en hoe je dat gericht repareert. Wacht niet op een nieuw
+   verzoek om door te gaan als de fix binnen de afgesproken scope valt.
+4. Repareer de aangetoonde fout en draai de replay en relevante regressies
+   opnieuw. Controleer dat de normale automatische planning het bedoelde
+   geldige plan publiceert, zonder handmatige opdracht of versoepelde
+   controles. Commit, push naar `main` en verifieer de remote zoals hierboven
+   beschreven. Als bewijs ontbreekt of geen aantoonbare fout of betere geldige
+   planning is gevonden, meld dat concreet in plaats van een fix te forceren.
+   Een offline replay wijzigt niets in Home Assistant.
+
 Houd controles compact (gebruikersverzoek 9 oktober): draai eerst alleen de
 regressies voor het gewijzigde gedrag. Draai de volledige suite alleen bij brede
 plannerwijzigingen of concrete twijfel over neveneffecten, niet opnieuw vóór
