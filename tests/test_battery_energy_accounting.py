@@ -90,7 +90,7 @@ def replay_full_plan(snapshot="2026_09_17", timestamp="2026-09-17T12:33:32+02:00
     if instance is None:
         c._charge_session_started = not discharging
         c._discharge_session_started = discharging
-    c.config_entry = SimpleNamespace(data={"battery_enabled": True, "battery_capacity_kwh": 10, "battery_min_soc_percent": 20,
+    c.config_entry = SimpleNamespace(entry_id='battery', data={"battery_enabled": True, "battery_capacity_kwh": 10, "battery_min_soc_percent": 20,
                                           "battery_max_charge_kw": max_charge, "battery_max_discharge_kw": 3,
                                           "battery_min_profit_per_kwh": profit,
                                           "battery_demand_safety_margin": demand_margin,

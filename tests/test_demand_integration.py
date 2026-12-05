@@ -139,8 +139,14 @@ class DemandIntegrationTest(unittest.TestCase):
         c._background_battery_job = stop
         c._background_battery_proposal = ('stale',)
         c._published_battery_recipe = ('stale',)
-        with patch.object(c._async_update_data.__globals__['dt_util'],'now',return_value=fixtures()[0]):
+        now = fixtures()[0]
+        c.data = SimpleNamespace(planned_battery_mode_windows=[dict(mode='laden_van_net',
+            start=(now + timedelta(hours=1)).isoformat(), end=(now + timedelta(hours=2)).isoformat())])
+        with patch.object(c._async_update_data.__globals__['dt_util'],'now',return_value=now), \
+                self.assertLogs('custom_components.smart_energy_planner.coordinator', level='INFO') as logs:
             result = asyncio.run(c._async_update_data())
+        self.assertTrue(any('changed command laden_van_net' in msg and 'waiting_for_demand_forecast' in msg
+                            for msg in logs.output), logs.output)
         self.assertEqual(result.status, 'waiting_for_demand_forecast')
         self.assertFalse(result.planned_battery_mode_windows)
         self.assertTrue(any('forecast_unavailable' in e for e in result.source_errors))

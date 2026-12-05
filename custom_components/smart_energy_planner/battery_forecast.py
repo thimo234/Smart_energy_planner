@@ -844,12 +844,19 @@ def build_energy_balance_slots(
     horizon_start: datetime,
     demand_safety_margin: float = DEFAULT_BATTERY_DEMAND_SAFETY_MARGIN,
     solar_transition_buffer_minutes: float = 0.0,
+    require_export_tariff: bool = False,
 ) -> list[dict[str, Any]]:
     """Build battery planning slots and apply a demand safety margin.
 
     The margin is applied before net solar is calculated, so both charge planning
     and discharge planning account for the same extra expected home demand.
     """
+
+    def export_value(start, end, import_price):
+        if require_export_tariff:
+            price = _optional_window_price(start=max(horizon_start, start), end=end, windows=export_price_windows)
+            return 0.0 if price is None else price
+        return match_window_price(start=start, end=end, windows=export_price_windows, default=import_price)
 
     # A tariff can span multiple demand/PV rates. Averaging those rates can
     # produce an apparently safe discharge that crosses the real reserve.
@@ -901,12 +908,7 @@ def build_energy_balance_slots(
             solar_slot_hours = max((solar_window.end - solar_window.start).total_seconds() / 3600, 0.0001)
             solar_kwh += float(solar_window.forecast_kwh) * (overlap_hours / solar_slot_hours)
         net_solar_kwh = round(solar_kwh - demand_kwh, 3)
-        export_price = match_window_price(
-            start=window.start,
-            end=window.end,
-            windows=export_price_windows,
-            default=window.price,
-        )
+        export_price = export_value(window.start, window.end, window.price)
         slots.append(
             {
                 "start": window.start,
@@ -957,9 +959,7 @@ def build_energy_balance_slots(
                 for key in ("solar_kwh", "demand_kwh", "net_solar_kwh"):
                     part[key] *= fraction
                 if left != slot["start"] or right != slot["end"]:
-                    part["export_price"] = match_window_price(
-                        start=left, end=right, windows=export_price_windows, default=slot["import_price"],
-                    )
+                    part["export_price"] = export_value(left, right, slot["import_price"])
                     part["export_price_floor"] = _optional_window_price(start=max(horizon_start, left),
                         end=right, windows=export_price_windows, use_lowest=True)
                 if right <= lead_end:

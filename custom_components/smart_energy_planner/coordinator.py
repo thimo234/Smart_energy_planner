@@ -233,6 +233,23 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
         self._battery_block_timing = cycle_state.get("block_timing") or {}
         self._battery_cycle_discharge_floor_kwh = _coerce_float(cycle_state.get("discharge_floor_kwh"))
         self._battery_solar_reserve_relaxation = bool(cycle_state.get("solar_reserve_relaxation", False))
+        published = cycle_state.get('published_plan')
+        if isinstance(published, dict) and isinstance(published.get('windows'), list):
+            try:
+                now = instant(dt_util.now())
+                windows = []
+                for window in published['windows']:
+                    start, end = instant(window['start']), instant(window['end'])
+                    if start < end and end > now and isinstance(window['mode'], str):
+                        windows.append(window)
+                recipe = published.get('recipe')
+                if windows and isinstance(recipe, list):
+                    self._battery_plan_for_revalidation = (windows, tuple(
+                        instant(part['at']) if isinstance(part, dict) else part for part in recipe
+                    ) or None)
+            except (KeyError, TypeError, ValueError, AttributeError):
+                # Legacy or unreadable cache: compute a fresh plan.
+                pass
 
     @callback
     def _schedule_source_error_retry(self) -> None:
@@ -269,6 +286,7 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
         )
         grid_fill_end = getattr(self, "_grid_fill_end", None)
         bounded = getattr(self, '_bounded_grid_window', None)
+        published, recipe = getattr(self, '_battery_plan_for_revalidation', ((), None))
         runtime_state[_BATTERY_CYCLE_STATE_KEY] = {
             "charge_session_started": bool(getattr(self, "_charge_session_started", False)),
             "charge_source": getattr(self, "_battery_charge_source", None),
@@ -281,6 +299,10 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
             "discharge_floor_kwh": getattr(self, "_battery_cycle_discharge_floor_kwh", None),
             "solar_reserve_relaxation": bool(getattr(self, "_battery_solar_reserve_relaxation", False)),
             "block_timing": getattr(self, "_battery_block_timing", {}),
+            'published_plan': {'windows': published, 'recipe': [
+                {'at': part.isoformat()} if isinstance(part, datetime) else part
+                for part in recipe or ()
+            ]} if published else None,
             "updated_at": dt_util.as_local(now).isoformat(),
         }
         runtime_state["battery_grid_charge_price"] = getattr(self, "_battery_grid_charge_price", None)
@@ -385,11 +407,18 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
             else:
                 self._cancel_source_error_retry()
 
+            if planner_kind == PLANNER_KIND_BATTERY:
+                # HA may leave yesterday's tariff attributes on unavailable states.
+                if price_state and price_state.state in (STATE_UNKNOWN, STATE_UNAVAILABLE, ""):
+                    price_state = None
+                if export_price_state and export_price_state.state in (STATE_UNKNOWN, STATE_UNAVAILABLE, ""):
+                    export_price_state = None
+            separate_export = planner_kind == PLANNER_KIND_BATTERY and self._has_separate_export_tariff()
+            export_source = export_price_state or (None if separate_export else price_state)
+            export_attributes = export_source.attributes if export_source else {}
             current_price = _coerce_float(price_state.state) if price_state else None
             export_current_price = (
-                _coerce_float(export_price_state.state)
-                if export_price_state
-                else current_price
+                _coerce_float(export_source.state) if export_source else None
             )
             price_resolution = str(self._config.get(CONF_PRICE_RESOLUTION, PRICE_RESOLUTION_HOURLY))
             windows = extract_price_windows(
@@ -403,17 +432,18 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                 price_resolution,
                 include_past=True,
             )
-            export_windows = extract_price_windows(
-                export_price_state.attributes if export_price_state else (price_state.attributes if price_state else {}),
-                export_current_price,
-                price_resolution,
-            )
-            all_export_windows = extract_price_windows(
-                export_price_state.attributes if export_price_state else (price_state.attributes if price_state else {}),
-                export_current_price,
-                price_resolution,
-                include_past=True,
-            )
+            if planner_kind == PLANNER_KIND_BATTERY:
+                # Hourly prices must not turn a missing quarter into verified export coverage.
+                all_export_windows = self._build_battery_switch_windows(
+                    attributes=export_attributes, current_price=export_current_price,
+                    price_resolution=price_resolution, include_past=True,
+                )
+                export_windows = [window for window in all_export_windows if window.end > dt_util.now()]
+            else:
+                export_windows = extract_price_windows(export_attributes, export_current_price, price_resolution)
+                all_export_windows = extract_price_windows(
+                    export_attributes, export_current_price, price_resolution, include_past=True,
+                )
             battery_switch_windows = self._build_battery_switch_windows(
                 attributes=price_state.attributes if price_state else {},
                 current_price=current_price,
@@ -425,7 +455,7 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                 windows,
             )
             export_price_average = extract_price_average(
-                export_price_state.attributes if export_price_state else (price_state.attributes if price_state else {}),
+                export_attributes,
                 export_windows,
             )
             if planner_kind == PLANNER_KIND_BATTERY:
@@ -434,22 +464,17 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                     export_price_deduction(self._config),
                 )
 
-            if not price_state:
-                source_status["price_sensor"] = "waiting_for_price_sensor"
+            if not price_state or not windows:
+                source_status["price_sensor"] = "waiting_for_price_sensor" if not price_state else "no_price_windows"
                 neutral_windows = build_neutral_price_windows(current_price, hours=48)
+                if planner_kind == PLANNER_KIND_BATTERY:
+                    # A dashboard fallback is not a verified tariff for a command.
+                    neutral_windows = [replace(window, price_known=False) for window in neutral_windows]
                 windows = list(neutral_windows)
                 all_windows = list(neutral_windows)
-                export_windows = list(neutral_windows)
-                all_export_windows = list(neutral_windows)
-                battery_switch_windows = list(neutral_windows)
-
-            if not windows:
-                source_status["price_sensor"] = "no_price_windows"
-                neutral_windows = build_neutral_price_windows(current_price, hours=48)
-                windows = list(neutral_windows)
-                all_windows = list(neutral_windows)
-                export_windows = list(neutral_windows)
-                all_export_windows = list(neutral_windows)
+                if not separate_export:
+                    export_windows = list(neutral_windows)
+                    all_export_windows = list(neutral_windows)
                 battery_switch_windows = list(neutral_windows)
 
             solar_forecast = _coerce_float(
@@ -541,6 +566,8 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
             if demand_error:
                 # Keep source diagnostics visible while withholding battery commands.
                 self._invalidate_battery_replan()
+                previous = getattr(getattr(self, 'data', None), 'planned_battery_mode_windows', ())
+                self._log_changed_battery_commands(previous, (), now, 'waiting_for_demand_forecast')
                 result = self._build_pending_result('waiting_for_demand_forecast', planner_kind,
                     source_status, self._collect_source_errors(source_status))
                 result.current_price = current_price
@@ -697,6 +724,9 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
             # integration can recover without a manual reload.
             self._schedule_source_error_retry()
             planner_kind = str(self._config.get(CONF_PLANNER_KIND, PLANNER_KIND_BATTERY))
+            if planner_kind == PLANNER_KIND_BATTERY:
+                previous = getattr(getattr(self, 'data', None), 'planned_battery_mode_windows', ())
+                self._log_changed_battery_commands(previous, (), dt_util.now(), 'planner_runtime_error')
             return self._build_pending_result(
                 "planner_runtime_error",
                 planner_kind,
@@ -1345,14 +1375,69 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
 
         self.hass.async_create_task(run())
 
+    def _log_changed_battery_commands(self, previous, current, now, reason):
+        """Record shortened or replaced future commands, not elapsed time."""
+        if not previous or not _LOGGER.isEnabledFor(logging.INFO):
+            return
+        cutoff = instant(now)
+        replacements = sorted((instant(w['start']), instant(w['end']), w['mode']) for w in current)
+        for command in previous:
+            mode = command['mode']
+            if not battery_direction(mode):
+                continue
+            cursor = max(cutoff, instant(command['start']))
+            end = instant(command['end'])
+            for start, finish, replacement_mode in replacements:
+                if start > cursor or cursor >= end:
+                    break
+                if mode == replacement_mode and finish > cursor:
+                    cursor = finish
+            if cursor < end:
+                _LOGGER.info("Battery planner %s changed command %s (%s – %s): %s",
+                             self.planner_entry.entry_id, mode, command['start'], command['end'], reason)
+
+    def _has_separate_export_tariff(self):
+        source = self._config_entity_id(CONF_EXPORT_PRICE_SENSOR)
+        return bool(source and source != self._config_entity_id(CONF_PRICE_SENSOR))
+
+    @staticmethod
+    def _has_command_tariff_gap(commands, prices, exports, now):
+        """Check every remaining command for continuous, known tariff coverage."""
+        tick = instant(now)
+        def covers(windows, start, end):
+            cursor = start
+            for left, right in windows:
+                if left > cursor:
+                    break
+                cursor = max(cursor, right)
+                if cursor >= end:
+                    return True
+            return False
+
+        def known(windows):
+            return sorted((instant(w.start), instant(w.end)) for w in windows if w.price_known)
+
+        prices, exports = known(prices), known(exports)
+        for command in commands:
+            if not battery_direction(command['mode']) or command.get('dynamic_reserve'):
+                continue
+            start, end = max(tick, instant(command['start'])), instant(command['end'])
+            if start < end and (not covers(prices, start, end) or
+                    (command['mode'] == 'ontladen_naar_net' and not covers(exports, start, end))):
+                return True
+        return False
+
     def _build_plan(self, **inputs) -> PlannerResult:
         """Execute two cycles; calculate any later outlook on isolated state."""
         live = inputs.pop('live_battery_replan', False)
         if inputs["planner_kind"] != PLANNER_KIND_BATTERY:
             return self._build_plan_for_horizon(**inputs)
 
+        current = getattr(getattr(self, 'data', None), 'planned_battery_mode_windows', ())
         if inputs["battery_soc_percent"] is None:
             self._invalidate_battery_replan()
+            if live and current:
+                self._log_changed_battery_commands(current, (), dt_util.now(), 'waiting_for_battery_soc')
             # Startup sensors may remain unavailable over several refreshes.
             # Unknown SOC is not an empty battery: do not initialize, reverse
             # or persist a new cycle until a measured SOC is available.
@@ -1367,14 +1452,17 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
         # A debounced request may run after the button handler has returned.
         cycle_requested = getattr(self, '_manual_battery_refresh_pending', False)
         inputs['manual_battery_refresh'] = cycle_requested
+        saved, recipe = getattr(self, '_battery_plan_for_revalidation', ((), None))
+        recovering_tariffs = getattr(self, '_battery_revalidation_waiting_for_tariffs', False)
+        use_saved = bool(saved) and (not current or recovering_tariffs)
         if live and not cycle_requested:
             proposal = getattr(self, '_background_battery_proposal', None)
             self._background_battery_proposal = None
             inputs['background_proposal'] = proposal
-            inputs['published_plan'] = getattr(getattr(self, 'data', None), 'planned_battery_mode_windows', ())
+            inputs['published_plan'] = saved if use_saved else current
+            inputs['incumbent_recipe'] = recipe if use_saved else getattr(self, '_published_battery_recipe', None)
             if any(w.get('dynamic_reserve') for w in inputs['published_plan']):
                 inputs['published_plan'] = ()  # Revalidate against live inputs.
-            inputs['incumbent_recipe'] = getattr(self, '_published_battery_recipe', None)
             if proposal is None:
                 inputs['start_background_search'] = self._start_background_battery_search
         if cycle_requested:
@@ -1511,12 +1599,18 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
         # These complete series are presentation inputs only. They are attached
         # after all live decisions, summaries and persistent cycle state updates.
         prices = inputs["battery_switch_windows"] or inputs["all_windows"]
-        exports = inputs["all_export_windows"] or inputs["export_windows"] or prices
+        waiting_for_tariffs = not any(w.price_known and instant(w.end) > instant(now) for w in prices)
+        separate_export = self._has_separate_export_tariff()
+        exports = inputs["all_export_windows"] or inputs["export_windows"] or ([] if separate_export else prices)
+        previous = saved if use_saved else current
+        if live and not cycle_requested:
+            waiting_for_tariffs |= self._has_command_tariff_gap(previous, prices, exports, now)
         solar = inputs["all_solar_windows"]
         demand = result.estimated_hourly_home_demand
         slots = build_energy_balance_slots(
             price_windows=prices, export_price_windows=exports, solar_windows=solar,
             hourly_demand=demand, horizon_start=now, demand_safety_margin=0.0,
+            require_export_tariff=separate_export,
         )
         margin_state = getattr(self, "_battery_margin_state", None)
         if margin_state is not None:
@@ -1525,6 +1619,20 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                 float(self._config.get(CONF_BATTERY_MAX_CHARGE_KW, DEFAULT_BATTERY_MAX_CHARGE_KW)),
                 float(self._config.get(CONF_BATTERY_MAX_DISCHARGE_KW, DEFAULT_BATTERY_MAX_DISCHARGE_KW)))
             self._battery_margin_state = {**margin_state, "actions": actions}
+        if live:
+            if not (waiting_for_tariffs and recovering_tariffs):
+                reason = ('waiting_for_tariffs' if waiting_for_tariffs
+                          else result.battery_planner_engine_reason or result.status)
+                self._log_changed_battery_commands(saved if use_saved else current,
+                                                   result.planned_battery_mode_windows, now, reason)
+            self._battery_revalidation_waiting_for_tariffs = waiting_for_tariffs
+        # Save only the final executable plan, not the optimizer's longer
+        # horizon or an empty result caused by a temporary source outage.
+        if cycle_requested or (not waiting_for_tariffs and result.battery_planner_engine_reason != 'missing_data'):
+            self._battery_plan_for_revalidation = (
+                [dict(window) for window in result.planned_battery_mode_windows],
+                getattr(self, '_published_battery_recipe', None),
+            )
         self._store_battery_cycle_state_snapshot(now)
         for key in ("planned_solar_charge_windows", "planned_grid_charge_windows"):
             setattr(result, key, [w for w in getattr(result, key)
@@ -1588,12 +1696,15 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                 demand.append({**row, 'start': instant(row['start']), 'end': instant(row['end'])})
             except (KeyError, AttributeError, ValueError):
                 continue
-        source_exports = inputs.get('all_export_windows') or inputs.get('export_windows') or source_prices
+        separate_export = self._has_separate_export_tariff()
+        source_exports = (inputs.get('all_export_windows') or inputs.get('export_windows')
+                          or ([] if separate_export else source_prices))
         exports = sorted((replace(w, start=instant(w.start), end=instant(w.end))
                           for w in source_exports), key=lambda w: w.start)
         slots = build_energy_balance_slots(
             price_windows=prices, export_price_windows=exports, solar_windows=solar,
             hourly_demand=demand, horizon_start=tick, demand_safety_margin=0.0,
+            require_export_tariff=separate_export,
         )
         capacity = result.battery_total_energy_kwh + result.battery_remaining_capacity_kwh
         minimum = capacity * result.battery_min_soc_percent / 100
@@ -1731,12 +1842,14 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                 start=now,
                 end=now + timedelta(hours=1),
                 price=fallback_price,
+                price_known=planner_kind != PLANNER_KIND_BATTERY,
             )
             windows = [fallback_window]
         if not all_windows:
             all_windows = list(windows)
+        separate_export = planner_kind == PLANNER_KIND_BATTERY and self._has_separate_export_tariff()
         if not export_windows:
-            export_windows = list(windows)
+            export_windows = [] if separate_export else list(windows)
         if not all_export_windows:
             all_export_windows = list(export_windows)
         if not battery_switch_windows:
@@ -1994,7 +2107,8 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
         target_battery_full_by_sunset = battery_enabled and remaining_usable_capacity_kwh > 0
         energy_balance_slots = build_energy_balance_slots(
             price_windows=battery_switch_windows or all_windows,
-            export_price_windows=all_export_windows or export_windows or all_windows,
+            export_price_windows=all_export_windows or export_windows,
+            require_export_tariff=separate_export,
             solar_windows=planning_solar_windows,
             hourly_demand=estimated_hourly_home_demand,
             horizon_start=now,

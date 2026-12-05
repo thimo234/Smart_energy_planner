@@ -1,8 +1,9 @@
 """An automatic replan must earn the right to replace executable commands."""
 import asyncio
+import json
 from types import SimpleNamespace
 from threading import Event
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 from datetime import datetime, timedelta, timezone
 import unittest
 
@@ -10,6 +11,7 @@ from test_support import install_package_stub
 from test_battery_energy_accounting import coordinator, replay_full_plan
 
 install_package_stub()
+from custom_components.smart_energy_planner.coordinator import PLANNER_KIND_BATTERY, RUNTIME_STATE
 from custom_components.smart_energy_planner.battery_optimizer import evaluate_battery_plan, optimize_battery_plan
 
 
@@ -77,11 +79,33 @@ class PlanContinuityTest(unittest.TestCase):
                          (self.new, 'plan_improved'))
 
     def test_coordinator_keeps_grid_charge_through_its_start_while_search_runs(self):
-        now = datetime.fromisoformat('2026-11-25T01:00:00+01:00')
+        self.check_grid_charge_survives_refresh()
+
+    def test_coordinator_revalidates_saved_grid_charge_on_restart(self):
+        self.check_grid_charge_survives_refresh(restart=True)
+
+    def test_coordinator_revalidates_grid_charge_when_soc_returns(self):
+        self.check_grid_charge_survives_refresh(soc_gap=True)
+
+    def test_coordinator_rejects_saved_grid_charge_without_its_tariff(self):
+        self.check_grid_charge_survives_refresh(restart=True, tariff_gap=True)
+
+    def test_coordinator_keeps_evening_plan_through_midnight_and_restart(self):
+        self.check_grid_charge_survives_refresh(restart=True, soc_gap=True, overnight=True)
+
+    def test_coordinator_revalidates_saved_grid_charge_after_tariffs_return(self):
+        self.check_grid_charge_survives_refresh(restart=True, overnight=True, tariff_outage=True)
+
+    def check_grid_charge_survives_refresh(self, restart=False, soc_gap=False, tariff_gap=False,
+                                           overnight=False, tariff_outage=False):
+        now = datetime.fromisoformat('2026-11-24T22:00:00+01:00' if overnight
+                                     else '2026-11-25T01:00:00+01:00')
         def point(i):
             return dict(start=(now + timedelta(hours=i)).isoformat(),
                         end=(now + timedelta(hours=i+1)).isoformat())
         values = [.35, .10, .10] + [.35] * 11 + [.85] * 5 + [.35] * 5
+        if overnight:
+            values[1:5] = [.35, .10, .10, .10]
         data = dict(
             upcoming_energy_price_windows=[dict(point(i), price=v, price_known=True)
                                            for i, v in enumerate(values)],
@@ -96,6 +120,8 @@ class PlanContinuityTest(unittest.TestCase):
                 instance=c, isolated_cycles=True, live_battery_replan=live)[2]
         c.data = build(now)
         start = datetime.fromisoformat(c.data.planned_grid_charge_windows[0]['start'])
+        if overnight:
+            self.assertGreaterEqual(start, now.replace(hour=0) + timedelta(days=1))
         published = [w for w in c.data.planned_battery_mode_windows
                      if datetime.fromisoformat(w['start']) >= start]
         recipe = c._published_battery_recipe
@@ -105,9 +131,48 @@ class PlanContinuityTest(unittest.TestCase):
         def capture_task(coro):
             coro.close()  # Hold the worker at the scheduling boundary.
             tasks.append(c._background_battery_job)
+        c.hass = SimpleNamespace(data={}, async_create_task=capture_task)
+        c._store_battery_cycle_state_snapshot(now)
+        if restart:
+            saved = json.loads(json.dumps(c.hass.data[RUNTIME_STATE]))
+            config = c.config_entry
+            c = coordinator()
+            c.config_entry = config
+            c.hass = SimpleNamespace(data={RUNTIME_STATE: saved}, async_create_task=capture_task)
+            restore = c._restore_recent_battery_cycle_state
+            with patch.object(restore.__func__.__globals__['dt_util'], 'now', return_value=now):
+                restore()
+        if soc_gap:
+            pending = c._build_plan(planner_kind=PLANNER_KIND_BATTERY, live_battery_replan=True,
+                battery_soc_percent=None, source_status={}, source_errors=[])
+            self.assertEqual(pending.battery_strategy, 'accu_uit')
+            self.assertFalse(pending.planned_battery_mode_windows)
+            c.data = pending
+        if tariff_outage:
+            tariffs = data['upcoming_energy_price_windows']
+            before_outage = c._battery_plan_for_revalidation
+            data['upcoming_energy_price_windows'] = [dict(w, price_known=False) for w in tariffs]
+            c.data = build(start - timedelta(minutes=15), True)
+            self.assertFalse(c.data.planned_grid_charge_windows)
+            self.assertEqual(c._battery_plan_for_revalidation, before_outage)
+            data['upcoming_energy_price_windows'] = tariffs
+            tasks.clear()
+        if tariff_gap:
+            before_outage = c._battery_plan_for_revalidation
+            missing = next(w for w in data['upcoming_energy_price_windows']
+                           if datetime.fromisoformat(w['start']) <= start < datetime.fromisoformat(w['end']))
+            missing['price_known'] = False
+            with self.assertLogs('custom_components.smart_energy_planner.coordinator', level='INFO') as logs:
+                c.data = build(start - timedelta(minutes=15), True)
+            self.assertTrue(any('laden_van_net' in msg and 'changed' in msg and start.isoformat() in msg
+                                and 'waiting_for_tariffs' in msg for msg in logs.output), logs.output)
+            self.assertNotEqual(c.data.battery_planner_engine_reason, 'plan_retained')
+            self.assertFalse(any(w['start'] == start.isoformat()
+                                 for w in c.data.planned_grid_charge_windows))
+            self.assertEqual(c._battery_plan_for_revalidation, before_outage)
+            missing['price_known'] = True
+            tasks.clear()
         c._background_battery_job = None
-        c._store_battery_cycle_state_snapshot = Mock()
-        c.hass = SimpleNamespace(async_create_task=capture_task)
         c.data = build(start - timedelta(seconds=1), True)
         self.assertEqual(len(tasks), 1)
         self.assertIs(c._background_battery_job, tasks[0])
