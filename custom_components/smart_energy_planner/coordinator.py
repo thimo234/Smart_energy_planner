@@ -3743,8 +3743,19 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
         gross = sorted(after_discharge.values(), key=rank)[:3]
         net = sorted(standalone.values(), key=rank)[:1 if stock else 3]
         projected_best = sorted(projected.values(), key=rank)[:1]
-        return projected_best + [w for w in net if w not in projected_best] + [
+        ranked = projected_best + [w for w in net if w not in projected_best] + [
             w for w in gross if w not in projected_best and w not in net]
+        if reserve_deficit and ranked:
+            # The demand heuristic can underestimate profitable use of a
+            # blended tariff. Preserve its best block and also replay the
+            # longer interval under the full margin and remainder checks.
+            start = datetime.fromisoformat(ranked[0]['start'])
+            amount = (instant(morning) - instant(start)).total_seconds() / 3600 * power
+            if ranked[0]['charge_kwh'] + .005 < amount < headroom + reserve_deficit - .005:
+                longer = self._contiguous_grid_extension(night, start, amount, power)
+                if longer and longer[0] not in ranked:
+                    ranked.insert(1, longer[0])
+        return ranked
 
     def _full_solar_refill_blocks(self, slots, now, capacity_kwh, max_charge_kw, min_profit):
         """Yield full, contiguous PV refills in chronological start order."""

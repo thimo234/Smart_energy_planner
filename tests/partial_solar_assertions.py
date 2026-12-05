@@ -6,11 +6,12 @@ def assert_executable_plan(case, slots, windows, *, initial, reserve, minimum=2.
                            full=10., max_charge=3., max_discharge=3., margin=.08,
                            initial_cost=None, state=None, allow_estimated=False,
                            require_new_pv_profit=False, committed_full=False,
-                           allow_refill_backed_discharge=False):
+                           allow_refill_backed_discharge=False, bounded_grid_window=None):
     """Check physical stock, original reserve, source gates and acquisition margins.
 
     Absolute kWh, no clipping: only an integrated full boundary permits a lower
-    floor. A grid/mixed fill cannot reverse below full. Every discharged known
+    floor. A grid/mixed fill cannot reverse below full, except the explicitly
+    scheduled bounded fill, which leaves the reserve intact. Every discharged known
     lot (including PV export opportunity cost) must clear the configured margin.
     Unknown historical stock is not assigned a fabricated acquisition cost.
     """
@@ -47,7 +48,7 @@ def assert_executable_plan(case, slots, windows, *, initial, reserve, minimum=2.
                 grid = mode == 'laden_van_net'
                 amount = (max_charge if grid else min(max_charge, max(0., rate)))*hours
                 if grid:
-                    grid_hold = True
+                    grid_hold |= (start, end) != bounded_grid_window
                 cost = float(s['import_price'] if grid else s['export_price'])
                 # Preview recalculates unknown tariffs; the original slots'
                 # placeholders are not its acquisition/outlet prices. Their

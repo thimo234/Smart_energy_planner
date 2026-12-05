@@ -13,6 +13,7 @@ GRID = 'laden_van_net'
 EXPORT = 'ontladen_naar_net'
 IDLE = 'accu_uit'
 EPSILON = .005
+_PARTIAL_OVERNIGHT_UNUSED_LIMIT_KWH = .5
 _SWITCH_COST = .01
 _NORMAL_BUDGET = (12, .25)  # candidates, seconds per search
 _MANUAL_BUDGET = (24, .50)
@@ -991,8 +992,12 @@ def optimize_battery_plan(*, candidates, simulate, settings, clock=monotonic,
             held_reserve = policy.get('fallback_reserve', 0.) or 0.
             grid_reserve_room = (0. if bounded or profit is None
                                  else max(0., held_reserve - profit.retained_initial_kwh))
+            # Only bounded overnight fills may carry a small unused purchase.
+            # Its cost stays in both the savings check and candidate ranking.
+            unused_limit = (_PARTIAL_OVERNIGHT_UNUSED_LIMIT_KWH + 1e-9 if bounded
+                            else grid_reserve_room + EPSILON)
             if (profit is None or profit.spent_grid_kwh <= EPSILON
-                    or profit.unspent_grid_kwh > grid_reserve_room + EPSILON):
+                    or profit.unspent_grid_kwh > unused_limit):
                 mark('night_topup_unproven_profit' if candidate[0] == 'night_topup'
                      else 'grid_unproven_profit')
                 return None
@@ -1003,7 +1008,7 @@ def optimize_battery_plan(*, candidates, simulate, settings, clock=monotonic,
                     solar_factors=cloudy_solar_factors, **policy)
                 if (cloudy_outlook is None
                         or cloudy_outlook.spent_grid_kwh <= EPSILON
-                        or cloudy_outlook.unspent_grid_kwh > EPSILON):
+                        or cloudy_outlook.unspent_grid_kwh > unused_limit):
                     mark('grid_unproven_profit')
                     return None
                 if (reserve_outlook is None

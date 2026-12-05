@@ -56,16 +56,21 @@
   ontlaadreserve (60% in de huidige configuratie) gelden. Een aaneengesloten
   nachtelijk netlaadblok mag dan gedeeltelijk bijladen, ook als de gemeten SOC
   onder de reserve ligt. Alleen het netdeel dat de reserve daadwerkelijk aanvult
-  hoeft zich niet binnen de bekende prijshorizon terug te verdienen. Alle inkoop
-  boven de reserve moet wél binnen die horizon de ingestelde marge halen; zonder
-  rendabel deel komt er geen blok. Zonder de kosten van reserveaanvulling moet
+  is vrijgesteld van de winsttoets. Boven de reserve mag maximaal 0,5 kWh
+  netinkoop ongebruikt overblijven, zowel in de normale prognose als met 25%
+  minder zon. De kosten van die rest tellen volledig mee. Het gebruikte deel
+  moet de ingestelde marge halen; zonder rendabel deel komt er geen blok.
+  Bij aanvulling vanuit een SOC onder de reserve toetst de planner naast het
+  vraaggestuurde voorstel ook een aaneengesloten verlenging tot 06:00 als die
+  de accu niet volledig vult en alle kwartiertarieven bekend zijn.
+  Zonder de kosten van reserveaanvulling moet
   de variant goedkoper zijn dan wachten zonder netinkoop en minstens dezelfde
   eindvoorraad behouden, ook met 25% minder zon. Het werkelijke vergelijkingsbedrag
   tussen goedgekeurde laadblokken bevat de kosten van reserveaanvulling wel.
   De planner toetst ook een laadduur op basis
   van de verwachte voorraad ná de uitvoerbare ontlading vóór het laadblok.
-  Die voorraad mag boven de reserve liggen en telt eerst mee: voor elke
-  bijgekochte kWh moet daarna rendabel gebruik overblijven. Dit geldt ook voor
+  Die voorraad mag boven de reserve liggen en telt eerst mee in de toets op
+  rendabel gebruik en de maximale ongebruikte rest. Dit geldt ook voor
   nachtelijk bijladen zonder voorafgaande ontlading. De planner toetst daarnaast
   combinaties van verschillende niveaus van avondontlading en nachtinkoop.
   Die voorstellen hebben geen aparte grens op 90%: de gewone maximale
