@@ -458,6 +458,132 @@ class PlanContinuityTest(unittest.TestCase):
 
 
 class ExactPublishedSuffixTest(unittest.TestCase):
+    def test_live_refresh_keeps_valid_discharge_until_start(self):
+        start = datetime.fromisoformat('2026-12-06T16:30:00+01:00')
+        points = [start + timedelta(hours=i) for i in range(5)]
+        intervals = [dict(start=a.isoformat(), end=b.isoformat()) for a, b in zip(points, points[1:])]
+        old = [dict(intervals[0], mode='ontladen'), dict(intervals[1], mode='laden_van_net')]
+        data = dict(
+            upcoming_energy_price_windows=[dict(w, price=p, price_known=True)
+                                           for w, p in zip(intervals, (.60, .30, .30, .30))],
+            estimated_hourly_home_demand=[dict(intervals[0], estimated_kwh=.5)],
+            estimated_hourly_solar_forecast=[],
+        )
+        c = coordinator()
+        c._charge_session_started = False
+        c._battery_require_profitable_cycle = True
+        c._battery_grid_charge_price = .20
+        c._battery_block_timing = dict(windows=old)
+        c._battery_plan_for_revalidation = (old, ('grid',))
+        jobs = []
+
+        def hold_background(coro):
+            coro.close()
+            jobs.append(c._background_battery_job)
+
+        c.hass = SimpleNamespace(data={}, async_create_task=hold_background)
+        for at, mode in ((start - timedelta(seconds=1), 'accu_uit'), (start, 'ontladen')):
+            with self.subTest(at=at):
+                c.data = replay_full_plan(timestamp=at.isoformat(), fixture_data=data, soc=75.,
+                    instance=c, isolated_cycles=True, live_battery_replan=True)[2]
+                self.assertEqual(c.data.battery_planner_engine_reason, 'plan_retained')
+                self.assertEqual(c.data.planned_battery_mode_windows, old[:1])
+                self.assertFalse(c.data.planned_grid_charge_windows)
+                self.assertEqual(c.data.battery_strategy, mode)
+        self.assertEqual(len(jobs), 1)
+
+    def test_rejected_bounded_fill_does_not_block_a_new_charge(self):
+        start = datetime.fromisoformat('2026-12-06T16:30:00+01:00')
+        points = [start + timedelta(hours=i) for i in range(7)]
+        intervals = [dict(start=a.isoformat(), end=b.isoformat()) for a, b in zip(points, points[1:])]
+        old = [dict(intervals[0], mode='ontladen'), dict(intervals[1], mode='laden_van_net')]
+        c = coordinator()
+        c._charge_session_started = False
+        c._battery_require_profitable_cycle = True
+        c._battery_grid_charge_price = .20
+        c._battery_block_timing = dict(windows=old)
+        c._bounded_grid_window = (points[1], points[2])
+        c._bounded_grid_prefill_floor_kwh = .75
+        c._battery_plan_for_revalidation = (old, ('partial_overnight_refill', points[1], points[2], .5, .75))
+
+        def refresh(at, soc, prices, demand, *, live):
+            data = dict(
+                upcoming_energy_price_windows=[dict(w, price=p, price_known=True)
+                                               for w, p in zip(intervals, prices)],
+                estimated_hourly_home_demand=[dict(intervals[i], estimated_kwh=kwh)
+                                              for i, kwh in demand.items()],
+                estimated_hourly_solar_forecast=[],
+            )
+            c.data = replay_full_plan(timestamp=at.isoformat(), fixture_data=data, soc=soc,
+                instance=c, isolated_cycles=True, live_battery_replan=live)[2]
+
+        with patch.object(c, '_start_background_battery_search') as worker:
+            refresh(start - timedelta(seconds=1), 75., (.60, .30, .30, .30, .30, .30), {0: .5}, live=True)
+        self.assertEqual(c.data.planned_battery_mode_windows, old[:1])
+        self.assertIsNone(c._bounded_grid_window)
+        self.assertIsNone(c._bounded_grid_prefill_floor_kwh)
+        worker.assert_called_once()
+        planner, args = worker.call_args.args
+        self.assertIsNone(planner._bounded_grid_window)
+        self.assertEqual(args['published_plan'], old[:1])
+        refresh(points[1], 45., (.60, .01, .90, .90, .30, .30), {0: .5, 2: 2., 3: 2.}, live=False)
+        self.assertTrue(c.data.planned_grid_charge_windows)
+        self.assertEqual(datetime.fromisoformat(c.data.planned_grid_charge_windows[0]['start']), points[1])
+
+    def select_discharge_then_grid(self, *, home_price=.60, reserve=.5, wait=False,
+                                   grid_known=True, future_demand=0.):
+        fixture = PlanContinuityTest()
+        fixture.setUp()
+        slots = fixture.slots
+        now = fixture.now
+        slots[0].update(import_price=home_price, demand_kwh=.5, net_solar_kwh=-.5)
+        slots[1].update(import_price=.30, price_known=grid_known)
+        slots[2].update(demand_kwh=future_demand, net_solar_kwh=-future_demand)
+        old = [dict(start=s['start'].isoformat(), end=s['end'].isoformat(), mode=mode)
+               for s, mode in zip(slots, ('ontladen', 'laden_van_net'))]
+        if future_demand:
+            old.append(fixture.plans[fixture.old][1])
+        c = coordinator()
+        c._charge_session_started = False
+        c._discharge_session_started = True
+        c._battery_require_profitable_cycle = True
+        c._battery_grid_charge_price = .20
+        c._battery_block_timing = dict(windows=old)
+        if wait:
+            c._battery_block_timing['wait_until'] = (slots[0]['start'] + timedelta(minutes=10)).isoformat()
+        source = dict(slots=slots, now=now, usable_capacity_kwh=2.,
+                      current_remaining_capacity_kwh=.5, max_charge_kw=1., max_discharge_kw=2.,
+                      battery_min_profit=.04, charge_safety_margin=0., no_charge_reserve_kwh=reserve)
+        diagnostics = set()
+        selected, reason = c._select_battery_plan(source_args=source, diagnostics=diagnostics,
+            incumbent_recipe=('grid',), published_plan=old, background_proposal=None,
+            slots=slots, now=now, initial_usable_energy_kwh=1.5, usable_capacity_kwh=2.,
+            battery_soc_percent=75., average_price=.3, average_export_price=.05,
+            max_charge_kw=1., max_discharge_kw=2., no_charge_reserve_kwh=reserve, battery_min_profit=.04)
+        return selected, reason, old, diagnostics
+
+    def test_bad_future_grid_fill_does_not_cancel_valid_discharge_before_start(self):
+        for known in (True, False):
+            with self.subTest(grid_tariff_known=known):
+                selected, reason, old, diagnostics = self.select_discharge_then_grid(grid_known=known)
+                self.assertIn('grid_unproven_profit' if known else 'missing_executable_tariff', diagnostics)
+                self.assertEqual(reason, 'plan_retained')
+                self.assertEqual(selected[2], old[:1])
+                self.assertFalse(selected[1])
+
+    def test_discharge_prefix_cannot_bypass_profit_reserve_or_timing(self):
+        for options in (dict(home_price=.21), dict(reserve=1.4), dict(wait=True)):
+            with self.subTest(**options):
+                selected, reason, old, _ = self.select_discharge_then_grid(**options)
+                self.assertNotEqual(reason, 'plan_retained')
+                if selected:
+                    self.assertNotIn(old[0], selected[2])
+
+    def test_valid_discharge_and_grid_plan_is_retained_in_full(self):
+        selected, reason, old, _ = self.select_discharge_then_grid(future_demand=2.)
+        self.assertEqual(reason, 'plan_retained')
+        self.assertEqual(selected[2], old)
+
     def select(self, *, proposal=None, known=True, changed_tariff=None, cooldown=False):
         fixture = PlanContinuityTest()
         fixture.setUp()
@@ -619,6 +745,69 @@ class ExactPublishedSuffixTest(unittest.TestCase):
 
 
 class BackgroundJobTest(unittest.IsolatedAsyncioTestCase):
+    async def test_stopping_worker_always_hands_off_to_latest_valid_search(self):
+        prefix = dict(incumbent_recipe=('published_discharge_prefix',))
+        grid = dict(incumbent_recipe=('grid',))
+        for invalidate in (True, False):
+            with self.subTest(invalidate=invalidate):
+                c = coordinator()
+                entered, finish = asyncio.Event(), asyncio.Event()
+                async def submit(search):
+                    entered.set()
+                    await finish.wait()
+                    return search()
+                c.hass = SimpleNamespace(async_add_executor_job=submit, async_create_task=asyncio.create_task)
+                c.async_request_refresh = AsyncMock()
+                old, superseded, latest = Mock(), Mock(), Mock()
+                for worker, recipe in ((old, 'old'), (superseded, 'superseded'), (latest, 'latest')):
+                    worker._select_battery_plan.return_value = (([], [], [], None, (recipe,)), 'plan_improved')
+                c._start_background_battery_search(old, prefix if invalidate else grid)
+                await entered.wait()
+                if invalidate:
+                    c._invalidate_battery_replan()
+                    c._start_background_battery_search(latest, prefix)
+                else:
+                    c._start_background_battery_search(superseded, prefix)
+                    c._start_background_battery_search(latest, grid)
+                finish.set()
+                await asyncio.sleep(0)
+                await asyncio.sleep(0)
+                superseded._select_battery_plan.assert_not_called()
+                self.assertEqual(c._background_battery_proposal, ('latest',))
+                c.async_request_refresh.assert_awaited_once()
+
+    async def test_retained_prefix_replaces_stale_worker_without_overlapping(self):
+        c = coordinator()
+        entered, finish = asyncio.Event(), asyncio.Event()
+        async def submit(search):
+            entered.set()
+            await finish.wait()
+            return search()
+        create = Mock(side_effect=asyncio.create_task)
+        c.hass = SimpleNamespace(async_add_executor_job=submit, async_create_task=create)
+        c.async_request_refresh = AsyncMock()
+        old, replacement = Mock(), Mock()
+        old._select_battery_plan.return_value = (([], [], [], None, ('stale',)), 'plan_improved')
+        replacement._select_battery_plan.return_value = (([], [], [], None, ('fresh',)), 'plan_improved')
+        prefix = dict(incumbent_recipe=('published_discharge_prefix',))
+        c._start_background_battery_search(old, dict(incumbent_recipe=('grid',)))
+        await entered.wait()
+        c._start_background_battery_search(replacement, prefix)
+        self.assertEqual(create.call_count, 1)
+        stale = c._background_battery_job
+        self.assertTrue(stale.is_set())
+        finish.set()
+        await asyncio.sleep(0)
+        fresh = c._background_battery_job
+        self.assertIsNot(fresh, stale)
+        self.assertEqual(create.call_count, 2)
+        c._start_background_battery_search(replacement, prefix)
+        self.assertFalse(fresh.is_set())
+        await asyncio.sleep(0)
+        self.assertIsNone(c._background_battery_job)
+        self.assertEqual(c._background_battery_proposal, ('fresh',))
+        c.async_request_refresh.assert_awaited_once()
+
     async def test_only_actionable_background_results_trigger_a_refresh(self):
         for reason in ('no_battery_action', 'no_battery_action_timeout', 'plan_improved'):
             with self.subTest(reason=reason):

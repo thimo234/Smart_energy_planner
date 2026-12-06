@@ -1342,6 +1342,7 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
         if job is not None:
             job.set()
         self._background_battery_proposal = None
+        self._background_battery_replacement = None
 
     def _invalidate_battery_replan(self) -> None:
         self._cancel_background_battery_search()
@@ -1349,9 +1350,19 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
 
     @callback
     def _start_background_battery_search(self, planner, select_args) -> None:
-        if getattr(self, '_background_battery_job', None) is not None:
+        incumbent = select_args.get('incumbent_recipe')
+        current_job = getattr(self, '_background_battery_job', None)
+        if current_job is not None:
+            if (incumbent == ('published_discharge_prefix',)
+                    and self._background_battery_incumbent != incumbent):
+                # The old search may still be unwinding in the executor.
+                # Only launch the replacement once it has released its slot.
+                current_job.set()
+            if current_job.is_set():
+                self._background_battery_replacement = (planner, select_args)
             return
         job = self._background_battery_job = Event()
+        self._background_battery_incumbent = incumbent
 
         def search():
             selected, reason = planner._select_battery_plan(
@@ -1371,6 +1382,10 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                 owns_job = self._background_battery_job is job
                 if owns_job:
                     self._background_battery_job = None
+                    replacement = getattr(self, '_background_battery_replacement', None)
+                    self._background_battery_replacement = None
+                    if replacement is not None:
+                        self._start_background_battery_search(*replacement)
             if owns_job and recipe is not None and not job.is_set():
                 self._background_battery_proposal = recipe
                 await self.async_request_refresh()
@@ -2151,12 +2166,18 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                 no_charge_reserve_kwh=no_charge_reserve_kwh, battery_min_profit=battery_min_profit,
                 published_plan=published_plan or (),
             )
-            if start_background_search is not None:
-                # The worker only mutates a detached planner and returns a
-                # recipe; no HA publication, persistence or speculative SOC.
-                start_background_search(copy(battery_planner), select_args)
+            # Keep the observed, pre-selection state for the detached worker.
+            worker = copy(battery_planner) if start_background_search is not None else None
             selected, engine_reason = battery_planner._select_battery_plan(
                 **select_args, diagnostics=diagnostics, background_proposal=background_proposal)
+            if worker is not None:
+                search_args = select_args
+                if selected is not None and selected[4] == ('published_discharge_prefix',):
+                    # The discarded refill is no longer a search constraint.
+                    worker._bounded_grid_window = None
+                    worker._bounded_grid_prefill_floor_kwh = None
+                    search_args = dict(select_args, published_plan=selected[2], incumbent_recipe=selected[4])
+                start_background_search(worker, search_args)
         planned_solar_charge_windows, planned_grid_charge_windows = selected[:2] if selected is not None else ([], [])
         next_planned_solar_charge_start = min(
             (
@@ -3275,6 +3296,8 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
             kind, value = variant[:2]
             if variant is fixed_variant:
                 return fixed_windows
+            if variant is discharge_prefix_variant:
+                return discharge_prefix_windows
             grid_prefill = None
             bounded_fill = kind in ('partial_overnight_refill', 'bounded_grid_continuation')
             bounded_floor = adjusted_floor(variant)
@@ -3420,6 +3443,17 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
             fixed_kind = 'continuation'
         fixed_variant = (fixed_kind, None, fixed_recipe)
         fixed_windows = []
+        discharge_prefix_recipe = ('published_discharge_prefix',)
+        discharge_prefix_variant = (discharge_prefix_recipe[0], None, discharge_prefix_recipe)
+        discharge_prefix_windows = []
+
+        def commands_pass_timing(windows):
+            checked = enforce_battery_block_timing(windows, now=now,
+                context=self._battery_block_context(now), completing_grid_fill=self._has_grid_fill_latch())
+            if command_key(checked, now, include_standby=True) != command_key(windows, now, include_standby=True):
+                diagnostics.add('published_command_timing')
+                return False
+            return True
 
         def revalidate_commands():
             tick = instant(now)
@@ -3436,15 +3470,29 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                 # Restarting an ended partial fill needs the normal admission
                 # check. It cannot inherit the prior charge commitment.
                 return None
-            checked = enforce_battery_block_timing(fixed_windows, now=now,
-                context=self._battery_block_context(now), completing_grid_fill=self._has_grid_fill_latch())
-            if command_key(checked, now, include_standby=True) != command_key(fixed_windows, now, include_standby=True):
-                diagnostics.add('published_command_timing')
+            return fixed_variant if commands_pass_timing(fixed_windows) else None
+
+        def revalidate_discharge_prefix():
+            if continuing or self._has_grid_fill_latch():
                 return None
-            return fixed_variant
+            # Only retain commands before the first charge, never a discharge
+            # whose energy or reserve release depended on the rejected refill.
+            first_charge = next((i for i, w in enumerate(fixed_windows)
+                                 if battery_direction(w['mode']) == 'charge'), None)
+            if first_charge is None or fixed_windows[first_charge]['mode'] != 'laden_van_net':
+                return None
+            prefix = fixed_windows[:first_charge]
+            while prefix and prefix[-1]['mode'] == 'accu_uit':
+                prefix.pop()
+            if not any(battery_direction(w['mode']) == 'discharge' and not w.get('standby') for w in prefix):
+                return None
+            discharge_prefix_windows.extend(prefix)
+            return discharge_prefix_variant if commands_pass_timing(discharge_prefix_windows) else None
 
         def scoring_policy(variant):
-            if variant is fixed_variant:
+            if variant is fixed_variant or variant is discharge_prefix_variant:
+                independent_discharge = (variant is discharge_prefix_variant
+                                         or fixed_kind == discharge_prefix_recipe[0])
                 held = plan['no_charge_reserve_kwh'] if fixed_kind in (
                     'partial_overnight_refill', 'bounded_grid_continuation') else 0.
                 stock = observed_stock(getattr(self, '_battery_margin_state', None), now,
@@ -3453,12 +3501,17 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                 basis = getattr(self, '_battery_grid_charge_price', None) if initial > .01 else None
                 if basis is not None:
                     costs.append(basis)
-                has_charge = any(battery_direction(w['mode']) == 'charge' for w in fixed_windows)
+                windows = fixed_windows if variant is fixed_variant else discharge_prefix_windows
+                has_charge = any(battery_direction(w['mode']) == 'charge' for w in windows)
+                fallback_reserve = max(plan['no_charge_reserve_kwh'], adjusted_floor(variant) or 0.)
                 return {'fixed_history': dict(basis=max(costs, default=None),
-                            redispatch=not has_charge and not continuing and not keep_full_boundary
+                            redispatch=not independent_discharge and not has_charge and not continuing
+                                and not keep_full_boundary
                                 and not getattr(self, '_battery_require_profitable_cycle', False)),
+                        **({'discharge_floor': fallback_reserve, 'committed_full': False}
+                           if independent_discharge else {}),
                         'require_solar_completion': released_solar_fill,
-                        'fallback_reserve': max(plan['no_charge_reserve_kwh'], adjusted_floor(variant) or 0.),
+                        'fallback_reserve': fallback_reserve,
                         'allow_refill_backed_discharge': has_charge
                             and getattr(self, '_battery_cycle_discharge_floor_kwh', None) == 0.
                             and not getattr(self, '_battery_solar_reserve_relaxation', False)}
@@ -3485,6 +3538,7 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                 held_plan=getattr(self, '_battery_held_plan', None), replay_incumbent=replay_incumbent,
                 published_plan=published_plan,
                 validate_published=revalidate_commands,
+                validate_discharge_prefix=revalidate_discharge_prefix,
                 replay_published=(lambda: replay_recipe(incumbent_recipe)) if incumbent_recipe else None,
                 replay_baseline='finish_partial_grid_fill' if bounded_active else 'reserve_only',
                 repair_active_bounded_fill=bounded_active,
@@ -3494,6 +3548,10 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                 if diagnostics:
                     _LOGGER.warning("No executable v2 plan (%s): %s", reason, ', '.join(sorted(diagnostics)))
                 return None, reason
+            if selected is discharge_prefix_variant:
+                self._bounded_grid_window = None
+                self._bounded_grid_prefill_floor_kwh = None
+                return ([], [], discharge_prefix_windows, None, discharge_prefix_recipe, True), reason
             if selected is fixed_variant:
                 solar = [w for w in fixed_windows if w['mode'] == 'laden_met_zonne_energie']
                 purchased = [w for w in fixed_windows if w['mode'] == 'laden_van_net']

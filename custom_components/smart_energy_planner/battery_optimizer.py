@@ -887,6 +887,7 @@ def optimize_battery_plan(*, candidates, simulate, settings, clock=monotonic,
                           deadline_fallback=None, validate_first_continuation=False,
                           active_home_discharge_end=None, published_plan=(),
                           replay_published=None, replay_proposal=None, validate_published=None,
+                          validate_discharge_prefix=None,
                           replay_baseline='reserve_only', repair_active_bounded_fill=False,
                           background_search=False, stop_requested=lambda: False):
     """Return the best validated candidate found within the search budget.
@@ -1072,6 +1073,7 @@ def optimize_battery_plan(*, candidates, simulate, settings, clock=monotonic,
             windows or (), settings['now'], include_standby=True)
 
     published = published_score = better = better_score = None
+    retained_key = published_key
     rejected_published = False
     if published_key and not (background_search and expired()):
         if validate_published is not None:
@@ -1104,11 +1106,17 @@ def optimize_battery_plan(*, candidates, simulate, settings, clock=monotonic,
             published, published_score = candidate, score
         else:
             mark('published_plan_not_revalidated')
+            if validate_discharge_prefix is not None and not (background_search and expired()):
+                candidate, score, key = replay(validate_discharge_prefix, needs_baseline=False)
+                if (score is not None and 0 < len(key) < len(published_key)
+                        and key == published_key[:len(key)]):
+                    published, published_score, retained_key = candidate, score, key
+                    mark('published_discharge_prefix_revalidated')
     if not background_search:
         candidate, score, key = replay(replay_proposal)
         if (score is not None and not (rejected_published and key == published_key)
                 and (bool(key) if published is None
-                     else key != published_key and strictly_better(score, published_score))):
+                     else key != retained_key and strictly_better(score, published_score))):
             return candidate, 'plan_improved' if published else 'background_plan_validated'
         if published is not None:
             return published, 'plan_retained'
@@ -1174,7 +1182,7 @@ def optimize_battery_plan(*, candidates, simulate, settings, clock=monotonic,
             nominal, value, cloudy, _ = trial
             if published is not None:
                 key = command_key(windows, settings['now'], include_standby=True)
-                if key != published_key and strictly_better(trial, better_score or published_score):
+                if key != retained_key and strictly_better(trial, better_score or published_score):
                     better, better_score = candidate, trial
                 if expired():
                     timed_out = True
