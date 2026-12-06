@@ -92,13 +92,13 @@ class ApprovedAllocationBundlingTest(unittest.TestCase):
                       end=h.now+timedelta(minutes=10*(i+1)), hours=1/6,
                       price_known=True, import_price=p, export_price=.01,
                       net_solar_kwh=-.5, solar_kwh=0., demand_kwh=.5)
-                 for i, p in enumerate([.4, .2, .5])]
-        windows = h.build(slots, 5.)
+                 for i, p in enumerate([.4, .2, .5, .5])]
+        windows = h.build(slots, 5.5)
         active = [w for w in windows if w['mode'] == 'ontladen']
         self.assertEqual(len(active), 1)
         self.assertEqual(active[0]['start'], h.now.isoformat())
-        self.assertEqual(active[0]['end'], slots[2]['start'].isoformat())
-        trace = energy_trace(h.now, slots, windows, initial=7.)
+        self.assertEqual(active[0]['end'], slots[3]['start'].isoformat())
+        trace = energy_trace(h.now, slots, windows, initial=7.5)
         self.assertAlmostEqual(trace[-1][1], 6., delta=.005)
 
     def test_continuing_grid_cycle_keeps_profitable_original_when_bundle_loses_margin(self):
@@ -137,17 +137,17 @@ class ApprovedAllocationBundlingTest(unittest.TestCase):
                       end=h.now+timedelta(minutes=10*(i+1)), hours=1/6,
                       price_known=True, import_price=p, export_price=.01,
                       net_solar_kwh=-.5, solar_kwh=0., demand_kwh=.5)
-                 for i, p in enumerate([.4, .2, .5])]
-        windows = h.build(slots, 1.)
+                 for i, p in enumerate([.4, .2, .5, .5])]
+        windows = h.build(slots, 1.5)
         active = [w for w in windows if w['mode'] == 'ontladen']
         self.assertEqual(len(active), 1, windows)
         self.assertEqual(active[0]['start'], h.now.isoformat())
-        self.assertEqual(active[0]['end'], slots[2]['start'].isoformat())
-        trace = energy_trace(h.now, slots, windows, initial=3.)
+        self.assertEqual(active[0]['end'], slots[3]['start'].isoformat())
+        trace = energy_trace(h.now, slots, windows, initial=3.5)
         self.assertAlmostEqual(trace[-1][1], 2., delta=.005)
         self.assertGreaterEqual(min(e for _, e, _ in trace), 2.-.005)
 
-    def loss_export_fixture(self, home=0.):
+    def loss_export_fixture(self, home=0., prices=(.4, .2, .5)):
         h = helpers.BoundCyclePolicyTest()
         h.setUp()
         h.c._battery_cycle_discharge_floor_kwh = 0.
@@ -157,31 +157,36 @@ class ApprovedAllocationBundlingTest(unittest.TestCase):
                       end=h.now+timedelta(minutes=10*(i+1)), hours=1/6,
                       price_known=True, import_price=.6, export_price=p,
                       net_solar_kwh=-home, solar_kwh=0., demand_kwh=home)
-                 for i, p in enumerate([.4, .2, .5])]
+                 for i, p in enumerate(prices)]
         return h, slots
 
-    def assert_loss_export_bundle(self, h, slots, energy=1.):
+    def assert_loss_export_bundle(self, h, slots, energy=1., *, end_index=2):
         windows = h.build(slots, energy)
         active = [w for w in windows if w['mode'] == 'ontladen_naar_net']
         self.assertEqual(len(active), 1, windows)
         self.assertEqual(active[0]['start'], h.now.isoformat())
-        self.assertEqual(active[0]['end'], slots[2]['start'].isoformat())
+        self.assertEqual(active[0]['end'], slots[end_index]['start'].isoformat())
         trace = energy_trace(h.now, slots, windows, initial=energy+2.)
         self.assertAlmostEqual(trace[-1][1], 2., delta=.005)
         self.assertGreaterEqual(min(e for _, e, _ in trace), 2.-.005)
         return windows
 
     def test_below_reserve_loss_exports_close_ten_minute_gap(self):
+        h, slots = self.loss_export_fixture(prices=(.4, .2, .5, .5))
+        self.assert_loss_export_bundle(h, slots, 1.5, end_index=3)
+
+    def test_below_reserve_loss_export_cannot_start_twenty_minute_bundle(self):
         h, slots = self.loss_export_fixture()
-        self.assert_loss_export_bundle(h, slots)
+        self.assertFalse(any(w['mode'] == 'ontladen_naar_net' for w in h.build(slots, 1.)))
 
     def test_below_reserve_loss_export_bundle_survives_refresh_and_json_restart(self):
         import json
         from types import SimpleNamespace
         from unittest.mock import patch
-        h, slots = self.loss_export_fixture()
-        baseline = self.assert_loss_export_bundle(h, slots)
-        self.assertEqual(self.assert_loss_export_bundle(h, slots), baseline)
+        # A newly started block must span at least thirty minutes.
+        h, slots = self.loss_export_fixture(prices=(.4, .2, .5, .5))
+        baseline = self.assert_loss_export_bundle(h, slots, 1.5, end_index=3)
+        self.assertEqual(self.assert_loss_export_bundle(h, slots, 1.5, end_index=3), baseline)
         h.c.hass = SimpleNamespace(data={})
         h.c.config_entry = SimpleNamespace(entry_id='loss-export-bundle')
         h.c._store_battery_cycle_state_snapshot(h.now)
@@ -197,7 +202,7 @@ class ApprovedAllocationBundlingTest(unittest.TestCase):
             restarted.c._restore_recent_battery_cycle_state()
         self.assertEqual(restarted.c._battery_cycle_discharge_floor_kwh, 0.)
         self.assertTrue(restarted.c._discharge_session_started)
-        self.assertEqual(self.assert_loss_export_bundle(restarted, slots), baseline)
+        self.assertEqual(self.assert_loss_export_bundle(restarted, slots, 1.5, end_index=3), baseline)
 
     def test_below_reserve_loss_export_respects_home_and_physical_power(self):
         h, slots = self.loss_export_fixture(home=.1)
@@ -216,25 +221,25 @@ class ApprovedAllocationBundlingTest(unittest.TestCase):
         self.assertGreaterEqual(min(e for _, e, _ in trace), 2.-.005)
 
     def test_below_reserve_loss_export_does_not_bridge_fifteen_minutes(self):
-        h, slots = self.loss_export_fixture()
+        h, slots = self.loss_export_fixture(prices=(.5, .5, .2, .5, .5))
         for i, slot in enumerate(slots):
             slot.update(start=h.now+timedelta(minutes=15*i),
                         end=h.now+timedelta(minutes=15*(i+1)), hours=.25)
-        windows = h.build(slots, 1.5)
+        windows = h.build(slots, 3.)
         active = [w for w in windows if w['mode'] == 'ontladen_naar_net']
-        self.assertEqual(len(active), 2, windows)
-        self.assertEqual(active[0]['end'], slots[1]['start'].isoformat())
-        self.assertEqual(active[1]['start'], slots[2]['start'].isoformat())
+        self.assertEqual(len(active), 1, windows)
+        self.assertEqual(active[0]['start'], slots[0]['start'].isoformat())
+        self.assertEqual(active[0]['end'], slots[2]['start'].isoformat())
 
     def test_below_reserve_loss_export_unknown_price_is_hard_boundary(self):
-        h, slots = self.loss_export_fixture()
-        slots[1]['price_known'] = False
-        windows = h.build(slots, 1.)
+        h, slots = self.loss_export_fixture(prices=(.5, .5, .5, .2, .5, .5, .5))
+        slots[3]['price_known'] = False
+        windows = h.build(slots, 3.)
         active = [w for w in windows if w['mode'] == 'ontladen_naar_net']
-        self.assertEqual(len(active), 2, windows)
-        self.assertEqual(active[0]['end'], slots[1]['start'].isoformat())
-        self.assertEqual(active[1]['start'], slots[2]['start'].isoformat())
-        self.assertAlmostEqual(energy_trace(h.now, slots, windows, initial=3.)[-1][1], 2., delta=.005)
+        self.assertEqual(len(active), 1, windows)
+        self.assertEqual(active[0]['start'], slots[0]['start'].isoformat())
+        self.assertEqual(active[0]['end'], slots[3]['start'].isoformat())
+        self.assertAlmostEqual(energy_trace(h.now, slots, windows, initial=5.)[-1][1], 3.5, delta=.005)
 
     def test_below_reserve_loss_export_price_band_is_not_transitive(self):
         h, slots = self.loss_export_fixture()
