@@ -195,8 +195,40 @@ class PlanContinuityTest(unittest.TestCase):
                         instance=c, isolated_cycles=True)
                 charge = [(w['start'], w['end']) for w in result.planned_battery_mode_windows
                           if w['mode'] == 'laden_van_net']
-                self.assertEqual(charge, [(first.isoformat(), (first + timedelta(hours=2, minutes=24)).isoformat())]
-                                 if enough_demand else [], result.battery_planner_engine_reason)
+                # Without the earlier demand, a full refill cannot pay. The
+                # later outlets can still justify a smaller evening purchase.
+                start, end = ((first, first + timedelta(hours=2, minutes=24)) if enough_demand else
+                              (first + timedelta(hours=10, minutes=15), first + timedelta(hours=12, minutes=3)))
+                self.assertEqual(charge, [(start.isoformat(), end.isoformat())],
+                                 result.battery_planner_engine_reason)
+
+    def test_partial_grid_fill_uses_same_rules_at_any_hour(self):
+        for hour in (2, 8, 14, 20):
+            for profitable in (True, False):
+                with self.subTest(hour=hour, profitable=profitable):
+                    now = datetime.fromisoformat('2026-12-06T00:00:00+01:00').replace(hour=hour)
+                    points = [now + timedelta(minutes=15 * i) for i in range(49)]
+                    intervals = [dict(start=a.isoformat(), end=b.isoformat())
+                                 for a, b in zip(points, points[1:])]
+                    fixture = dict(
+                        upcoming_energy_price_windows=[dict(interval, price=.20 if 4 <= i < 8 else
+                            (.50 if profitable else .27), price_known=True)
+                            for i, interval in enumerate(intervals)],
+                        estimated_hourly_home_demand=[dict(interval, estimated_kwh=.625)
+                            for interval in intervals[16:20]],
+                        estimated_hourly_solar_forecast=[],
+                    )
+                    c = coordinator()
+                    c._charge_session_started = False
+                    with patch.dict(c._build_plan_for_horizon.__globals__, optimize_battery_plan=
+                                    partial(optimize_battery_plan, clock=lambda: 0.)):
+                        _, _, result = replay_full_plan(timestamp=now.isoformat(), fixture_data=fixture,
+                            soc=60., reserve=60., max_charge=2.5, profit=.1, tax_deduction=1.,
+                            instance=c, isolated_cycles=True)
+                    charge = [(r['start'], r['end']) for r in result.planned_battery_mode_windows
+                              if r['mode'] == 'laden_van_net']
+                    self.assertEqual(charge, [(points[4].isoformat(), points[8].isoformat())]
+                                     if profitable else [], result.battery_planner_engine_reason)
 
     def test_partial_night_fill_is_found_on_both_sides_of_midnight(self):
         start = datetime.fromisoformat('2026-12-05T22:00:00+01:00')

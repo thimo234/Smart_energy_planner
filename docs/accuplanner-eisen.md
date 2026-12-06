@@ -40,7 +40,9 @@
   en toegestane teruglevering. Elke variant vertrekt vanuit dezelfde gemeten
   cyclusstatus. De gedeelde regels voor SOC, reserve, overgangsmarge,
   winstgevendheid en een lopende laadverplichting blijven van toepassing.
-- Geen nieuwe deelinkoop, behalve de hieronder beschreven nachtelijke terugvaloptie.
+- Gedeeltelijk netladen wordt over de hele horizon met bekende tarieven
+  gezocht, zonder onderscheid tussen dag en nacht. De reserve-, winst- en
+  uitvoeringsvoorwaarden hieronder gelden op elk tijdstip.
   Een alternatief zonneblok moet volledig kunnen
   vullen. Vergelijk kandidaten op de gepubliceerde opdrachten, kosten en
   eindvoorraad bij de gewone én 25% lagere zonneprognose, geplande piek-SOC
@@ -54,15 +56,15 @@
   De volgende ontlaadfase blijft een vooruitblik tot de nieuwe cyclus begint.
 - Zonder gevonden uitvoerbare, rendabele volledige herlading blijft de ingestelde
   ontlaadreserve (60% in de huidige configuratie) gelden. Een aaneengesloten
-  nachtelijk netlaadblok mag dan gedeeltelijk bijladen, ook als de gemeten SOC
+  netlaadblok mag dan gedeeltelijk bijladen, ook als de gemeten SOC
   onder de reserve ligt. Alleen het netdeel dat de reserve daadwerkelijk aanvult
   is vrijgesteld van de winsttoets. Boven de reserve mag maximaal 0,5 kWh
   netinkoop ongebruikt overblijven, zowel in de normale prognose als met 25%
   minder zon. De kosten van die rest tellen volledig mee. Het gebruikte deel
   moet de ingestelde marge halen; zonder rendabel deel komt er geen blok.
   Bij aanvulling vanuit een SOC onder de reserve toetst de planner naast het
-  vraaggestuurde voorstel ook een aaneengesloten verlenging tot 06:00 als die
-  de accu niet volledig vult en alle kwartiertarieven bekend zijn.
+  vraaggestuurde voorstel ook een aaneengesloten verlenging langs bekende
+  tariefgrenzen, zonder vast einduur.
   Zonder de kosten van reserveaanvulling moet
   de variant goedkoper zijn dan wachten zonder netinkoop en minstens dezelfde
   eindvoorraad behouden, ook met 25% minder zon. Het werkelijke vergelijkingsbedrag
@@ -71,7 +73,7 @@
   van de verwachte voorraad ná de uitvoerbare ontlading vóór het laadblok.
   Die voorraad mag boven de reserve liggen en telt eerst mee in de toets op
   rendabel gebruik en de maximale ongebruikte rest. Dit geldt ook voor
-  nachtelijk bijladen zonder voorafgaande ontlading. De planner toetst daarnaast
+  bijladen zonder voorafgaande ontlading. De planner toetst daarnaast
   combinaties van verschillende niveaus van avondontlading en nachtinkoop.
   Die voorstellen hebben geen aparte grens op 90%: de gewone maximale
   acculading, reserve en winsttoets blijven gelden.
@@ -80,9 +82,7 @@
   gemiddelde inkooptarief van dat blok en de ingestelde marge haalt. De dure
   afname ná het laden is geen reden om goedkoop huisverbruik ervóór uit de accu
   te voeden. Een volledige navulling kan dan vanuit een hogere voorraad korter duren.
-  Een gepland blok wordt ook na middernacht opnieuw getoetst aan de actuele
-  gegevens. Vóór 06:00 kan de planner ook in het resterende deel van de
-  lopende nacht zoeken, zonder de volgende nacht uit te sluiten. Verstreken
+  Een gepland blok wordt bij iedere verversing opnieuw getoetst. Verstreken
   tijd telt niet mee en bestaande geldige opdrachten worden niet overgeslagen.
   Zo nodig probeert de planner minder vroeg te
   ontladen om de extra voorraad van het wachtplan te behouden; die extra
