@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from bisect import bisect_right
 from datetime import date, datetime, timedelta
 from copy import copy
 from dataclasses import replace
@@ -3139,13 +3140,24 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                 power = plan['max_charge_kw']
                 options = []
                 if power > 0 and (capacity - initial) / power >= .5:
-                    # No new purchase can pay back after the last possible
-                    # discharge. Filter before spending the two trial slots;
-                    # the executable replay still decides whether it pays.
-                    last_outlet = max((instant(s['end']) for s in slots
-                        if s.get('price_known', True) and (float(s['net_solar_kwh']) < -1e-9
-                            or (self._cycle_export_enabled and float(s['export_price']) > 0.))),
-                        default=instant(now))
+                    # Rank blocks with enough later discharge capacity before
+                    # cheaper blocks that would leave purchased energy unused.
+                    # This optimistic screen only orders the two trials; the
+                    # executable replay still decides whether either pays.
+                    outlet_starts, outlet_ends, outlet_kwh = [], [], [0.]
+                    for slot in slots:
+                        if not slot.get('price_known', True):
+                            continue
+                        limit = plan['max_discharge_kw'] * float(slot['hours'])
+                        demand = max(0., -float(slot['net_solar_kwh']))
+                        if self._cycle_export_enabled and float(slot['export_price']) > 0.:
+                            demand = limit
+                        if (usable := min(demand, limit)) > 1e-9:
+                            outlet_starts.append(instant(slot['start']))
+                            outlet_ends.append(instant(slot['end']))
+                            outlet_kwh.append(outlet_kwh[-1] + usable)
+                    last_outlet = outlet_ends[-1] if outlet_ends else instant(now)
+                    usable_above_reserve = capacity - plan['no_charge_reserve_kwh']
                     duration = timedelta(hours=(capacity - initial) / power)
                     for slot in slots:
                         start = max(now, slot['start'])
@@ -3155,8 +3167,15 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                             continue
                         block = self._contiguous_grid_extension(slots, start, capacity - initial, power)
                         if block:
-                            options.append((block[0]['price'], key, instant(block[0]['end'])))
-                for _, key, end in sorted(options)[:2]:
+                            end = instant(block[0]['end'])
+                            outlet = bisect_right(outlet_ends, end)
+                            later_kwh = outlet_kwh[-1] - outlet_kwh[outlet]
+                            if outlet < len(outlet_starts) and outlet_starts[outlet] < end:
+                                elapsed_fraction = ((end - outlet_starts[outlet])
+                                                    / (outlet_ends[outlet] - outlet_starts[outlet]))
+                                later_kwh -= elapsed_fraction * (outlet_kwh[outlet + 1] - outlet_kwh[outlet])
+                            options.append((later_kwh + .005 < usable_above_reserve, block[0]['price'], key, end))
+                for _, _, key, end in sorted(options)[:2]:
                     yield 'grid', frozenset(s['start'] for s in slots
                         if instant(s['end']) > key[2] and instant(s['start']) < end), key
             # Keep additional matched trials behind the existing grid trial.

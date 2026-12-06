@@ -158,6 +158,46 @@ class PlanContinuityTest(unittest.TestCase):
                  ).total_seconds() / 3600
         self.assertAlmostEqual(hours * 2.5, 7.3, delta=.005)
 
+    def test_morning_refill_after_restart_is_not_crowded_out_by_cheaper_evening(self):
+        now = datetime.fromisoformat('2026-12-06T07:54:00+01:00')
+        first = now.replace(hour=8, minute=0)
+        intervals = [dict(start=(first + timedelta(minutes=15 * i)).isoformat(),
+                          end=(first + timedelta(minutes=15 * (i + 1))).isoformat())
+                     for i in range(64)]
+        prices = [.65] * len(intervals)
+        prices[:12] = [.20 if i % 4 != 3 else .22 for i in range(12)]
+        prices[41:51] = [.07] * 10
+        for enough_demand, overlap in ((True, False), (False, False), (True, True)):
+            with self.subTest(enough_demand=enough_demand, overlap=overlap):
+                price_windows = [dict(interval, price=price, price_known=True)
+                                 for interval, price in zip(intervals, prices)]
+                demand_windows = [dict(interval, estimated_kwh=.625 if
+                    (enough_demand and 34 <= i < 41) or 51 <= i < 55 else 0.)
+                    for i, interval in enumerate(intervals)]
+                if overlap:
+                    price_windows = price_windows[:48] + [dict(intervals[48], end=intervals[51]['end'],
+                        price=.40, price_known=True)] + price_windows[52:]
+                    for i in range(40, 48):
+                        price_windows[i]['price'] = .01
+                    demand_windows = [dict(intervals[i], estimated_kwh=.625) for i in range(32, 40)] + [
+                        dict(intervals[48], end=intervals[51]['end'], estimated_kwh=2.5),
+                        dict(intervals[52], end=intervals[59]['end'], estimated_kwh=1.5),
+                    ]
+                fixture = dict(upcoming_energy_price_windows=price_windows,
+                               estimated_hourly_home_demand=demand_windows,
+                               estimated_hourly_solar_forecast=[])
+                c = coordinator()
+                c._charge_session_started = False
+                with patch.dict(c._build_plan_for_horizon.__globals__, optimize_battery_plan=partial(
+                        optimize_battery_plan, clock=lambda: 0.)):
+                    _, _, result = replay_full_plan(timestamp=now.isoformat(), fixture_data=fixture,
+                        soc=40., reserve=60., max_charge=2.5, profit=.1, tax_deduction=1.,
+                        instance=c, isolated_cycles=True)
+                charge = [(w['start'], w['end']) for w in result.planned_battery_mode_windows
+                          if w['mode'] == 'laden_van_net']
+                self.assertEqual(charge, [(first.isoformat(), (first + timedelta(hours=2, minutes=24)).isoformat())]
+                                 if enough_demand else [], result.battery_planner_engine_reason)
+
     def test_partial_night_fill_is_found_on_both_sides_of_midnight(self):
         start = datetime.fromisoformat('2026-12-05T22:00:00+01:00')
         points = [start + timedelta(minutes=15 * i) for i in range(193)]
