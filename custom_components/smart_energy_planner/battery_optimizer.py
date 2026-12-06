@@ -887,7 +887,7 @@ def optimize_battery_plan(*, candidates, simulate, settings, clock=monotonic,
                           deadline_fallback=None, validate_first_continuation=False,
                           active_home_discharge_end=None, published_plan=(),
                           replay_published=None, replay_proposal=None, validate_published=None,
-                          replay_baseline='reserve_only',
+                          replay_baseline='reserve_only', repair_active_bounded_fill=False,
                           background_search=False, stop_requested=lambda: False):
     """Return the best validated candidate found within the search budget.
 
@@ -1112,6 +1112,10 @@ def optimize_battery_plan(*, candidates, simulate, settings, clock=monotonic,
             return candidate, 'plan_improved' if published else 'background_plan_validated'
         if published is not None:
             return published, 'plan_retained'
+        if repair_active_bounded_fill and published_key and not check_incumbent:
+            # Exact revalidation can use up the budget before the live fill
+            # gets a chance to rebuild its downstream discharge.
+            deadline = clock() + max_seconds
 
     def repeats_rejected_commands(windows):
         return rejected_published and command_key(

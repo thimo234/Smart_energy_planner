@@ -2991,13 +2991,38 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
             if bounded_active:
                 yield 'finish_partial_grid_fill', None
                 floor = matching_floor('finish_partial_grid_fill')
-                if bounded_prefill is not None:
-                    yield 'bounded_grid_continuation', bounded, ('bounded_grid_continuation', *bounded,
-                                                                 floor or reserve, bounded_prefill)
-                else:
-                    yield 'bounded_grid_continuation', bounded
-                    if floor is not None:
-                        yield 'bounded_grid_continuation', bounded, ('bounded_grid_continuation', *bounded, floor)
+                # Retry the live fill with a freshly sized discharge, not the
+                # published discharge that assumed energy we haven't received.
+                # A longer variant starts now and is admitted by the same
+                # two-weather profitability and inventory checks as the old end.
+                tick = instant(now)
+                morning = instant(now.replace(hour=6, minute=0, second=0, microsecond=0))
+                # A prefill floor ties this window to an already approved
+                # discharge/refill pair; don't resize that separate recipe.
+                limit = tick if bounded_prefill is not None else min(
+                    morning, tick + timedelta(hours=max(0., capacity - initial - .006) / plan['max_charge_kw']))
+                cursor, ends = tick, []
+                for slot in plan['slots']:
+                    end = instant(slot['end'])
+                    if end <= cursor:
+                        continue
+                    if (cursor >= limit or instant(slot['start']) > cursor
+                            or not slot.get('price_known', True)):
+                        break
+                    cursor = min(end, limit)
+                    if cursor > bounded[1]:
+                        ends.append(cursor)
+                for end in (bounded[1], *reversed(ends)):
+                    if recipe is not None and end != recipe[2]:
+                        continue
+                    window = bounded[0], end
+                    key = ('bounded_grid_continuation', *window)
+                    if bounded_prefill is not None:
+                        yield 'bounded_grid_continuation', window, (*key, floor or reserve, bounded_prefill)
+                    else:
+                        yield 'bounded_grid_continuation', window, key
+                        if floor is not None:
+                            yield 'bounded_grid_continuation', window, (*key, floor)
                 return
             if compare_grid_extension:
                 yield 'finish_partial_grid_fill', None
@@ -3210,12 +3235,13 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                 recipe = (*recipe[:2], max(instant(now), recipe[2]))
             if recipe[0] in ('partial_overnight_refill', 'bounded_grid_continuation') and len(recipe) > 2:
                 start, end = recipe[1:3]
-                if bounded_active and bounded == (start, end):
+                if bounded_active and start <= instant(now) and (
+                        recipe[0] == 'bounded_grid_continuation' or bounded == (start, end)):
                     # Respect the already-running direction and recompute its
                     # reserve comparison from current SOC.
-                    return next((v for v in candidates() if len(v) == 3
+                    return next((v for v in candidates(recipe) if len(v) == 3
                                  and v[0] == 'bounded_grid_continuation' and len(v[2]) == len(recipe)),
-                                ('bounded_grid_continuation', bounded))
+                                ('bounded_grid_continuation', bounded) if bounded == (start, end) else None)
                 if recipe[0] == 'partial_overnight_refill' and start >= instant(now) and not continuing:
                     if bounded_pending and bounded != (start, end):
                         return None
@@ -3449,6 +3475,7 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                 validate_published=revalidate_commands,
                 replay_published=(lambda: replay_recipe(incumbent_recipe)) if incumbent_recipe else None,
                 replay_baseline='finish_partial_grid_fill' if bounded_active else 'reserve_only',
+                repair_active_bounded_fill=bounded_active,
                 replay_proposal=(lambda: replay_recipe(background_proposal)) if background_proposal else None,
                 background_search=background_search, stop_requested=stop_requested)
             if selected is None:

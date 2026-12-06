@@ -168,6 +168,13 @@ geverifieerd is. Lees ook de open punten onderaan.
   bij een bruikbare SOC-stijging over een aaneengesloten laadinterval. Gebruik
   dan het waargenomen gemiddelde laadvermogen (nooit boven het ingestelde
   maximum). Een eenmaal gestopt blok wordt niet achteraf als doorlopend gezien.
+- Als een lopend, gedeeltelijk nachtelijk netlaadblok achterblijft en het oude
+  plan niet meer valideert, bereken de ontlading opnieuw vanuit gemeten SOC.
+  Toets ook aansluitende verlengingen binnen het nachtvenster. Verleng alleen
+  met bekende tarieven en voldoende rendabel eigen verbruik boven de reserve,
+  onder dezelfde fysieke limieten en winsttoetsen als het oorspronkelijke blok.
+  Een passend deelblok mag doorlopen; 100% is geen verplicht eindpunt als de
+  extra lading niet verantwoord kan worden benut.
 - Als de zoeklimiet al verstreken is, mag één voortzettingskandidaat voor het
   lopende blok nog aan de normale uitvoerbaarheids- en tariefcontroles worden
   getoetst. Neem geen oud commando blind over en start hiermee geen nieuw blok.
