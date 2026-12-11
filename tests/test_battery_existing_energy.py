@@ -1,4 +1,4 @@
-"""Reserve redispatch may use measured stock below cost without admitting a new cycle."""
+"""Expired household stock and unexpired commitments have different margin rules."""
 from datetime import datetime, timedelta
 import unittest
 
@@ -35,7 +35,7 @@ class ExistingEnergyTest(unittest.TestCase):
             slot.update(net_solar_kwh=-.5 if i != 3 else 0., solar_kwh=0.,
                         import_price=(.95, .95, .20, .20, .80, .80, .81, .81)[min(i, 7)],
                         export_price=.02, price_known=True)
-        c = self.instance(.50)
+        c = self.instance(.10)  # The still-linked outlet must independently meet margin.
         start, end = slots[2]['start'], slots[3]['end']
         # Retain the original boundary even after a refresh shortened the
         # actionable part of that block because of lower household demand.
@@ -94,6 +94,7 @@ class ExistingEnergyTest(unittest.TestCase):
                     slot.update(net_solar_kwh=-1., solar_kwh=0., import_price=price,
                                 export_price=.02)
                 c = self.instance()
+                c._released_window_kwh = lambda now: 1.
                 c._battery_cycle_discharge_floor_kwh = 4.
                 windows, _ = c._build_mode_windows_from_hourly_plan(
                     slots=slots, now=now, planned_solar_charge_windows=[],
@@ -135,9 +136,11 @@ class ExistingEnergyTest(unittest.TestCase):
 
     def test_feedback_reserve_cycle_uses_below_cost_home_and_guards_loss_export(self):
         acquisition_price = .50
+        c = self.instance(acquisition_price)
+        c._released_window_kwh = lambda now: 1.5
         now, slots, result = replay_full_plan(
             '2026_09_29_blocked_cycle', '2026-09-29T09:02:57.501039+02:00',
-            soc=75, instance=self.instance(acquisition_price), reserve=60, max_charge=2.5,
+            soc=75, instance=c, reserve=60, max_charge=2.5,
             tax_deduction=.11, isolated_cycles=True,
         )
         windows = result.planned_battery_mode_windows
@@ -162,7 +165,7 @@ class ExistingEnergyTest(unittest.TestCase):
         self.assertLess(minimum_energy, 6.05)
         self.assertLessEqual(max(e for _, e, _ in trace), 10.005)
 
-    def test_full_replan_preserves_published_home_block(self):
+    def test_full_replan_rejects_below_margin_unexpired_home_block(self):
         c = self.instance(.50)
         timestamp = '2026-09-29T09:02:57.501039+02:00'
         now = datetime.fromisoformat(timestamp)
@@ -178,8 +181,7 @@ class ExistingEnergyTest(unittest.TestCase):
         )
         windows = result.planned_battery_mode_windows
         home = [w for w in windows if w['mode'] == 'ontladen' and not w.get('standby')]
-        self.assertTrue(home, windows)
-        self.assertEqual(datetime.fromisoformat(home[0]['start']), start)
+        self.assertFalse(home, windows)
         self.assertIsNone(result.next_charge_window_start)
         self.assertFalse(any(w['mode'] == 'ontladen_naar_net' for w in windows))
         self.assertGreaterEqual(min(e for _, e, _ in energy_trace(now, slots, windows,

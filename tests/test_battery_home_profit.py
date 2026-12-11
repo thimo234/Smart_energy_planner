@@ -1,5 +1,6 @@
-"""Reserve redispatch may use stock below cost, without waiving export rules."""
+"""Only a measured, expired household receipt waives the dispatch margin."""
 import unittest
+from datetime import timedelta
 
 import test_battery_bound_cycle_policy as bound_policy
 from test_battery_energy_accounting import energy_trace
@@ -22,8 +23,77 @@ class HouseholdProfitTest(unittest.TestCase):
         self.assertAlmostEqual(energy_trace(h.now, slots, windows, initial=10.)[-1][1], 10.)
         return windows
 
+    def test_unlinked_stock_still_needs_its_margin(self):
+        h = self.fixture()
+        self.assert_no_discharge(h, h.slots(count=4, home=1., price=.15))
+
+    def test_unpriced_stock_cannot_discharge_into_nonpositive_import(self):
+        h = self.fixture(cost=None)
+        h.c._released_window_kwh = lambda now: 1.5
+        for price in (-.01, 0.):
+            with self.subTest(price=price):
+                self.assert_no_discharge(h, h.slots(count=2, home=1., price=price))
+
+    def test_expired_outlet_waives_only_its_measured_remainder(self):
+        h = self.fixture()
+        h.c._released_window_kwh = lambda now: 1.5
+        slots = h.slots(count=4, home=1., price=.15)
+        windows = h.build(slots, 8.)
+        self.assertAlmostEqual(energy_trace(h.now, slots, windows, initial=10.)[-1][1], 8.5)
+
+    def test_waived_home_command_cannot_unlock_implicit_pv_topup(self):
+        h = self.fixture()
+        h.c._released_window_kwh = lambda now: 1.
+        slots = h.slots(count=3, home=1., price=.15)
+        slots[0]['import_price'] = .21
+        slots[1].update(solar_kwh=1., net_solar_kwh=1., demand_kwh=0.)
+        windows = h.build(slots, 5.)
+        self.assertTrue(any(w['mode'] == 'ontladen' for w in windows), windows)
+        self.assertFalse(any(w['mode'].startswith('laden') for w in windows), windows)
+
+    def test_preview_cannot_spend_the_measured_remainder_again(self):
+        h = self.fixture()
+        h.c._released_window_kwh = lambda now: 1.
+        slots = h.slots(count=4, home=1., price=.15)
+        actual = [dict(start=slots[0]['start'].isoformat(), end=slots[0]['end'].isoformat(), mode='ontladen')]
+        preview = h.c._estimate_unknown_price_plan(slots=slots, now=h.now, actual_windows=actual,
+            initial_energy=8., capacity=8., max_charge=2., max_discharge=2., reserve=4.,
+            min_profit=.1, preview_start=slots[1]['start'])
+        self.assertFalse(any(w['mode'] == 'ontladen' for w in preview), preview)
+
+    def test_expired_home_allowance_does_not_spend_a_full_cycles_reserve(self):
+        h = self.fixture()
+        h.c._battery_cycle_discharge_floor_kwh = 0.
+        h.c._released_window_kwh = lambda now: 3.
+        slots = h.slots(count=4, home=1., price=.15)
+        windows = h.build(slots, 5.)
+        self.assertAlmostEqual(energy_trace(h.now, slots, windows, initial=7.)[-1][1], 6.)
+        self.assertFalse(any(w['mode'] == 'ontladen_naar_net' for w in windows), windows)
+
+    def test_partial_pv_basis_limits_unreleased_household_stock(self):
+        h = self.fixture(cost=.05)
+        h.c._partial_pv_stock = dict(quantity=3., basis=.30, reserve=4.)
+        h.c._released_window_kwh = lambda now: 1.5
+        slots = h.slots(count=4, home=1., price=.15)
+        windows = h.build(slots, 8.)
+        self.assertAlmostEqual(energy_trace(h.now, slots, windows, initial=10.)[-1][1], 8.5)
+
+    def test_expired_remainder_continues_adjacent_home_block_before_later_peak(self):
+        h = self.fixture()
+        h.c._released_window_kwh = lambda now: 1.
+        past = (h.now - timedelta(hours=1)).isoformat()
+        h.c._battery_block_timing = {'windows': [dict(start=past, end=h.now.isoformat(),
+                                                       mode='ontladen')]}
+        slots = h.slots(count=2, home=1., price=.12)
+        slots[1]['import_price'] = .21
+        windows = h.build(slots, 5.)
+        home = [w for w in windows if w['mode'] == 'ontladen' and not w.get('standby')]
+        self.assertEqual([(w['start'], w['end']) for w in home],
+                         [(slots[0]['start'].isoformat(), slots[0]['end'].isoformat())])
+
     def test_household_can_use_stock_below_cost_without_spending_reserve(self):
         h = self.fixture()
+        h.c._released_window_kwh = lambda now: 4.
         slots = h.slots(count=4, home=1., price=.15)
         windows = h.build(slots, 8.)
         self.assertTrue(any(w['mode'] == 'ontladen' for w in windows), windows)
@@ -38,6 +108,7 @@ class HouseholdProfitTest(unittest.TestCase):
 
     def test_just_below_minimum_is_allowed_for_measured_stock(self):
         h = self.fixture()
+        h.c._released_window_kwh = lambda now: 4.
         windows = h.build(h.slots(count=4, home=1., price=.33199), 8.)
         self.assertTrue(any(w['mode'] == 'ontladen' for w in windows), windows)
 
@@ -64,6 +135,7 @@ class HouseholdProfitTest(unittest.TestCase):
 
     def test_below_cost_household_leg_does_not_unlock_export(self):
         h = self.fixture()
+        h.c._released_window_kwh = lambda now: 4.
         slots = h.slots(count=4, home=1., price=.15)
         for slot in slots:
             slot['export_price'] = .80
@@ -87,6 +159,7 @@ class HouseholdProfitTest(unittest.TestCase):
 
     def test_estimated_prices_do_not_unlock_below_cost_redispatch(self):
         h = self.fixture()
+        h.c._released_window_kwh = lambda now: 4.
         slots = h.slots(count=4, home=1., price=.15)
         for slot in slots:
             slot['price_known'] = False
@@ -94,5 +167,6 @@ class HouseholdProfitTest(unittest.TestCase):
 
     def test_new_cycle_profit_proof_does_not_use_relaxed_redispatch(self):
         h = self.fixture()
+        h.c._released_window_kwh = lambda now: 4.
         h.c._battery_require_profitable_cycle = True
         self.assert_no_discharge(h, h.slots(count=4, home=1., price=.311))

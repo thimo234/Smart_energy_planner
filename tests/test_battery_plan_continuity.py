@@ -673,6 +673,40 @@ class ExactPublishedSuffixTest(unittest.TestCase):
             replay_proposal=lambda: fixture.old)
         self.assertIs(winner, fixture.new)
 
+    def test_fixed_home_suffix_needs_enough_released_stock_for_actual_command(self):
+        fixture = PlanContinuityTest()
+        fixture.setUp()
+        slot = dict(fixture.slots[2], import_price=.18)
+        window = fixture.plans[fixture.old][1]
+        for quantity in (0., 1., 2.):
+            with self.subTest(quantity=quantity):
+                score = evaluate_battery_plan([slot], [window], now=slot['start'], initial=2.,
+                    capacity=2., max_charge=2., max_discharge=2., minimum_profit=.04,
+                    fixed_history=dict(basis=.20), released_home_kwh=quantity)
+                self.assertEqual(score is not None, quantity == 2.)
+
+    def test_fixed_home_replay_cannot_reuse_one_receipt_in_two_slots(self):
+        fixture = PlanContinuityTest()
+        fixture.setUp()
+        slots = [dict(s, import_price=.18, demand_kwh=1., net_solar_kwh=-1.) for s in fixture.slots]
+        window = dict(start=fixture.now.isoformat(), end=(fixture.now + timedelta(hours=2)).isoformat(), mode='ontladen')
+        settings = dict(now=slots[0]['start'], initial=3., capacity=3., max_charge=2., max_discharge=2.,
+                        minimum_profit=.04, fallback_reserve=1., fixed_history=dict(basis=.20))
+        self.assertIsNone(evaluate_battery_plan(slots, [window], released_home_kwh=1., **settings))
+        self.assertIsNotNone(evaluate_battery_plan(slots, [window], released_home_kwh=2., **settings))
+
+    def test_measured_pv_outlet_cannot_waive_a_new_purchase_or_export(self):
+        fixture = PlanContinuityTest()
+        fixture.setUp()
+        slots = [dict(s, import_price=.18, export_price=.15) for s in fixture.slots]
+        window = fixture.plans[fixture.old][1]
+        settings = dict(now=slots[0]['start'], initial=3., capacity=6., max_charge=2., max_discharge=2.,
+                        minimum_profit=.04, fallback_reserve=1., acquired_pv=dict(quantity=2., basis=.20, reserve=1.),
+                        released_home_kwh=2.)
+        self.assertIsNotNone(evaluate_battery_plan(slots, [window], **settings))
+        self.assertIsNone(evaluate_battery_plan(slots, [{**window, 'mode': 'ontladen_naar_net'}], **settings))
+        self.assertIsNone(evaluate_battery_plan(slots, fixture.plans[fixture.old], **settings))
+
     def test_exact_export_rejects_an_unknown_or_unprofitable_subslot_tariff(self):
         fixture = PlanContinuityTest()
         fixture.setUp()
@@ -681,7 +715,7 @@ class ExactPublishedSuffixTest(unittest.TestCase):
         window = {**fixture.plans[fixture.old][1], 'mode': 'ontladen_naar_net'}
         settings = dict(now=slot['start'], initial=2., capacity=2., max_charge=2.,
                         max_discharge=2., minimum_profit=.04,
-                        fixed_history=dict(basis=.20, redispatch=False))
+                        fixed_history=dict(basis=.20))
         for floor in (None, .21, .30):
             with self.subTest(floor=floor):
                 slot['export_price_floor'] = floor
@@ -696,7 +730,7 @@ class ExactPublishedSuffixTest(unittest.TestCase):
         window = {**fixture.plans[fixture.old][1], 'mode': 'ontladen_naar_net'}
         settings = dict(now=slot['start'], capacity=3., max_charge=2., max_discharge=2.,
                         fallback_reserve=2., minimum_profit=.04,
-                        fixed_history=dict(basis=.20, redispatch=False))
+                        fixed_history=dict(basis=.20))
         for committed, initial, tariff, home_price, expected in (
                 (True, 2., .15, .35, True), (False, 2., .15, .35, False),
                 (True, 2.5, .15, .35, False), (True, 2., None, .35, False),
@@ -719,7 +753,7 @@ class ExactPublishedSuffixTest(unittest.TestCase):
                     simulate={fixed: [pv], source: [pv] if matching else []}.get,
                     settings=dict(slots=fixture.slots, now=fixture.now, initial=0., capacity=2.,
                                   max_charge=2., max_discharge=2., minimum_profit=.04),
-                    candidate_settings=lambda v: {'fixed_history': dict(basis=None, redispatch=False)}
+                    candidate_settings=lambda v: {'fixed_history': dict(basis=None)}
                         if v is fixed else {},
                     published_plan=[pv], validate_published=lambda: fixed,
                     replay_published=lambda: source)

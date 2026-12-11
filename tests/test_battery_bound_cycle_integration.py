@@ -23,13 +23,13 @@ def scenario(count=16, demand_hours=12, charging=False, unknown_from=None):
     return rows
 
 
-def replay(c, slots, soc=100., reserve=70., now=NOW, max_charge=2.5):
+def replay(c, slots, soc=100., reserve=70., now=NOW, max_charge=2.5, live=False):
     with patch('test_battery_energy_accounting.feedback_slots', return_value=(now, slots)):
         return replay_full_plan('2026_09_19_morning', now.isoformat(), soc=soc,
             reserve=reserve, profit=.10, max_charge=max_charge,
             tax_deduction=.79, external_demand=[dict(start=s['start'].isoformat(),
                 end=s['end'].isoformat(), estimated_kwh=s['demand_kwh']) for s in slots],
-            instance=c, isolated_cycles=True)[2]
+            instance=c, isolated_cycles=True, live_battery_replan=live)[2]
 
 
 class BoundCycleIntegrationTest(unittest.TestCase):
@@ -98,6 +98,75 @@ class BoundCycleIntegrationTest(unittest.TestCase):
                         if expected == 'ontladen':
                             trace = energy_trace(NOW, slots, active, initial=soc/10, max_charge=2.5)
                             self.assertGreaterEqual(min(e for _, e, _ in trace), 7.-.005)
+
+    def test_expired_leftover_does_not_block_independent_refill_or_reverse_it(self):
+        for outlet, floor, admitted in ((.80, 5., True), (.80, 0., True), (.16, 5., False)):
+            with self.subTest(outlet=outlet, floor=floor):
+                slots = scenario(count=16, charging=True)
+                for slot in slots:
+                    if slot['demand_kwh']:
+                        slot['import_price'] = outlet
+                c = self.new()
+                c._battery_grid_charge_price = .30
+                c._battery_cycle_discharge_floor_kwh = floor
+                c._released_window_kwh = lambda now: .5
+                result = replay(c, slots, soc=80., reserve=70.)
+                def active(result):
+                    return [w for w in result.planned_battery_mode_windows
+                            if w['mode'] != 'accu_uit' and not w.get('standby')]
+                commands = active(result)
+                buys = [w for w in commands if w['mode'] == 'laden_van_net']
+                self.assertEqual(bool(buys), admitted, commands)
+                if admitted:
+                    self.assertEqual(commands[0]['mode'], 'laden_van_net')
+                    self.assertTrue(any(w['mode'] == 'ontladen' for w in commands))
+                    tick = datetime.fromisoformat(buys[0]['start']) + timedelta(minutes=5)
+                    c.data = result
+                    with patch.object(c, '_start_background_battery_search'):
+                        next_plan = replay(c, slots, soc=82., reserve=70., now=tick, live=True)
+                    current = next(w for w in next_plan.planned_battery_mode_windows
+                                   if datetime.fromisoformat(w['start']) <= tick < datetime.fromisoformat(w['end']))
+                    self.assertEqual(current['mode'], 'laden_van_net', active(next_plan))
+
+    def test_measured_linked_receipt_changes_executable_home_only_after_expiry(self):
+        start = NOW - timedelta(hours=3)
+        charge_end = start + timedelta(hours=1)
+        for expiry, allowed in ((NOW, .75), (NOW + timedelta(minutes=15), 0.)):
+            with self.subTest(expiry=expiry):
+                c = self.new()
+                c._battery_grid_charge_price = .30
+                c._battery_cycle_discharge_floor_kwh = 5.
+                meter = [None, 10.]
+                c._observe_window_energy(start, 8., 2.5, meter)
+                original = [dict(start=start.isoformat(), end=charge_end.isoformat(), mode='laden_van_net'),
+                            dict(start=(NOW - timedelta(hours=1)).isoformat(), end=expiry.isoformat(), mode='ontladen')]
+                c._publish_window_commands(start, original)
+                c._observe_window_energy(charge_end, 9., 2.5, meter)
+                c._publish_window_commands(charge_end, original[1:])
+                slots = scenario(count=6)
+                for slot in slots:
+                    slot['import_price'] = .15
+                plan = replay(c, slots, soc=87.5)
+                commands = plan.planned_battery_mode_windows
+                self.assertAlmostEqual(c._released_window_kwh(NOW), allowed)
+                self.assertFalse(any(w['mode'] in ('laden_van_net', 'ontladen_naar_net') for w in commands))
+                self.assertAlmostEqual(energy_trace(NOW, slots, commands, initial=8.75)[-1][1],
+                                       8.75 - allowed, places=5)
+
+    def test_published_home_suffix_cannot_outlive_its_measured_allowance(self):
+        slots = scenario(count=6)
+        for row in slots:
+            row['import_price'] = .15
+        for quantity in (0., 1.5):
+            with self.subTest(quantity=quantity):
+                c = self.new()
+                c._battery_grid_charge_price = .30
+                c._released_window_kwh = lambda now: quantity
+                c._battery_block_timing = {'windows': [dict(start=NOW.isoformat(),
+                    end=slots[2]['end'].isoformat(), mode='ontladen')]}
+                result = replay(c, slots, soc=100., reserve=70.)
+                trace = energy_trace(NOW, slots, result.planned_battery_mode_windows, initial=10.)
+                self.assertAlmostEqual(trace[-1][1], 10. - quantity, places=3)
 
     def test_slow_grid_fill_is_extended_before_the_published_end(self):
         start = NOW - timedelta(hours=1)

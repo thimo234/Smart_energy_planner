@@ -650,7 +650,7 @@ def evaluate_battery_plan(slots, windows, *, now, initial, capacity, max_charge,
                           minimum_profit=None, allow_refill_backed_discharge=False,
                           committed_grid_fill=False, bounded_grid_fill=False, on_reject=None,
                           fixed_history=None, require_known_export=False, physical_reserve=None, partial_solar=False,
-                          acquired_pv=None):
+                          acquired_pv=None, released_home_kwh=0.):
     """Replay published commands using import and export rates separately.
 
     Baseline and candidates have identical idle-grid costs, so only battery
@@ -722,6 +722,11 @@ def evaluate_battery_plan(slots, windows, *, now, initial, capacity, max_charge,
     previous_end = now
     standby_energy = 0.
     fixed_basis = fixed_history['basis'] if fixed_history is not None else None
+    # Enforce isolation here as well as in candidate generation. A fresh
+    # charge anywhere in the evaluated commands disables this outlet.
+    released_kwh = (min(released_home_kwh, max(0., initial - max(reserve, historical_reserve)))
+                    if released_home_kwh > 0. and not partial_solar
+                    and not any(w['mode'] in (GRID, SOLAR) for w in windows) else 0.)
     i = 0
     for window in windows:
         mode = window['mode']
@@ -846,7 +851,9 @@ def evaluate_battery_plan(slots, windows, *, now, initial, capacity, max_charge,
                 if mode == EXPORT and (require_known_export or fixed_history is not None or pv_left) and (
                         export_floor is None or not isfinite(export_floor) or export_floor <= 0):
                     return reject('missing_or_nonpositive_export_tariff')
-                if pv_left:
+                released_home = (not standby and mode == HOME and tariff_in > 0 and home_kw > 0
+                                 and released_kwh > 0. and home_kw * hours <= released_kwh + 1e-9)
+                if pv_left and not released_home:
                     # Even a fresh command using a different recipe/end must pay
                     # the measured PV stock's margin and respect its original floor.
                     basis = pv_cost / pv_stock if blend_pv and pv_stock > 1e-9 else historical_basis
@@ -862,11 +869,10 @@ def evaluate_battery_plan(slots, windows, *, now, initial, capacity, max_charge,
                         return reject('published_discharge_no_outlet')
                     uses_home = mode == HOME or home_kw > 1e-9
                     margin = (fixed_basis + minimum_profit if fixed_basis is not None else 0.)
-                    redispatch = fixed_history['redispatch'] and not standby and mode == HOME
                     # Preserve the committed full cycle's below-reserve export
                     # exception, but never waive the simultaneous home margin.
                     loss_completion = committed_full and not grid_fill and stock <= reserve + 1e-9
-                    if ((uses_home and (tariff_in <= 0 or (not redispatch and tariff_in + 1e-9 < margin)))
+                    if ((uses_home and (tariff_in <= 0 or (not released_home and tariff_in + 1e-9 < margin)))
                             or (mode == EXPORT and not loss_completion and export_floor + 1e-9 < margin)):
                         return reject('published_discharge_tariff')
                 protected_floor = max(floor, historical_reserve) if historical_quantity else floor
@@ -895,6 +901,7 @@ def evaluate_battery_plan(slots, windows, *, now, initial, capacity, max_charge,
                 if energy > EPSILON:
                     night_grid, solar_in_fill = False, 0.
                 stock -= energy
+                released_kwh = max(0., released_kwh - energy)
                 if pv_left:
                     pv_left = min(pv_left, max(0., stock - historical_reserve))
                 if fixed_history is not None and stock <= .01:
@@ -1039,6 +1046,8 @@ def optimize_battery_plan(*, candidates, simulate, settings, clock=monotonic,
         profit_outlook = policy.pop('profit_outlook', windows)
         if validated_outlook is not None:
             profit_outlook = validated_outlook
+        if policy.get('released_home_kwh') and any(w['mode'] in (GRID, SOLAR) for w in profit_outlook):
+            policy['released_home_kwh'] = 0.  # Even when cutoff hides the later purchase.
         check_reversal = policy.pop('check_solar_reversal', False)
         require_solar_completion = policy.pop('require_solar_completion', False)
         normal = evaluate_battery_plan(windows=windows, on_reject=mark, **policy)

@@ -1,0 +1,272 @@
+"""Only measured charge for its original household outlet may become available."""
+import asyncio
+import json
+import unittest
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+from datetime import datetime, timedelta, timezone
+
+from test_battery_energy_accounting import coordinator, replay_full_plan
+from custom_components.smart_energy_planner import coordinator as module
+
+
+START = datetime(2026, 12, 11, 12, tzinfo=timezone.utc)
+
+
+def hour(h):
+    return START + timedelta(hours=h)
+
+
+def window(a, b, mode, **flags):
+    return dict(start=hour(a).isoformat(), end=hour(b).isoformat(), mode=mode, **flags)
+
+
+class WindowReceiptTest(unittest.TestCase):
+    def test_missing_soc_in_ordinary_planner_entry_withholds_even_previous_credit(self):
+        c = coordinator()
+        settings = dict(instance=c, isolated_cycles=True, tax_deduction=1.)
+        replay_full_plan(**settings)
+        plan = [window(0, 1, 'laden_van_net'), window(2, 3, 'ontladen')]
+        c._observe_window_energy(hour(0), 4., 3., 'battery')
+        c._publish_window_commands(hour(0), plan)
+        c._observe_window_energy(hour(1), 4.8, 3., 'battery')
+        c._observe_window_energy(hour(3), 4.8, 3., 'battery')
+        self.assertAlmostEqual(c._released_window_kwh(hour(3)), .8)
+        replay_full_plan(**settings, soc=None)
+        self.assertEqual(c._released_window_kwh(hour(3)), 0.)
+
+    def test_planner_requires_a_current_report_beyond_expiry_before_releasing(self):
+        c = coordinator()
+        settings = dict(instance=c, isolated_cycles=True, tax_deduction=1.)
+        now, _, _ = replay_full_plan(**settings)
+        start = now - timedelta(minutes=30)
+        home = start + timedelta(minutes=10)
+        expiry = now - timedelta(minutes=1)
+        def plan_with_report(sample):
+            build = c._build_plan
+            with patch.object(c, '_build_plan', side_effect=lambda **kw: build(**kw, window_sample_at=sample)):
+                replay_full_plan(timestamp=now.isoformat(), soc=68., **settings)
+        def seed():
+            c._window_receipts = None
+            c._observe_window_energy(start, 6.7, 3., [None, 10.])
+            c._publish_window_commands(start, [dict(start=start.isoformat(), end=home.isoformat(),
+                mode='laden_van_net'), dict(start=home.isoformat(), end=expiry.isoformat(), mode='ontladen')])
+            c._observe_window_energy(home, 6.8, 3., [None, 10.])
+        for report, quantity in ((expiry-timedelta(seconds=1), 0.), (expiry, .1),
+                                 (None, 0.), (now+timedelta(seconds=30), 0.),
+                                 (now-timedelta(hours=3), 0.)):
+            with self.subTest(report=report):
+                seed()
+                plan_with_report(report)
+                self.assertAlmostEqual(c._released_window_kwh(now), quantity)
+
+    def test_delayed_meter_report_across_refresh_is_not_stamped_with_publication_time(self):
+        c = coordinator()
+        plan = [window(0, 1, 'laden_van_net'), window(1, 2, 'ontladen')]
+        c._observe_window_energy(hour(0), 2., 3., 'battery')
+        c._publish_window_commands(hour(0), plan)
+        c._observe_window_energy(hour(.2), 2.2, 3., 'battery')
+        c._publish_window_commands(hour(.25), plan)
+        c._observe_window_energy(hour(.4), 2.4, 3., 'battery')
+        c._observe_window_energy(hour(1), 2.4, 3., 'battery')
+        c._observe_window_energy(hour(1.95), 2.4, 3., 'battery')
+        self.assertEqual(c._released_window_kwh(hour(2)), 0.)  # cached report before expiry
+        c._observe_window_energy(hour(2.05), 2.4, 3., 'battery')
+        self.assertAlmostEqual(c._released_window_kwh(hour(2.05)), .4)
+
+    def test_tampered_pending_headroom_cannot_authorize_an_impossible_meter_jump(self):
+        c = coordinator()
+        c.config_entry = SimpleNamespace(entry_id='battery')
+        c.hass = SimpleNamespace(data={})
+        c._observe_window_energy(hour(0), 2., 1., 'battery')
+        c._publish_window_commands(hour(0), [window(0, 1, 'laden_van_net'), window(2, 3, 'ontladen')])
+        c._observe_window_energy(hour(.01), 2., 1., 'battery')
+        c._store_battery_cycle_state_snapshot(hour(.01))
+        saved = c.hass.data[module.RUNTIME_STATE]['battery'][module._BATTERY_CYCLE_STATE_KEY]
+        saved['window_receipts']['pending'][3] = 10.
+        self.restore(c, hour(.02))
+        c._observe_window_energy(hour(.02), 3., 1., 'battery')
+        c._observe_window_energy(hour(3), 3., 1., 'battery')
+        self.assertEqual(c._released_window_kwh(hour(3)), 0.)
+
+    def test_bad_publication_or_clock_closes_account_without_breaking_planner(self):
+        c = coordinator()
+        for malformed in (dict(mode='ontladen'), window(2, 3, 'unsupported'),
+                          dict(window(2, 3, 'ontladen'), start='not-a-date')):
+            with self.subTest(malformed=malformed):
+                c._observe_window_energy(hour(0), 2., 3., 'battery')
+                c._publish_window_commands(hour(0), [window(0, 1, 'laden_van_net'),
+                                                       window(1, 2, 'ontladen'), malformed])
+                c._observe_window_energy(hour(1), 2.5, 3., 'battery')
+                c._observe_window_energy(hour(3), 2.5, 3., 'battery')
+                self.assertEqual(c._released_window_kwh(hour(3)), 0.)
+        c._observe_window_energy(hour(4).replace(tzinfo=None), 3., 3., 'battery')
+        self.assertEqual(c._released_window_kwh(hour(4)), 0.)
+
+    def test_net_zero_spanning_discharge_and_an_exceptional_refill_cannot_keep_credit(self):
+        c = coordinator()
+        c._observe_window_energy(hour(0), 2., 3., 'battery')
+        c._publish_window_commands(hour(0), [window(0, 1, 'laden_van_net'),
+            window(2, 3, 'ontladen'), window(3, 4, 'laden_van_net', dynamic_reserve=True)])
+        c._observe_window_energy(hour(1), 2.5, 3., 'battery')
+        c._observe_window_energy(hour(4), 2.5, 3., 'battery')
+        self.assertEqual(c._released_window_kwh(hour(4)), 0.)
+
+    def test_only_first_real_household_outlet_before_the_next_charge_counts(self):
+        c = coordinator()
+        c._observe_window_energy(hour(0), 2., 3., 'battery')
+        c._publish_window_commands(hour(0), [window(0, 1, 'laden_van_net'),
+            window(1, 2, 'ontladen', standby=True), window(2, 3, 'ontladen_naar_net'),
+            window(3, 4, 'ontladen'), window(5, 6, 'laden_van_net'),
+            window(6, 7, 'ontladen_naar_net'), window(7, 8, 'laden_met_zonne_energie'),
+            window(8, 9, 'ontladen', dynamic_reserve=True)])
+        for h, energy in ((1, 2.5), (2, 2.5), (3, 2.4)):
+            c._observe_window_energy(hour(h), energy, 3., 'battery')
+            self.assertEqual(c._released_window_kwh(hour(h)), 0.)
+        for h, energy in ((4, 2.4), (5, 2.4), (6, 3.), (7, 3.), (8, 3.5), (9, 3.5)):
+            c._observe_window_energy(hour(h), energy, 3., 'battery')
+            self.assertAlmostEqual(c._released_window_kwh(hour(h)), .4)
+
+    def test_long_unobserved_restart_cannot_revive_old_stock(self):
+        c = coordinator()
+        c.hass = SimpleNamespace(data={})
+        c.config_entry = SimpleNamespace(entry_id='battery')
+        c._observe_window_energy(hour(0), 4., 3., 'battery')
+        c._publish_window_commands(hour(0), [window(0, 1, 'laden_van_net'), window(2, 3, 'ontladen')])
+        c._observe_window_energy(hour(1), 4.5, 3., 'battery')
+        c._store_battery_cycle_state_snapshot(hour(1))
+        self.restore(c, hour(24))
+        c._observe_window_energy(hour(24), 4.5, 3., 'battery')
+        self.assertEqual(c._released_window_kwh(hour(24)), 0.)
+
+    def test_running_charge_extension_cannot_change_or_outlive_original_outlet(self):
+        c = coordinator()
+        c._observe_window_energy(hour(0), 4., 3., 'battery')
+        c._publish_window_commands(hour(0), [window(0, 1, 'laden_van_net'), window(2, 4, 'ontladen')])
+        c._observe_window_energy(hour(1), 4.5, 3., 'battery')
+        c._publish_window_commands(hour(1), [window(1, 3, 'laden_van_net'), window(3, 5, 'ontladen')])
+        c._observe_window_energy(hour(2), 5., 3., 'battery')
+        c._observe_window_energy(hour(3), 5.5, 3., 'battery')
+        c._observe_window_energy(hour(4), 5.5, 3., 'battery')
+        self.assertAlmostEqual(c._released_window_kwh(hour(4)), 1.)
+        c._observe_window_energy(hour(5), 5.5, 3., 'battery')
+        self.assertAlmostEqual(c._released_window_kwh(hour(5)), 1.)
+
+    def test_idle_publication_without_measurement_cancels_receipts_on_disk(self):
+        c = coordinator()
+        c.hass = SimpleNamespace(data={})
+        c.config_entry = SimpleNamespace(entry_id='battery')
+        c._observe_window_energy(hour(0), 4., 3., 'battery')
+        c._publish_window_commands(hour(0), [window(0, 1, 'laden_van_net'), window(2, 3, 'ontladen')])
+        c._store_battery_cycle_state_snapshot(hour(0))
+        c._async_refresh_plan = AsyncMock(return_value=SimpleNamespace(status='waiting_for_battery_soc'))
+        c._async_persist_runtime_state = AsyncMock()
+        asyncio.run(c._async_update_data())
+        c._async_persist_runtime_state.assert_awaited_once()
+        self.restore(c, hour(.25))
+        c._observe_window_energy(hour(1), 4.5, 3., 'battery')
+        c._observe_window_energy(hour(3), 4.5, 3., 'battery')
+        self.assertEqual(c._released_window_kwh(hour(3)), 0.)
+
+    def test_shortened_outlet_is_not_the_original_and_reductions_survive_two_cycles(self):
+        c = coordinator()
+        first = [window(0, 1, 'laden_van_net'), window(2, 4, 'ontladen')]
+        second = [window(5, 6, 'laden_met_zonne_energie'), window(7, 8, 'ontladen')]
+        def measure(h, kwh):
+            c._observe_window_energy(hour(h), kwh, 3., 'battery')
+            return c._released_window_kwh(hour(h))
+        measure(0, 3.)
+        c._publish_window_commands(hour(0), first + second)
+        measure(.5, 3.3)
+        c._publish_window_commands(hour(.5), [window(.5, 1, 'laden_van_net'),
+            window(2, 3, 'ontladen')] + second)
+        measure(1, 3.6)
+        self.assertEqual(measure(3, 3.5), 0.)
+        self.assertAlmostEqual(measure(4, 3.5), .5)
+        self.assertAlmostEqual(measure(5, 3.4), .4)
+        self.assertAlmostEqual(measure(6, 4.4), .4)
+        self.assertAlmostEqual(measure(8, 4.2), 1.2)
+        self.assertEqual(measure(9, 3.), 0.)
+        self.assertEqual(measure(10, 4.5), 0.)  # unrelated refill
+
+    def test_corrupt_json_receipt_and_missing_meter_fail_closed(self):
+        c = coordinator()
+        c.config_entry = SimpleNamespace(entry_id='battery')
+        c.hass = SimpleNamespace(data={})
+        c._observe_window_energy(hour(0), 4., 3., 'battery')
+        c._publish_window_commands(hour(0), [window(0, 1, 'laden_van_net'), window(2, 3, 'ontladen')])
+        c._observe_window_energy(hour(1), 4.6, 3., 'battery')
+        c._observe_window_energy(hour(3), 4.6, 3., 'battery')
+        c._store_battery_cycle_state_snapshot(hour(3))
+        saved = c.hass.data[module.RUNTIME_STATE]['battery'][module._BATTERY_CYCLE_STATE_KEY]
+        saved['window_receipts']['lots'][0][3] = 100.
+        self.restore(c, hour(3))
+        c._observe_window_energy(hour(3.1), 4.6, 3., 'battery')
+        self.assertEqual(c._released_window_kwh(hour(3.1)), 0.)
+        c._observe_window_energy(hour(4), None, 3., 'battery')
+        self.assertEqual(c._released_window_kwh(hour(4)), 0.)
+
+    def test_real_replan_restores_quantized_gain_only_once(self):
+        c = coordinator()
+        c.hass = SimpleNamespace(data={})
+        settings = dict(instance=c, isolated_cycles=True, tax_deduction=1.)
+        now, _, initial = replay_full_plan(**settings)
+        outlet = next(w for w in initial.planned_battery_mode_windows if w['mode'] == 'ontladen' and not w.get('standby'))
+        # The charge meter stays flat over multiple refreshes, then jumps .1 kWh.
+        for second in (40, 140):
+            replay_full_plan(timestamp=(now + timedelta(seconds=second)).isoformat(), **settings)
+        self.restore(c, now + timedelta(seconds=140))
+        replay_full_plan(timestamp=(now + timedelta(seconds=150)).isoformat(), soc=69, **settings)
+        finish = datetime.fromisoformat(outlet['end'])
+        self.assertEqual(c._released_window_kwh(finish), 0.)  # a forecast clock is not SOC feedback
+        # Observe the end at unchanged SOC, after the charge was withdrawn.
+        c._publish_window_commands(now + timedelta(seconds=150), [])
+        replay_full_plan(timestamp=finish.isoformat(), soc=69, **settings)
+        self.assertAlmostEqual(c._released_window_kwh(finish), .1)
+        self.restore(c, finish)
+        replay_full_plan(timestamp=finish.isoformat(), soc=69, **settings)
+        self.assertAlmostEqual(c._released_window_kwh(finish), .1)
+
+    def restore(self, c, at):
+        data = json.loads(json.dumps(c.hass.data))
+        restored = coordinator()
+        restored.config_entry = c.config_entry
+        restored.hass = SimpleNamespace(data=data)
+        with patch.object(module.dt_util, 'now', return_value=at):
+            restored._restore_recent_battery_cycle_state()
+        c.__dict__.clear()
+        c.__dict__.update(restored.__dict__)
+
+    def test_three_adjacent_expensive_hours_keep_one_expiry_across_reload(self):
+        c = coordinator()
+        c.config_entry = SimpleNamespace(entry_id='battery')
+        c.hass = SimpleNamespace(data={})
+        home = [window(i, i + 1, 'ontladen') for i in (2, 3, 4)]
+        c._observe_window_energy(hour(0), 5., 2., 'battery')
+        c._publish_window_commands(hour(0), [window(0, 1, 'laden_van_net'), *home])
+        c._observe_window_energy(hour(1), 6., 2., 'battery')
+        for h, energy in ((3, 5.9), (4, 5.8), (4.95, 5.75)):
+            c._observe_window_energy(hour(h), energy, 2., 'battery')
+            c._publish_window_commands(hour(h), [])  # Lower forecast, not an earlier expiry.
+            self.assertEqual(c._released_window_kwh(hour(h)), 0.)
+        c._store_battery_cycle_state_snapshot(hour(4.95))
+        self.restore(c, hour(5))
+        self.assertEqual(c._released_window_kwh(hour(5)), 0.)  # No post-window meter report yet.
+        c._observe_window_energy(hour(5), 5.75, 2., 'battery')
+        self.assertAlmostEqual(c._released_window_kwh(hour(5)), .75)
+        c._observe_window_energy(hour(5.5), 5.5, 2., 'battery')
+        self.assertAlmostEqual(c._released_window_kwh(hour(5.5)), .5)
+
+    def test_expiry_releases_only_confirmed_charge_minus_measured_loss(self):
+        c = coordinator()
+        plan = [window(0, 1, 'laden_van_net'), window(2, 3, 'ontladen')]
+        # Four old kWh do not belong to this cycle. Neither does forecast charge.
+        c._observe_window_energy(hour(0), 4., 3., 'battery')
+        c._publish_window_commands(hour(0), plan)
+        c._observe_window_energy(hour(1), 4.8, 3., 'battery')
+        self.assertEqual(c._released_window_kwh(hour(1)), 0.)
+        c._publish_window_commands(hour(1), plan[1:])
+        c._observe_window_energy(hour(2.75), 4.6, 3., 'battery')
+        self.assertEqual(c._released_window_kwh(hour(2.75)), 0.)
+        c._observe_window_energy(hour(3), 4.5, 3., 'battery')
+        self.assertAlmostEqual(c._released_window_kwh(hour(3)), .5)
