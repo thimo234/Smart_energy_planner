@@ -4,7 +4,7 @@ import sys
 import types
 import unittest
 from unittest.mock import Mock, patch
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 from test_support import install_package_stub
@@ -198,6 +198,23 @@ class BatteryStrategyBoundaryTest(unittest.IsolatedAsyncioTestCase):
         self.now = datetime.fromisoformat(at)
         self.assertGreaterEqual(self.now.astimezone(timezone.utc), scheduled)
         action(scheduled)
+
+    async def test_waived_home_stops_at_physical_power_boundary_without_refresh(self):
+        from test_battery_window_bounds import NOW, WindowBoundsTest
+
+        fixture = WindowBoundsTest()
+        c = fixture.new()
+        fixture.earn(c, 7.9, 8.5)  # .5 kWh, demand forecast 1 kW, inverter 3 kW
+        fixture.plan(c, NOW, NOW, 85)
+        self.now = NOW
+        self.data.planned_battery_mode_windows = c.data.planned_battery_mode_windows
+        await self.entity.async_added_to_hass()
+        self.assertEqual(self.entity.native_value, 'ontladen')
+        stop = NOW + timedelta(minutes=10)
+        self.assertEqual(self.track.call_args.args[2], stop)
+        self.fire_at(stop.isoformat())
+        self.assertEqual(self.writes, ['accu_uit'])
+        self.coordinator.async_request_refresh.assert_not_called()
 
     async def test_starts_and_stops_without_replanning_and_switches_directly(self):
         self.data.planned_battery_mode_windows = [

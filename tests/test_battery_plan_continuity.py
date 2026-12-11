@@ -693,7 +693,11 @@ class ExactPublishedSuffixTest(unittest.TestCase):
         settings = dict(now=slots[0]['start'], initial=3., capacity=3., max_charge=2., max_discharge=2.,
                         minimum_profit=.04, fallback_reserve=1., fixed_history=dict(basis=.20))
         self.assertIsNone(evaluate_battery_plan(slots, [window], released_home_kwh=1., **settings))
-        self.assertIsNotNone(evaluate_battery_plan(slots, [window], released_home_kwh=2., **settings))
+        self.assertIsNone(evaluate_battery_plan(slots, [window], released_home_kwh=2., **settings))
+        self.assertIsNone(evaluate_battery_plan(slots, [window], released_home_kwh=4., **settings))
+        settings.update(initial=5., capacity=5.)  # 4 kWh above the reserve.
+        self.assertIsNone(evaluate_battery_plan(slots, [window], released_home_kwh=3.99, **settings))
+        self.assertIsNotNone(evaluate_battery_plan(slots, [window], released_home_kwh=4., **settings))
 
     def test_measured_pv_outlet_cannot_waive_a_new_purchase_or_export(self):
         fixture = PlanContinuityTest()

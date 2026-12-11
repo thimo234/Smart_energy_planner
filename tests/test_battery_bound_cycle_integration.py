@@ -131,27 +131,31 @@ class BoundCycleIntegrationTest(unittest.TestCase):
     def test_measured_linked_receipt_changes_executable_home_only_after_expiry(self):
         start = NOW - timedelta(hours=3)
         charge_end = start + timedelta(hours=1)
-        for expiry, allowed in ((NOW, .75), (NOW + timedelta(minutes=15), 0.)):
+        # 80% may be 8.05 kWh; 87.5% may be 8.745 kWh.
+        for expiry, allowed in ((NOW, .695), (NOW + timedelta(minutes=15), 0.)):
             with self.subTest(expiry=expiry):
                 c = self.new()
                 c._battery_grid_charge_price = .30
                 c._battery_cycle_discharge_floor_kwh = 5.
                 meter = [None, 10.]
-                c._observe_window_energy(start, 8., 2.5, meter)
+                c._observe_window_energy(start, 8., 2.5, meter, step_kwh=.1)
                 original = [dict(start=start.isoformat(), end=charge_end.isoformat(), mode='laden_van_net'),
                             dict(start=(NOW - timedelta(hours=1)).isoformat(), end=expiry.isoformat(), mode='ontladen')]
                 c._publish_window_commands(start, original)
-                c._observe_window_energy(charge_end, 9., 2.5, meter)
+                c._observe_window_energy(charge_end, 9., 2.5, meter, step_kwh=.1)
                 c._publish_window_commands(charge_end, original[1:])
                 slots = scenario(count=6)
                 for slot in slots:
                     slot['import_price'] = .15
-                plan = replay(c, slots, soc=87.5)
+                c._battery_block_timing = {'windows': original[1:]}
+                build = c._build_plan
+                with patch.object(c, '_build_plan', side_effect=lambda **kw: build(**kw, window_sample_at=NOW, window_soc_step=.1)):
+                    plan = replay(c, slots, soc=87.5)
                 commands = plan.planned_battery_mode_windows
                 self.assertAlmostEqual(c._released_window_kwh(NOW), allowed)
                 self.assertFalse(any(w['mode'] in ('laden_van_net', 'ontladen_naar_net') for w in commands))
                 self.assertAlmostEqual(energy_trace(NOW, slots, commands, initial=8.75)[-1][1],
-                                       8.75 - allowed, places=5)
+                                       8.75 - allowed/3, places=5)
 
     def test_published_home_suffix_cannot_outlive_its_measured_allowance(self):
         slots = scenario(count=6)
@@ -166,7 +170,7 @@ class BoundCycleIntegrationTest(unittest.TestCase):
                     end=slots[2]['end'].isoformat(), mode='ontladen')]}
                 result = replay(c, slots, soc=100., reserve=70.)
                 trace = energy_trace(NOW, slots, result.planned_battery_mode_windows, initial=10.)
-                self.assertAlmostEqual(trace[-1][1], 10. - quantity, places=3)
+                self.assertAlmostEqual(trace[-1][1], 10. - quantity/3, places=3)
 
     def test_slow_grid_fill_is_extended_before_the_published_end(self):
         start = NOW - timedelta(hours=1)

@@ -105,7 +105,10 @@ class ExistingEnergyTest(unittest.TestCase):
                 self.assertEqual(any(w['mode'] == 'ontladen' for w in windows), expected)
                 self.assertFalse(any(w['mode'] == 'ontladen_naar_net' for w in windows))
                 trace = energy_trace(now, slots, windows, initial=7., max_charge=2.)
-                self.assertAlmostEqual(trace[-1][1], 6. if expected else 7., delta=.005)
+                self.assertAlmostEqual(trace[-1][1], 6.5 if expected else 7., delta=.005)
+                max_load = [dict(s, net_solar_kwh=-2.*s['hours']) for s in slots]
+                physical = energy_trace(now, max_load, windows, initial=7., max_discharge=2.)
+                self.assertAlmostEqual(physical[-1][1], 6. if expected else 7., delta=.005)
                 self.assertEqual(c._battery_grid_charge_price, .322)
 
     def instance(self, cost=.322):
@@ -138,10 +141,22 @@ class ExistingEnergyTest(unittest.TestCase):
         acquisition_price = .50
         c = self.instance(acquisition_price)
         c._released_window_kwh = lambda now: 1.5
+        args = dict(soc=75, reserve=60, max_charge=2.5, tax_deduction=.11, isolated_cycles=True)
+        # At 09:02 the proposed morning and evening fragments each fall below
+        # the 30-minute block minimum. Their durations cannot be added together.
+        _, _, early = replay_full_plan('2026_09_29_blocked_cycle', '2026-09-29T09:02:57.501039+02:00',
+                                       instance=c, **args)
+        self.assertEqual(early.battery_strategy, 'accu_uit')
+        self.assertIsNone(early.next_charge_window_start)
+        self.assertTrue(all(w['mode'] in ('ontladen', 'accu_uit') for w in early.planned_battery_mode_windows))
+        active = [datetime.fromisoformat(w['end'])-datetime.fromisoformat(w['start'])
+                  for w in early.planned_battery_mode_windows if w['mode'] == 'ontladen']
+        self.assertTrue(all(duration >= timedelta(minutes=30) for duration in active))
+        self.assertLessEqual(sum(active, timedelta()), timedelta(minutes=30))
+        c = self.instance(acquisition_price)
+        c._released_window_kwh = lambda now: 1.5
         now, slots, result = replay_full_plan(
-            '2026_09_29_blocked_cycle', '2026-09-29T09:02:57.501039+02:00',
-            soc=75, instance=c, reserve=60, max_charge=2.5,
-            tax_deduction=.11, isolated_cycles=True,
+            '2026_09_29_blocked_cycle', '2026-09-29T09:30:00+02:00', instance=c, **args,
         )
         windows = result.planned_battery_mode_windows
         self.assertEqual(result.battery_strategy, 'accu_uit')
@@ -162,7 +177,10 @@ class ExistingEnergyTest(unittest.TestCase):
         self.assertLess(min(discharge_prices), acquisition_price)
         minimum_energy = min(e for _, e, _ in trace)
         self.assertGreaterEqual(minimum_energy, 6. - .005)
-        self.assertLess(minimum_energy, 6.05)
+        self.assertLess(minimum_energy, 7.5)
+        physical = energy_trace(now, [dict(s, net_solar_kwh=-3.*s['hours']) for s in slots],
+                                windows, initial=7.5)
+        self.assertAlmostEqual(min(e for _, e, _ in physical), 6., places=6)
         self.assertLessEqual(max(e for _, e, _ in trace), 10.005)
 
     def test_full_replan_rejects_below_margin_unexpired_home_block(self):

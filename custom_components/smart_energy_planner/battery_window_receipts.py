@@ -17,6 +17,20 @@ def _number(value):
     return type(value) in (int, float) and isfinite(value) and value >= 0.
 
 
+def soc_step_percent(raw, attributes=None):
+    """Only a declared native SOC increment bounds quantization error."""
+    try:
+        if not attributes or attributes.get('restored'):
+            return None
+        raw_step = attributes['step']
+        if isinstance(raw_step, bool):
+            return None
+        value, step = float(raw), float(raw_step)
+        return step if 0 <= value <= 100 and 0 < step <= 100 else None
+    except (KeyError, ValueError, TypeError, OverflowError):
+        return None
+
+
 def recent_sample(sample_at, now, max_age):
     try:
         at, tick = _time(sample_at), _time(now)
@@ -28,12 +42,21 @@ def recent_sample(sample_at, now, max_age):
 def restore(state, now, max_age):
     """Reject malformed or impossible persisted receipts, independently of cycle state."""
     try:
+        if state['version'] != 2 or not state['half_step'] > 0:
+            return None  # Older snapshots inferred precision and booked forecast power.
         at = _time(state['at'])
         if not at <= _time(now) <= at + max_age:
             return None
         if not (state['meter'] and _number(state['energy']) and
                 _number(state['kw']) and state['kw'] > 0.):
             return None
+        if not all(_number(state[k]) for k in ('half_step', 'draw_from', 'reserve')):
+            return None
+        if ('anchor' in state) != ('pending' in state) or ('anchor' in state and not _number(state['anchor'])):
+            return None
+        for start, end, power in state['redemptions']:
+            if _time(start) >= _time(end) or not _number(power) or power <= 0:
+                return None
         previous_end = None
         for command in state['charges']:
             origin, start, end = map(_time, (command['origin'], command['start'], command['end']))
@@ -53,22 +76,37 @@ def restore(state, now, max_age):
             if (not origin < home < expiry or not _number(quantity)
                     or quantity > max_from_charge + 1e-9):
                 return None
-        if sum(lot[3] for lot in state['lots']) > state['energy'] + 1e-9:
+        if sum(lot[3] for lot in state['lots']) > max(0., state['energy'] - state['half_step'] - state['reserve']) + 1e-9:
             return None
         return state
     except (AttributeError, IndexError, KeyError, TypeError, ValueError, OverflowError):
         return None
 
 
-def observe(previous, now, energy, kw, meter):
+def cap_lots(lots, free):
+    """A reserve increase permanently retires any stock it now covers."""
+    excess = max(0., sum(lot[3] for lot in lots) - max(0., free))
+    kept = []
+    for *key, amount in sorted(lots, key=lambda lot: (lot[2], lot[0])):
+        debit = min(excess, amount)
+        if amount-debit > 1e-9:
+            kept.append([*key, amount-debit])
+        excess -= debit
+    return kept
+
+
+def observe(previous, now, energy, kw, meter, step, reserve):
     """Settle the previous publication before replacing it, using absolute SOC kWh."""
-    if not (_number(energy) and _number(kw) and kw > 0 and meter):
+    if not (_number(energy) and _number(kw) and kw > 0 and meter and _number(step) and step > 0 and _number(reserve)):
         return None
     try:
         tick = _time(now)
     except (ValueError, OverflowError):
         return None
-    state = dict(at=tick.isoformat(), energy=energy, kw=kw, meter=meter, charges=[], lots=[])
+    half = step / 2.
+    low, high = max(0., energy-half), energy+half
+    state = dict(version=2, at=tick.isoformat(), energy=energy, kw=kw, meter=meter, half_step=half, reserve=reserve,
+                 draw_from=high, charges=[], lots=[], redemptions=[])
     if not previous or previous['meter'] != meter:
         return state
     left = _time(previous['at'])
@@ -76,7 +114,18 @@ def observe(previous, now, energy, kw, meter):
         return state
     delta = energy - previous['energy']
     if left == tick:
-        return previous if delta == 0 else state
+        if delta != 0 or half != previous['half_step']:
+            return state
+        if reserve == previous['reserve']:
+            return previous
+        # A settings change is not a meter report. Never recreate stock when
+        # reserve falls, or forget elapsed commands awaiting that report.
+        previous = dict(previous, lots=cap_lots(previous['lots'], low-reserve),
+                        reserve=max(previous['reserve'], reserve))
+        if 'anchor' in previous:
+            previous['anchor'] = max(previous['anchor'], reserve)
+        return previous
+    state['redemptions'] = [w for w in previous['redemptions'] if _time(w[1]) > tick]
     state['charges'] = previous['charges']
     elapsed = [(c, max(left, _time(c['start'])), min(tick, _time(c['end'])))
                for c in previous['charges'] if left < _time(c['end']) and _time(c['start']) < tick]
@@ -88,7 +137,13 @@ def observe(previous, now, energy, kw, meter):
     # ambiguous rise to a particular charge. Without charge, debit every drop.
     hidden_inflow = (sum((end-start).total_seconds() for _, start, end in elapsed)
                      * max(kw, previous['kw']) / 3600 if not sole else 0.)
-    spent = max(0., hidden_inflow - delta)
+    # From a linked charge, the guarantee is measured at its lower SOC
+    # endpoint: any energy above that endpoint was never credited. After an
+    # unrelated fill, the upper endpoint can instead conceal a later draw.
+    booked = sum(power * max(0., (min(tick, _time(b))-max(left, _time(a))).total_seconds()) / 3600
+                 for a, b, power in previous['redemptions'])
+    spent = max(0., hidden_inflow + previous['draw_from'] - low, booked)
+    state['draw_from'] = low if not elapsed and delta <= 0 else high
     for key in sorted(lots, key=lambda k: (k[2], k[0])):
         debit = min(spent, lots[key])
         lots[key] -= debit
@@ -96,22 +151,27 @@ def observe(previous, now, energy, kw, meter):
     if sole and elapsed[0][0]['outlet'] and tick <= _time(elapsed[0][0]['outlet'][0]):
         charge = elapsed[0][0]
         key = (charge['origin'], *charge['outlet'])
-        # Quantized SOC may not change on every tick. Carry only the physical
-        # headroom of the same continuously observed charge; it is not stock.
+        # Accumulate against the original upper endpoint, not each rounded
+        # change, and never award a previously crossed level a second time.
         pending = previous.get('pending')
-        if pending and tuple(pending[:3]) == key:
+        continuing = pending and tuple(pending[:3]) == key
+        anchor = previous['anchor'] if continuing else previous['energy'] + previous['half_step']
+        if continuing:
             limit += pending[3]
-        if delta == 0.:
-            state['pending'] = [*key, limit]
-        elif 0 < delta <= limit + 1e-9:
-            lots[key] = lots.get(key, 0.) + min(delta, limit)
-    state['lots'] = [[*key, amount] for key, amount in lots.items() if amount > 1e-9]
+        anchor = max(anchor, previous['reserve'], reserve)
+        gain = max(0., low-anchor)
+        if gain <= limit + 1e-9:
+            lots[key] = lots.get(key, 0.) + min(gain, limit)
+            state['anchor'] = max(anchor, low)
+            state['pending'] = [*key, max(0., limit-gain)]
+            state['draw_from'] = low
+    state['lots'] = cap_lots([[*key, amount] for key, amount in lots.items()], low-reserve)
     return state
 
 
-def publish(state, now, windows):
+def publish(state, now, windows, actions=(), max_draw=0.):
     """Pair each final executable charge with its original real home block."""
-    if not state:
+    if not state or not _number(max_draw) or max_draw <= 0:
         return None
     tick = _time(now)
     charges = []
@@ -165,12 +225,24 @@ def publish(state, now, windows):
                 history[-1][k] == charges[0][k] for k in ('origin', 'outlet', 'mode')):
             charges[0]['start'] = history.pop()['start']
         charges = history + charges
-    return dict(state, charges=charges)
+    # Preserve elapsed release commands even when a cached refresh withdraws
+    # them. A report predating their execution cannot authorize more energy.
+    redemptions = [(start, min(tick, _time(end)).isoformat(), power)
+                   for start, end, power in state['redemptions'] if _time(start) < tick and _time(end) > measured]
+    if any(_time(lot[2]) <= measured for lot in state['lots']):
+        # HOME is a mode, not a power setpoint. A low demand forecast cannot
+        # limit what the inverter may have drawn between two meter reports.
+        redemptions.extend((a.isoformat(), b.isoformat(), max_draw)
+                           for a, b, mode, _ in blocks if mode in (HOME, EXPORT))
+    return dict(state, charges=charges, redemptions=redemptions)
 
 
 def released(state, now):
     """Expiry needs a measurement at/after the end, not just a forecast clock."""
     if not state:
         return 0.
-    tick = min(_time(now), _time(state['at']))
+    measured, now = _time(state['at']), _time(now)
+    if any(max(measured, _time(start)) < min(now, _time(end)) for start, end, _ in state['redemptions']):
+        return 0.
+    tick = min(now, measured)
     return sum(lot[3] for lot in state['lots'] if _time(lot[2]) <= tick)

@@ -154,6 +154,45 @@ geverifieerd is. Lees ook de open punten onderaan.
 - Offline afgedekt in `test_battery_block_timing`, inclusief herberekening op
   de overgang en een lopende laadcyclus met uur- en kwartierprijzen.
 
+## Restlading na het oorspronkelijke venster voor huisontlading
+
+- Vervalt de normale winsttoets voor huisontlading, dan uitsluitend **na het einde**
+  van het oorspronkelijke, bij de lading horende huisvenster (bijvoorbeeld de
+  volledige drie uur). Een kortere herplanning vervroegt dat moment niet. Geef
+  waar uitvoerbaar de voorkeur aan aansluitende huisontlading. Deze uitzondering
+  geldt niet voor export, nieuwe inkoop of vrijgave van de reserve.
+- Alleen het aantoonbaar resterende deel van de gemeten lading komt vrij. Neem
+  bij aanvang de bovengrens van de SOC-meting, bij latere metingen de ondergrens,
+  in kWh volgens capaciteit en meetstap. Bij een accu van 10 kWh en hele procenten
+  bewijst 80→81% op zichzelf geen bruikbare toename. Tel opeenvolgende kleine
+  stappen over hetzelfde laadblok samen, maar tel een eerder bereikt peil niet
+  opnieuw. Gebruik uitsluitend een expliciet door de bron opgegeven meetstap
+  (`step` in procentpunten). Decimalen en weergaveprecisie zijn geen meetstap:
+  80,5→81,5% op 10 kWh met een opgegeven stap van 0,5 procentpunt bewijst
+  slechts 0,05 kWh. Ontbreekt de stap of een betrouwbaar tijdstip, dan geen
+  vrijgave. Herstelde sensorwaarden en oude ontvangstbewijzen zonder deze
+  garanties tellen niet mee. Een opdracht of prognose is geen meetbewijs.
+- Het aanvullen van de geldende reserve levert geen vrij te geven kWh op. Breng
+  verbruik en een verhoging van de reserve in mindering. Latere ongebonden lading
+  of verlaging van de reserve herstelt geen eerder verbruikte of gereserveerde kWh.
+- Een meting op of na het oorspronkelijke einde is vereist. Een herberekening of
+  herstart met hetzelfde sensorrapport mag geen verstreken ontlaadopdracht opnieuw
+  uitgeven. Reken bij een nieuw rapport ook het verstreken deel van de uitgegeven
+  vrijgave af; een ongewijzigd afgerond percentage is geen nieuw budget.
+- Begrens de totale **opdrachtduur** tot de kleinste van de resterende vrijgave
+  en de aantoonbare ruimte boven de geldende reserve, gedeeld door het ingestelde
+  maximale ontlaadvermogen. Tel alle deelvensters en al verstreken opdrachten mee,
+  ook na herplanning of herstart. Bij 0,5 kWh en 3 kW is dat in totaal tien minuten,
+  ook als de verwachte huislast 1 kW is. De strategiesensor publiceert de overgang
+  naar uit op de venstergrens, zonder op de volgende herberekening te wachten.
+  Een korte verlenging mag aansluiten op een lopend blok; de minimumduur voor
+  een nieuw blok blijft gelden. Onafhankelijk rendabele ontlading valt niet onder
+  deze duurbegrenzing.
+- Een onafhankelijk, opnieuw rendabel bevonden laadblok hoeft niet op uitputting
+  van die rest te wachten. Onderbreek een nog actief blok niet om afwisselend te
+  laden en te ontladen. Offline gecontroleerd met `test_battery_window_bounds`;
+  geen livecontrole in Home Assistant.
+
 ## Ontladen na een afgelopen netlaadblok
 
 - Na afloop van een daadwerkelijk gestart netlaadblok mag v2 de energie boven

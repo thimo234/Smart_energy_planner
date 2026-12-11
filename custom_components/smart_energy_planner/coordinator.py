@@ -728,7 +728,9 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                 source_status=source_status,
                 source_errors=self._collect_source_errors(source_status),
                 live_battery_replan=planner_kind == PLANNER_KIND_BATTERY,
-                **({'window_sample_at': window_sample} if planner_kind == PLANNER_KIND_BATTERY else {}),
+                **({'window_sample_at': window_sample, 'window_soc_step': window_receipts.soc_step_percent(
+                    battery_soc_state.state, battery_soc_state.attributes) if battery_soc_state else None}
+                   if planner_kind == PLANNER_KIND_BATTERY else {}),
             )
             if planner_kind == PLANNER_KIND_BATTERY and battery_soc_percent is not None:
                 configured_battery_capacity = float(
@@ -1529,11 +1531,12 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
         self._manual_battery_refresh_pending = False
         now = dt_util.now()
         capacity = float(self._config.get(CONF_BATTERY_CAPACITY_KWH, DEFAULT_BATTERY_CAPACITY_KWH))
-        sample_at = inputs.pop('window_sample_at', now)
-        recent = window_receipts.recent_sample(sample_at, now, _BATTERY_CYCLE_STATE_MAX_RESTORE_AGE)
+        sample_at = inputs.pop('window_sample_at', None)
+        step = inputs.pop('window_soc_step', None)
+        recent = window_receipts.recent_sample(sample_at, now, _BATTERY_CYCLE_STATE_MAX_RESTORE_AGE) if step else None
         self._observe_window_energy(recent, capacity * inputs['battery_soc_percent'] / 100.,
             float(self._config.get(CONF_BATTERY_MAX_CHARGE_KW, DEFAULT_BATTERY_MAX_CHARGE_KW)),
-            [self._config_entity_id(CONF_BATTERY_SOC_SENSOR), capacity])
+            [self._config_entity_id(CONF_BATTERY_SOC_SENSOR), capacity], step_kwh=capacity*step/100. if step else None)
         tomorrow = now.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
         horizon_end = tomorrow + timedelta(days=1)
         # A published fill can start between refreshes. Preserve that commanded
@@ -1676,11 +1679,13 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
             require_export_tariff=separate_export,
         )
         margin_state = getattr(self, "_battery_margin_state", None)
-        if margin_state is not None:
+        actions = []
+        if margin_state is not None or self._released_window_kwh(now) > 0.:
             actions = execution_actions(
                 result.planned_battery_mode_windows, slots,
                 float(self._config.get(CONF_BATTERY_MAX_CHARGE_KW, DEFAULT_BATTERY_MAX_CHARGE_KW)),
                 float(self._config.get(CONF_BATTERY_MAX_DISCHARGE_KW, DEFAULT_BATTERY_MAX_DISCHARGE_KW)))
+        if margin_state is not None:
             self._battery_margin_state = {**margin_state, "actions": actions}
             recipe = getattr(self, '_published_battery_recipe', None)
             if recipe and recipe[0] == 'partial_solar' and len(recipe) == 5:
@@ -1717,7 +1722,8 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                 [dict(window) for window in result.planned_battery_mode_windows],
                 getattr(self, '_published_battery_recipe', None),
             )
-        self._publish_window_commands(now, result.planned_battery_mode_windows)
+        self._publish_window_commands(now, result.planned_battery_mode_windows, actions,
+            float(self._config.get(CONF_BATTERY_MAX_DISCHARGE_KW, DEFAULT_BATTERY_MAX_DISCHARGE_KW)))
         self._store_battery_cycle_state_snapshot(now)
         for key in ("planned_solar_charge_windows", "planned_grid_charge_windows"):
             setattr(result, key, [w for w in getattr(result, key)
@@ -2797,13 +2803,18 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
 
         return best_block
 
-    def _observe_window_energy(self, now, energy, kw, meter):
+    def _observe_window_energy(self, now, energy, kw, meter, *, step_kwh=None):
+        config = self._config if hasattr(getattr(self, 'config_entry', None), 'data') else {}
+        capacity = float(config.get(CONF_BATTERY_CAPACITY_KWH, DEFAULT_BATTERY_CAPACITY_KWH))
+        minimum = float(config.get(CONF_BATTERY_MIN_SOC_PERCENT, DEFAULT_BATTERY_MIN_SOC_PERCENT))
+        reserve = float(config.get(CONF_BATTERY_NO_CHARGE_MIN_SOC_PERCENT, minimum))
+        reserve_kwh = capacity * max(minimum, min(100., reserve)) / 100.
         self._window_receipts = window_receipts.observe(
-            getattr(self, '_window_receipts', None), now, energy, kw, meter)
+            getattr(self, '_window_receipts', None), now, energy, kw, meter, step_kwh, reserve_kwh)
 
-    def _publish_window_commands(self, now, windows):
+    def _publish_window_commands(self, now, windows, actions=(), max_draw=DEFAULT_BATTERY_MAX_DISCHARGE_KW):
         self._window_receipts = window_receipts.publish(
-            getattr(self, '_window_receipts', None), now, windows)
+            getattr(self, '_window_receipts', None), now, windows, actions, max_draw)
 
     def _released_window_kwh(self, now):
         return window_receipts.released(getattr(self, '_window_receipts', None), now)
@@ -3709,6 +3720,7 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                               max_charge=plan['max_charge_kw'], max_discharge=plan['max_discharge_kw'],
                               allow_export=self._cycle_export_enabled, fallback_reserve=plan['no_charge_reserve_kwh'],
                               committed_full=committed_full, acquired_pv=acquired_pv, minimum_profit=plan['battery_min_profit'],
+                              soc_uncertainty=(getattr(self, '_window_receipts', None) or {}).get('half_step', 0.),
                               released_home_kwh=self._released_window_kwh(now) if not continuing
                               and not getattr(self, '_battery_require_profitable_cycle', False)
                               else 0.),
@@ -5617,6 +5629,7 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
         old_window_kwh = min(self._released_window_kwh(now) if measured_start else 0.,
                              max(0., initial_usable_energy_kwh - no_charge_reserve_kwh))
         released_kwh = old_window_kwh if discharge_only else 0.
+        unmeasured_draw_kwh = (getattr(self, '_window_receipts', None) or {}).get('half_step', 0.)
         pv_receipt = getattr(self, '_partial_pv_stock', None) or {}
 
         def home_profitable(slot):
@@ -5628,9 +5641,12 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
 
         # Only the direction lock expires: grid source selection and executable
         # margin checks still run with strict prices and the configured reserve.
-        expired_refill_start = first_charge_phase_start if free_to_replan and old_window_kwh > 1e-9 else None
-        commitment = None
         timing = getattr(self, '_battery_block_timing', {})
+        original = timing.get('home_discharge_commitment')
+        outlet_ended = original and instant(original[1]) <= instant(now)
+        expired_refill_start = (first_charge_phase_start if free_to_replan
+                                and (old_window_kwh > 1e-9 or outlet_ended) else None)
+        commitment = None
         if home_only_replan and initial_usable_energy_kwh > no_charge_reserve_kwh + 1e-9:
             published = home_discharge_commitment(timing, timing.get('windows', ()), now)
             if published and instant(published[2]) <= instant(now):
@@ -6536,11 +6552,20 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                                 discharge_hours = active_hours
                             else:
                                 remainder_mode = "ontladen"
+                        # HOME is not a forecast-power setpoint. A waived command
+                        # must expire at the worst-case physical draw.
+                        if mode == "ontladen" and not home_profitable(segment_slot):
+                            discharge_hours = min(discharge_hours,
+                                min(released_kwh, max(0., energy_before_slot - max(reserve_kwh, no_charge_reserve_kwh)
+                                                      - unmeasured_draw_kwh - standby_authorized_kwh))
+                                / max_discharge_kw)
                         mode_end = active_start + timedelta(hours=discharge_hours)
                         used_kwh = discharge_hours * discharge_kw
                         if remainder_mode == "ontladen":
                             used_kwh += (active_hours - discharge_hours) * home_kw
-                        released_kwh = max(0., released_kwh - used_kwh)
+                        authorized = max_discharge_kw * (active_hours if remainder_mode == "ontladen" else discharge_hours)
+                        released_kwh = max(0., released_kwh - authorized)
+                        unmeasured_draw_kwh += max(0., authorized - used_kwh)
                         margin_stock.discharge(used_kwh, sale_price, battery_min_profit)
                         sim_usable_energy_kwh = max(reserve_kwh, energy_before_slot - used_kwh)
 
@@ -6578,6 +6603,7 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                         mode_end = active_start + timedelta(hours=budget / max_discharge_kw)
                         transition_discharge = True
                         standby_authorized_kwh += budget
+                        released_kwh = max(0., released_kwh - budget)
 
                 if segment_slot["start"] <= now < segment_slot["end"]:
                     current_mode = mode

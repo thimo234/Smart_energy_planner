@@ -17,6 +17,17 @@ class HouseholdProfitTest(unittest.TestCase):
             credit=credit, pending_actions=[], actions=[])
         return h
 
+    def assert_waiver(self, h, slots, windows, initial, authorized):
+        # The test forecast is 1 kW, but the same HOME mode can draw 3 kW.
+        for rate in (1., 3.):
+            at_load = [dict(s, net_solar_kwh=-rate*s['hours']) for s in slots]
+            self.assertAlmostEqual(energy_trace(h.now, at_load, windows, initial=initial)[-1][1],
+                                   initial - authorized*rate/3.)
+
+    def continuing_home(self, h):
+        h.c._battery_block_timing = {'windows': [dict(start=(h.now-timedelta(hours=1)).isoformat(),
+                                                      end=h.now.isoformat(), mode='ontladen')]}
+
     def assert_no_discharge(self, h, slots):
         windows = h.build(slots, 8.)
         self.assertFalse(any(w['mode'].startswith('ontladen') for w in windows), windows)
@@ -39,12 +50,13 @@ class HouseholdProfitTest(unittest.TestCase):
         h.c._released_window_kwh = lambda now: 1.5
         slots = h.slots(count=4, home=1., price=.15)
         windows = h.build(slots, 8.)
-        self.assertAlmostEqual(energy_trace(h.now, slots, windows, initial=10.)[-1][1], 8.5)
+        self.assert_waiver(h, slots, windows, 10., 1.5)
 
     def test_waived_home_command_cannot_unlock_implicit_pv_topup(self):
         h = self.fixture()
         h.c._released_window_kwh = lambda now: 1.
         slots = h.slots(count=3, home=1., price=.15)
+        self.continuing_home(h)  # 20 minutes may continue, not start, a HOME block.
         slots[0]['import_price'] = .21
         slots[1].update(solar_kwh=1., net_solar_kwh=1., demand_kwh=0.)
         windows = h.build(slots, 5.)
@@ -64,10 +76,11 @@ class HouseholdProfitTest(unittest.TestCase):
     def test_expired_home_allowance_does_not_spend_a_full_cycles_reserve(self):
         h = self.fixture()
         h.c._battery_cycle_discharge_floor_kwh = 0.
+        self.continuing_home(h)
         h.c._released_window_kwh = lambda now: 3.
         slots = h.slots(count=4, home=1., price=.15)
         windows = h.build(slots, 5.)
-        self.assertAlmostEqual(energy_trace(h.now, slots, windows, initial=7.)[-1][1], 6.)
+        self.assert_waiver(h, slots, windows, 7., 1.)
         self.assertFalse(any(w['mode'] == 'ontladen_naar_net' for w in windows), windows)
 
     def test_partial_pv_basis_limits_unreleased_household_stock(self):
@@ -76,7 +89,7 @@ class HouseholdProfitTest(unittest.TestCase):
         h.c._released_window_kwh = lambda now: 1.5
         slots = h.slots(count=4, home=1., price=.15)
         windows = h.build(slots, 8.)
-        self.assertAlmostEqual(energy_trace(h.now, slots, windows, initial=10.)[-1][1], 8.5)
+        self.assert_waiver(h, slots, windows, 10., 1.5)
 
     def test_expired_remainder_continues_adjacent_home_block_before_later_peak(self):
         h = self.fixture()
@@ -89,7 +102,7 @@ class HouseholdProfitTest(unittest.TestCase):
         windows = h.build(slots, 5.)
         home = [w for w in windows if w['mode'] == 'ontladen' and not w.get('standby')]
         self.assertEqual([(w['start'], w['end']) for w in home],
-                         [(slots[0]['start'].isoformat(), slots[0]['end'].isoformat())])
+                         [(slots[0]['start'].isoformat(), (h.now+timedelta(minutes=20)).isoformat())])
 
     def test_household_can_use_stock_below_cost_without_spending_reserve(self):
         h = self.fixture()
@@ -97,7 +110,7 @@ class HouseholdProfitTest(unittest.TestCase):
         slots = h.slots(count=4, home=1., price=.15)
         windows = h.build(slots, 8.)
         self.assertTrue(any(w['mode'] == 'ontladen' for w in windows), windows)
-        self.assertAlmostEqual(energy_trace(h.now, slots, windows, initial=10.)[-1][1], 6.)
+        self.assert_waiver(h, slots, windows, 10., 4.)
 
     def test_exact_minimum_profit_is_allowed(self):
         h = self.fixture()

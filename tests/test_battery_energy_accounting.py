@@ -460,20 +460,86 @@ class EnergyAccountingTest(unittest.TestCase):
         self.assertEqual(result.planned_grid_charge_windows, [])
         self.assertNotEqual(result.battery_strategy, "laden_van_net")
 
-    def test_full_refill_rejected_when_strict_outlets_cannot_cover_imports(self):
-        # Retained stock at cost does not make below-floor home outlets eligible.
-        now, slots, result = replay_full_plan(
-            "2026_09_18_full_cycle", "2026-09-18T21:58:35+02:00",
-            soc=78, discharging=True, reserve=60, max_charge=2.5,
+    def test_bounded_september_refills_have_physical_strict_outlets(self):
+        from test_battery_partial_cycle_economics import imported_margin
+
+        cases = (
+            ("2026_09_18_full_cycle", "2026-09-18T21:58:35+02:00", 78, 60, 2.5),
+            ("2026_09_18_reserve", "2026-09-18T21:24:16.994088+02:00", 81, 60, 2.5),
+            ("2026_09_18_evening", "2026-09-18T19:24:56.329382+02:00", 95, 20, 2.5),
+            ("2026_09_18", "2026-09-18T19:15:10.454352+02:00", 96, 60, 3.),
         )
-        self.assertEqual(result.planned_grid_charge_windows, [])
-        self.assertFalse(any(w['mode'] == 'laden_van_net' for w in
-            result.planned_battery_mode_windows + result.estimated_battery_mode_windows))
-        self.assertTrue(result.battery_no_charge_reserve_active)
-        trace = energy_trace(now, slots, result.planned_battery_mode_windows, initial=7.8, max_charge=2.5)
-        self.assertGreaterEqual(trace[-1][1], 6-.005)
-        self.assertAlmostEqual(min(e for _, e, _ in trace), 6., delta=.005)
-        self.assertLessEqual(max(e for _, e, _ in trace), 7.8+.005)
+        for snapshot, at, soc, reserve, kw in cases:
+            with self.subTest(snapshot=snapshot):
+                now, slots, result = replay_full_plan(snapshot, at, soc=soc, discharging=True,
+                    reserve=reserve, max_charge=kw, profit=.08)
+                # Audit the contiguous horizon recipe, not chart/estimated windows.
+                # Publication can stop at the purchase; later use is feasible, not realized.
+                commands = result.planned_battery_mode_windows
+                grid, = result.planned_grid_charge_windows
+                if snapshot == "2026_09_18_full_cycle":
+                    # Confirm the audited purchase actually survives cycle isolation.
+                    # Do not use the chart's estimated suffix as a discharge order.
+                    _, _, published = replay_full_plan(
+                        snapshot, at, soc=soc, discharging=True, reserve=reserve,
+                        max_charge=kw, profit=.08, isolated_cycles=True,
+                    )
+                    self.assertEqual(published.planned_grid_charge_windows, [grid])
+                    self.assertEqual(published.planned_battery_mode_windows,
+                                     [w for w in commands if w["end"] <= grid["end"]])
+                self.assertEqual(result.battery_reserved_energy_kwh, (reserve-20)/10)
+                self.assertAlmostEqual(result.battery_energy_available_for_discharge_kwh, (soc-reserve)/10)
+                self.assertTrue(result.battery_strategy.startswith('ontladen'))
+                if reserve > 20:
+                    self.assertTrue(result.battery_no_charge_reserve_active)
+                for factor in (1., .75):
+                    # Stress the SAME commands, not a plan reoptimized for cloud.
+                    weather = [{**s, 'net_solar_kwh': s['net_solar_kwh']-(1-factor)*s['solar_kwh']}
+                               for s in slots]
+                    trace = energy_trace(now, weather, commands, initial=soc/10, max_charge=kw)
+                    self.assertGreaterEqual(min(e for _, e, _ in trace), reserve/10-.005)
+                    self.assertLessEqual(max(e for _, e, _ in trace), 10.+.005)
+                    ledger = imported_margin(weather, commands, initial_usable=(soc-20)/10,
+                                             reserve_usable=(reserve-20)/10, charge_kw=kw)
+                    self.assertAlmostEqual(ledger['imported'], grid['charge_kwh'], delta=.001)
+                    self.assertGreater(ledger['sold'], 0., ledger)
+                    self.assertLessEqual(ledger['imported']-ledger['sold'], .5+1e-6, ledger)
+                    self.assertGreaterEqual(ledger['margin'], .08-1e-9, ledger)
+                    # Strict per-slot check; neither an evening peak nor PV or reserve
+                    # may subsidize a below-floor outlet. These fills use a single rate.
+                    charged_at = [s['import_price'] for s in weather
+                                  if s['start'] < datetime.fromisoformat(grid['end'])
+                                  and s['end'] > datetime.fromisoformat(grid['start'])]
+                    self.assertEqual(len(set(charged_at)), 1)
+                    self.assertGreater(ledger['value'] - ledger['imported']*charged_at[0], 0.)
+                    for end, _, mode in trace:
+                        if end <= grid['end'] or not mode.startswith('ontladen'):
+                            continue
+                        slot = next(s for s in weather if s['start'] < datetime.fromisoformat(end) <= s['end'])
+                        self.assertTrue(slot['price_known'])
+                        if slot['net_solar_kwh'] < 0:
+                            self.assertGreaterEqual(slot['import_price']-charged_at[0], .08-1e-9)
+                        if mode == 'ontladen_naar_net':
+                            self.assertGreaterEqual(slot['export_price']-charged_at[0], .08-1e-9)
+
+    def test_bounded_refill_rejected_when_evening_outlets_miss_margin(self):
+        snapshot = '2026_09_18_full_cycle'
+        data = json.loads((Path(__file__).parent / f'fixtures/battery_{snapshot}.json').read_text())
+        # Same demand, reserve, SOC and cheap block. Remove only the evening
+        # spread: .209 is just short of .130 + the configured .080 per kWh.
+        for w in data['upcoming_energy_price_windows']:
+            if w['start'] >= '2026-09-19T15:00:00+02:00':
+                w['price'] = .209
+        for isolated in (False, True):
+            with self.subTest(isolated=isolated):
+                now, slots, result = replay_full_plan(snapshot, '2026-09-18T21:58:35+02:00',
+                    soc=78, discharging=True, reserve=60, max_charge=2.5, profit=.08,
+                    fixture_data=data, isolated_cycles=isolated)
+                self.assertFalse(result.planned_grid_charge_windows)
+                self.assertFalse(any(w['mode'] == 'laden_van_net' for w in result.planned_battery_mode_windows))
+                self.assertTrue(result.battery_no_charge_reserve_active)
+                trace = energy_trace(now, slots, result.planned_battery_mode_windows, initial=7.8, max_charge=2.5)
+                self.assertGreaterEqual(min(e for _, e, _ in trace), 6.-.005)
 
     def test_small_solar_window_gets_grid_topup_and_later_solar_respects_capacity(self):
         now, slots, result = replay_full_plan(
@@ -516,22 +582,6 @@ class EnergyAccountingTest(unittest.TestCase):
         )
         self.assertEqual(result.planned_grid_charge_windows, [])
 
-    def test_weighted_only_partial_refill_is_rejected_and_keeps_reserve(self):
-        now, slots, result = replay_full_plan(
-            "2026_09_18_reserve", "2026-09-18T21:24:16.994088+02:00",
-            soc=81, discharging=True, reserve=60, max_charge=2.5,
-        )
-        self.assertEqual(result.planned_grid_charge_windows, [])
-        self.assertFalse(any(w['mode'] == 'laden_van_net' for w in
-            result.planned_battery_mode_windows + result.estimated_battery_mode_windows))
-        self.assertTrue(result.battery_no_charge_reserve_active)
-        self.assertEqual(result.battery_reserved_energy_kwh, 4)
-        self.assertAlmostEqual(result.battery_energy_available_for_discharge_kwh, 2.1)
-        trace = energy_trace(now, slots, result.planned_battery_mode_windows, initial=8.1, max_charge=2.5)
-        self.assertGreaterEqual(trace[-1][1], 6-.005)
-        self.assertAlmostEqual(min(e for _, e, _ in trace), 6., delta=.005)
-        self.assertLessEqual(max(e for _, e, _ in trace), 10.+.005)
-
     def test_same_snapshot_without_profitable_grid_opportunity_keeps_reserve(self):
         now, slots, result = replay_full_plan(
             "2026_09_18_reserve", "2026-09-18T21:24:16.994088+02:00",
@@ -543,28 +593,6 @@ class EnergyAccountingTest(unittest.TestCase):
         self.assertAlmostEqual(result.battery_energy_available_for_discharge_kwh, 2.1)
         trace = energy_trace(now, slots, result.planned_battery_mode_windows, initial=8.1, max_charge=2.5)
         self.assertGreaterEqual(min(row[1] for row in trace), 6.0 - .005)
-
-    def test_latest_feedback_rejects_partial_grid_refill_and_finishes_existing_discharge(self):
-        now, slots, result = replay_full_plan(
-            "2026_09_18_evening", "2026-09-18T19:24:56.329382+02:00",
-            soc=95, discharging=True, reserve=20, max_charge=2.5,
-        )
-        from test_battery_partial_cycle_economics import imported_margin
-        self.assertFalse(result.planned_grid_charge_windows)
-        ledger = imported_margin(slots, result.planned_battery_mode_windows,
-                                 initial_usable=7.5, reserve_usable=0.)
-        self.assertIsNone(ledger['margin'], ledger)
-        self.assertEqual(ledger['imported'], 0.)
-        self.assertEqual(ledger['sold'], 0.)
-        self.assertFalse(any(w['mode'] == 'laden_van_net'
-                             for w in result.planned_battery_mode_windows))
-        self.assertEqual(result.battery_strategy, "ontladen")
-        trace = energy_trace(now, slots, result.planned_battery_mode_windows, initial=9.5, max_charge=2.5)
-        self.assertGreaterEqual(min(e for _, e, _ in trace), 2-.005)
-        self.assertLessEqual(max(e for _, e, _ in trace), 10.+.005)
-        # Existing stock can finish its discharge; a profitable isolated
-        # purchase without a complete refill must not start the next cycle.
-        self.assertAlmostEqual(trace[-1][1], 2., delta=.005)
 
     def test_higher_configured_profit_rejects_latest_grid_cycle(self):
         _, _, result = replay_full_plan(
@@ -638,20 +666,6 @@ class EnergyAccountingTest(unittest.TestCase):
         self.assertEqual(c._battery_grid_charge_price, .131)
         runtime_key = c._store_battery_cycle_state_snapshot.__globals__["RUNTIME_STATE"]
         self.assertEqual(c.hass.data[runtime_key]["battery"]["battery_grid_charge_price"], .131)
-
-    def test_september_18_refill_rejects_insufficient_strict_profit_coverage(self):
-        now, slots, result = replay_full_plan(
-            "2026_09_18", "2026-09-18T19:15:10.454352+02:00", soc=96, discharging=True, reserve=60,
-        )
-        self.assertEqual(result.battery_strategy, "ontladen")
-        self.assertEqual(result.planned_grid_charge_windows, [])
-        self.assertFalse(any(w['mode'] == 'laden_van_net' for w in
-            result.planned_battery_mode_windows + result.estimated_battery_mode_windows))
-        self.assertTrue(result.battery_no_charge_reserve_active)
-        trace = energy_trace(now, slots, result.planned_battery_mode_windows, initial=9.6)
-        self.assertAlmostEqual(min(e for _, e, _ in trace), 6., delta=.005)
-        self.assertLessEqual(max(e for _, e, _ in trace), 10.+.005)
-        self.assertGreaterEqual(trace[-1][1], 6-.005)
 
     def test_full_sensor_plan_preserves_energy_limited_stop_times(self):
         now, slots, result = replay_full_plan("2026_09_18", "2026-09-18T19:15:10+02:00", soc=96, discharging=True)

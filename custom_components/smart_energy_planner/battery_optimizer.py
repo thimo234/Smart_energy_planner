@@ -650,7 +650,7 @@ def evaluate_battery_plan(slots, windows, *, now, initial, capacity, max_charge,
                           minimum_profit=None, allow_refill_backed_discharge=False,
                           committed_grid_fill=False, bounded_grid_fill=False, on_reject=None,
                           fixed_history=None, require_known_export=False, physical_reserve=None, partial_solar=False,
-                          acquired_pv=None, released_home_kwh=0.):
+                          acquired_pv=None, released_home_kwh=0., soc_uncertainty=0.):
     """Replay published commands using import and export rates separately.
 
     Baseline and candidates have identical idle-grid costs, so only battery
@@ -724,6 +724,7 @@ def evaluate_battery_plan(slots, windows, *, now, initial, capacity, max_charge,
     fixed_basis = fixed_history['basis'] if fixed_history is not None else None
     # Enforce isolation here as well as in candidate generation. A fresh
     # charge anywhere in the evaluated commands disables this outlet.
+    unmeasured_draw_kwh = soc_uncertainty
     released_kwh = (min(released_home_kwh, max(0., initial - max(reserve, historical_reserve)))
                     if released_home_kwh > 0. and not partial_solar
                     and not any(w['mode'] in (GRID, SOLAR) for w in windows) else 0.)
@@ -852,7 +853,9 @@ def evaluate_battery_plan(slots, windows, *, now, initial, capacity, max_charge,
                         export_floor is None or not isfinite(export_floor) or export_floor <= 0):
                     return reject('missing_or_nonpositive_export_tariff')
                 released_home = (not standby and mode == HOME and tariff_in > 0 and home_kw > 0
-                                 and released_kwh > 0. and home_kw * hours <= released_kwh + 1e-9)
+                                 and released_kwh > 0. and max_discharge * hours <= min(released_kwh,
+                                     max(0., stock - max(floor, reserve, historical_reserve)
+                                         - standby_energy - unmeasured_draw_kwh)) + 1e-9)
                 if pv_left and not released_home:
                     # Even a fresh command using a different recipe/end must pay
                     # the measured PV stock's margin and respect its original floor.
@@ -877,6 +880,7 @@ def evaluate_battery_plan(slots, windows, *, now, initial, capacity, max_charge,
                         return reject('published_discharge_tariff')
                 protected_floor = max(floor, historical_reserve) if historical_quantity else floor
                 if standby:
+                    released_kwh = max(0., released_kwh - max_discharge * hours)
                     standby_energy += max_discharge * hours
                     if (slot.get('solar_transition') != 'tail' or grid_fill
                             or standby_energy > max(0., min(initial, stock)
@@ -901,7 +905,8 @@ def evaluate_battery_plan(slots, windows, *, now, initial, capacity, max_charge,
                 if energy > EPSILON:
                     night_grid, solar_in_fill = False, 0.
                 stock -= energy
-                released_kwh = max(0., released_kwh - energy)
+                unmeasured_draw_kwh += max(0., max_discharge * hours - energy)
+                released_kwh = max(0., released_kwh - max_discharge * hours)
                 if pv_left:
                     pv_left = min(pv_left, max(0., stock - historical_reserve))
                 if fixed_history is not None and stock <= .01:
