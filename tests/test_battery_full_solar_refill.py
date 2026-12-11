@@ -116,23 +116,43 @@ class FullSolarRefillTest(unittest.TestCase):
         self.assertTrue(all(action['start'] >= peak['start'].isoformat()
                             for action in discharge_actions))
 
-    def test_tail_standby_deadline_survives_refresh_across_tariffs(self):
+    def standby_tariff_slots(self):
         tail = dict(self.slots()[0], solar_transition='tail', solar_transition_start=self.now,
-                    import_price=.5, export_price=.01, hours=.125, net_solar_kwh=.125,
-                    end=self.now + timedelta(minutes=7.5))
+                    import_price=.5, export_price=.01, hours=.25, net_solar_kwh=.25,
+                    end=self.now + timedelta(minutes=15))
         later = dict(tail, start=tail['end'], end=self.now + timedelta(hours=1),
-                     import_price=.6, hours=.875, net_solar_kwh=.875)
+                     import_price=.6, hours=.75, net_solar_kwh=.75)
         other_tail = dict(later, start=later['end'], end=later['end'] + timedelta(hours=1),
                           solar_transition_start=later['end'], hours=1., net_solar_kwh=1.)
-        deadline = self.now + timedelta(minutes=16)
-        for slots, now in [([tail, later, other_tail], self.now),
-                           ([later, other_tail], self.now + timedelta(minutes=10))]:
+        return [tail, later, other_tail]
+
+    def test_tail_standby_deadline_survives_refresh_across_tariffs(self):
+        from custom_components.smart_energy_planner.battery_optimizer import next_battery_timing_state
+
+        slots = self.standby_tariff_slots()
+        # 1.8 kWh above reserve at 3 kW permits a new 36-minute block.
+        deadline = self.now + timedelta(minutes=36)
+        for minute in (0, 10, 20):
+            now = self.now + timedelta(minutes=minute)
             with self.subTest(now=now):
-                discharges = [w for w in self.transition_modes(slots, now=now)
-                              if w['mode'] == 'ontladen']
-                self.assertEqual(discharges[-1]['end'], deadline.isoformat())
+                windows = self.transition_modes([s for s in slots if s['end'] > now],
+                                                now=now, energy=5.8)
+                self.assertEqual([(w['start'], w['end'], w['mode'], w.get('standby'))
+                                  for w in windows if w['mode'] != 'accu_uit'],
+                                 [(now.isoformat(), deadline.isoformat(), 'ontladen', True)])
+                # Carry only the generated commands, just as publication does.
+                self.c._battery_block_timing = next_battery_timing_state(
+                    windows, now, self.c._battery_block_context(now))
+        now = self.now + timedelta(minutes=21)
         self.assertFalse(any(w['mode'] == 'ontladen' for w in self.transition_modes(
-            [later], now=self.now + timedelta(minutes=10), energy=4.)))
+            slots[1:], now=now, energy=4.)))
+
+    def test_fresh_tail_standby_shorter_than_minimum_is_not_executable(self):
+        # Same profitable tariffs, but 0.8 kWh permits only 16 minutes from rest.
+        slots = self.standby_tariff_slots()
+        windows = self.transition_modes(slots, energy=4.8)
+        self.assertEqual([(w['start'], w['end'], w['mode']) for w in windows],
+                         [(self.now.isoformat(), slots[-1]['end'].isoformat(), 'accu_uit')])
 
     def test_tail_standby_budget_starts_at_first_profitable_tariff(self):
         from custom_components.smart_energy_planner.battery_forecast import build_energy_balance_slots

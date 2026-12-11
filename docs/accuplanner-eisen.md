@@ -245,6 +245,47 @@ ontlaadfase nog niet klaar is en de gemeten bruikbare energie boven de bestaande
 vastgelegde reserve ligt. Dit vervangt alleen het eerdere absolute verbod op
 zonneherladen in deze situatie; netladen krijgt geen uitzondering.
 
+- De begrensde optimizer moet een rendabele uitsluitend-zonkandidaat vroeg
+  toetsen, ook in een ontlaadcyclus vlak boven reserve. Een latere time-out
+  mag dit uitvoerbare plan niet vervangen door inactiviteit. Toets de werkelijk
+  gepubliceerde opdrachten: voorspelde afzet of een laadvoorstel alleen is geen
+  bewijs. Forceer geen ontlading om ruimte te creëren; wijzig de rangschikking
+  van geldige alternatieven hiervoor niet.
+- Lokale reconstructie 11 december (`tests/test_battery_dec11_partial_pv.py`;
+  geen opname van de live kwartierprijzen): accu 10 kWh, SOC 61%, reserve 60%,
+  3,9 kWh ruimte, 3,1 kWh overschot van 12:00–14:00 en vóór 15:00 geen tekort.
+  Normaal én met deadline na de eerste simulatie: alleen zonneladen tot 92%,
+  stilstand tot 15:00, daarna 3,2 kWh voor het huis tot 16:36 en terug naar
+  60%. Bij €0,060/kWh teruglevering en €0,450/kWh vermeden inkoop: €0,186
+  gemiste teruglevering, €1,440 vermeden inkoop, €1,254 voordeel t.o.v. niets
+  doen. Daarvan komt €1,209 van nieuwe zon; €0,045 van bestaande voorraad.
+  Bij €0,080/kWh vereiste marge is €0,139 afzet onvoldoende en €0,140 genoeg.
+  Geconcentreerd in één uur reproduceert dezelfde 3,1 kWh op `d8cbec7` met
+  één zoekproef `no_battery_action_timeout`: alleen `accu_uit` en €0,000 voordeel.
+  Met de vroege kandidaat accepteert de 3 kW omvormer 3,0 kWh; 3,1 kWh naar
+  de woning vanaf 15:00 tot 16:33. €1,395 vermeden inkoop min €0,180 gemiste
+  teruglevering = €1,215, waarvan €1,170 uit nieuwe zon.
+  Zonder overschot, bekende rendabele afzet of afzet boven de bestaande vrije
+  voorraad blijft de gedeeltelijke zonneopdracht uit.
+  Bij wisselende teruglevertarieven tellen alleen de werkelijk laadbare kWh
+  per tarief mee: twee gelijke hoeveelheden à €0,01 en €0,19 geven €0,10/kWh
+  kostprijs. Huis en export moeten elk de vereiste marge halen; onbekende
+  tarieven bewijzen geen marge. Bij een verversing tijdens het laden wordt het
+  resterende zonnevenster opnieuw getoetst met de gemeten SOC. Na de zonnelading
+  gelden de oorspronkelijke reserve en de historische zonnekostprijs ook voor
+  een ander ontlaadvenster of recept, na stilstand en na een herstart. Een andere
+  eindtijd bewijst geen marge. Deze kosten horen niet in de netinkooplots.
+  Bij intrekken/vervangen van opdrachten (ook bij ontbrekende SOC of vraag)
+  wordt het oude zonnevenster direct op de publicatietijd afgekapt en duurzaam
+  opgeslagen. Alleen verstreken tijdvakken zijn bewijs, gesplitst op werkelijke
+  tariefgrenzen. Zonder tussenmeting is de opbrengstverdeling onbekend: waardeer
+  de hele gemeten toename tegen het hoogste mogelijke verstreken tarief, ook als
+  de toename de prognose overschrijdt. Alleen afzonderlijk gemeten hoeveelheden
+  mogen worden gemiddeld. Bij €0,19/€0,01 en 1,55 kWh zonder tussenmeting is
+  €0,20 huisafzet onvoldoende; €0,27 is precies genoeg. Reserve blijft 60%.
+  Zonder uitvoerbare, rendabele afzet geen behoud bij de deadline.
+  Deze gerichte replays zijn lokaal geslaagd; de brede regressiesuite is niet
+  groen en dit is geen vrijgave voor installatie.
 - De gekozen zonnevensters mogen de resterende ruimte gedeeltelijk vullen,
   begrensd door voorspeld overschot, vensterduur en laadvermogen. Vol worden is
   geen voorwaarde voor zelfstandig rendabele NIEUWE zonne-energie. Deze actuele

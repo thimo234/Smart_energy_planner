@@ -1058,6 +1058,61 @@ class OptimizerIntegrationTest(unittest.TestCase):
                     if tight_budget:
                         self.assertEqual(result.battery_planner_engine_reason, 'time_budget')
 
+    def test_partial_refill_outlook_tie_prefers_cheaper_executable_commands(self):
+        # Synthetic counterexample, not a reconstruction of a historical plan.
+        args = solar_scenario()
+        for series, field, values in (
+            ('upcoming_energy_price_windows', 'price',
+             [.48, .48, .48, .33, .85, .33, .48, .22, .65, .22, .33, .48, .22, .65, .15]),
+            ('upcoming_export_price_windows', 'price',
+             [.035, .12, .035, .19, .035, .06, .04, .12, .12, .19, .04, .04, .035, .05, .04]),
+            ('estimated_hourly_home_demand', 'estimated_kwh',
+             [1., .5, 1., 1.5, 1., 2., 1.5, 1.5, 1., 1., 2., 2., 1., 1., 2.]),
+            ('estimated_hourly_solar_forecast', 'estimated_kwh', [0., 0., 1.5, 1.5, 1.5]),
+        ):
+            for row, value in zip(args['fixture_data'][series], values, strict=True):
+                row[field] = value
+        now = datetime.fromisoformat(args['timestamp'])
+        def window(start, end, mode):
+            return dict(start=(now + timedelta(hours=start)).isoformat(),
+                        end=(now + timedelta(hours=end)).isoformat(), mode=mode)
+        earlier = [window(0, 2.5, 'ontladen'), window(7, 8, 'laden_van_net')]
+        namespace = coordinator()._build_plan_for_horizon.__globals__
+        def replay(expected_cost, *, approved=False, check_next=False):
+            c = coordinator()
+            c._discharge_session_started, c._charge_session_started = True, False
+            if approved:
+                c._battery_plan_feedback = [{'vote': 'approved', 'plan': {'planned_battery_mode_windows': earlier}}]
+            # Keep the real candidate limit; exclude machine speed from this ranking test.
+            search = Mock(side_effect=lambda **kw: optimize_battery_plan(**kw, clock=lambda: 0.))
+            def build(cost):
+                _, _, result = replay_full_plan(instance=c, **args)
+                settings = search.call_args.kwargs['settings']
+                for factor in (1., .75):
+                    score = evaluate_battery_plan(windows=result.planned_battery_mode_windows,
+                        bounded_grid_fill=True, discharge_floor=settings['fallback_reserve'],
+                        physical_reserve=settings['fallback_reserve'], solar_factor=factor, **settings)
+                    self.assertIsNotNone(score)
+                    self.assertAlmostEqual(score.end, 7.)
+                    self.assertAlmostEqual(score.cost, cost)
+                c.data = result
+                return result
+            with patch.dict(namespace, optimize_battery_plan=search):
+                first = build(expected_cost)
+                if approved:
+                    self.assertEqual(first.battery_planner_engine_reason, 'approved_plan')
+                if check_next:
+                    c._manual_battery_refresh_pending = True
+                    second = build(.03)
+                    self.assertEqual(second.battery_planner_engine_reason, 'manual_plan_selected')
+                    self.assertEqual(build(.03).planned_battery_mode_windows, second.planned_battery_mode_windows)
+
+        replay(-.30, approved=True)
+        replay(-.47)
+        # Negative control: cheaper late-afternoon import removes the benefit.
+        args['fixture_data']['upcoming_energy_price_windows'][8]['price'] = .33
+        replay(-.30, check_next=True)
+
     def test_next_plan_is_published_and_can_be_approved(self):
         args = solar_scenario()
         _, _, initial = replay_full_plan(**args)

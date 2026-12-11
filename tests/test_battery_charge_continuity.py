@@ -23,7 +23,10 @@ class ChargeContinuityTest(unittest.TestCase):
         self.assertEqual(result.next_discharge_window_start, '2026-09-27T18:00:00+02:00')
 
     def test_sequential_updates_keep_partial_pv_physical_profitable_and_reserved(self):
+        from test_battery_energy_accounting import first_trial_deadline
+
         instance = coordinator()
+        self.enterContext(first_trial_deadline(instance))
         now = datetime.fromisoformat('2026-09-27T12:38:26.339665+02:00')
         energy = 5.3
         ledger = None

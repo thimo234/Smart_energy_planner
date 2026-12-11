@@ -35,6 +35,7 @@ class BatteryScore:
     retained_initial_kwh: float = 0.
     completed_grid_fill: bool = False
     reserve_grid_cost: float = 0.
+    partial_solar_basis: float | None = None  # Foregone export; never a historical grid cost.
 
 
 @dataclass(slots=True)
@@ -645,10 +646,11 @@ def reserve_followup_windows(slots, baseline, peak, *, now, night, initial, rese
 def evaluate_battery_plan(slots, windows, *, now, initial, capacity, max_charge,
                           max_discharge, solar_factor=1., solar_factors=None,
                           allow_export=True, discharge_floor=0., fallback_reserve=None,
-                          committed_full=False, topup_target=None,
+                          committed_full=False, topup_target=None, pv_reserve_cost=None,
                           minimum_profit=None, allow_refill_backed_discharge=False,
                           committed_grid_fill=False, bounded_grid_fill=False, on_reject=None,
-                          fixed_history=None, require_known_export=False, physical_reserve=None):
+                          fixed_history=None, require_known_export=False, physical_reserve=None, partial_solar=False,
+                          acquired_pv=None):
     """Replay published commands using import and export rates separately.
 
     Baseline and candidates have identical idle-grid costs, so only battery
@@ -672,8 +674,13 @@ def evaluate_battery_plan(slots, windows, *, now, initial, capacity, max_charge,
     reserve = discharge_floor if fallback_reserve is None else fallback_reserve
     held_floor = reserve if physical_reserve is None or not bounded_grid_fill else physical_reserve
     initial_full = committed_full or initial >= capacity - EPSILON
-    # A future refill cannot justify draining stock already below the reserve.
-    provisional_floor = allow_refill_backed_discharge and not initial_full and initial >= reserve - EPSILON
+    # Below reserve, only a fresh household drain to minimum followed by
+    # one uninterrupted solar refill can release stock (not a grid promise).
+    prove_pv = (pv_reserve_cost is not None and allow_refill_backed_discharge and not initial_full
+                and initial < reserve - EPSILON and next((w['mode'] for w in windows
+                    if w['mode'] != IDLE and not w.get('standby')), None) == HOME)
+    pv_until = None
+    provisional_floor = allow_refill_backed_discharge and not initial_full and (initial >= reserve - EPSILON or prove_pv)
     floor = discharge_floor if initial_full or provisional_floor else max(discharge_floor, reserve)
     needs_refill = False
     solar_start, solar_end, target_pv = (None, None, 0.) if topup_target is None else (
@@ -688,6 +695,23 @@ def evaluate_battery_plan(slots, windows, *, now, initial, capacity, max_charge,
     retained_initial = min(initial, max(0., held_floor)) if check_margin else 0.
     inventory = deque([(initial - retained_initial, None)]) if check_margin else deque()
     batches = []
+    # For a partial PV trial prove that the *commands* sell the new lot after
+    # existing free stock, at its own margin (not just a profitable total bill).
+    pv_check = partial_solar and nominal
+    old_free = max(0., initial - reserve)
+    pv_bought = pv_used = 0.
+    pv_cost = pv_stock = 0.
+    historical_quantity = acquired_pv['quantity'] if acquired_pv else 0.
+    historical_basis = acquired_pv['basis'] if acquired_pv else 0.
+    historical_reserve = acquired_pv['reserve'] if acquired_pv else 0.
+    grid_basis = acquired_pv.get('grid_basis') if acquired_pv else None
+    pv_left = historical_quantity
+    blend_pv = partial_solar and (nominal or pv_left > 0.)
+    if blend_pv and pv_left:
+        old_free = max(0., old_free - pv_left)
+        pv_stock = pv_left
+        pv_cost = pv_left * historical_basis
+    pv_peak_basis = None
     grid_batch = None
     cost = reserve_grid_cost = 0.
     switches = 0
@@ -709,7 +733,7 @@ def evaluate_battery_plan(slots, windows, *, now, initial, capacity, max_charge,
             return reject('command_time_order')
         previous_end = end
         standby = mode == HOME and window.get('standby')
-        if mode == IDLE or (standby and fixed_history is None):
+        if mode == IDLE or (standby and fixed_history is None and not historical_quantity):
             continue
         if mode == EXPORT and not allow_export:
             return reject('export_disabled')
@@ -726,7 +750,8 @@ def evaluate_battery_plan(slots, windows, *, now, initial, capacity, max_charge,
             slot = slots[i]
             slot_end = instant(slot['end'])
             begin, until = max(start, instant(slot['start'])), min(end, slot_end)
-            if begin != cursor or not slot.get('price_known', True):
+            if (begin != cursor or not slot.get('price_known', True)
+                    or slot.get('import_price') is None or slot.get('export_price') is None):
                 return reject('missing_executable_tariff')
             hours = (until - begin).total_seconds() / 3600
             duration = float(slot['hours'])
@@ -751,6 +776,24 @@ def evaluate_battery_plan(slots, windows, *, now, initial, capacity, max_charge,
                 energy = min(max(0., capacity - stock), energy)
                 solar = energy * (solar_kw / power) if power else 0.
                 grid = energy - solar
+                if prove_pv and not nominal:
+                    # Replay the same initial household draw in cloud. Later
+                    # discharge still needs the ordinary reserve unless full.
+                    floor = max(discharge_floor, reserve)
+                    prove_pv = provisional_floor = False
+                if prove_pv:
+                    if (mode != SOLAR or net <= 0. or (pv_until is None and stock > EPSILON)
+                            or (pv_until is not None and begin != pv_until)):
+                        return reject('reserve_requires_full_solar_from_minimum')
+                    pv_until = until
+                if pv_check:
+                    known_export = slot.get('export_price_floor', tariff_out)
+                    if mode != SOLAR or net <= 0 or known_export is None or not isfinite(known_export):
+                        return reject('partial_solar_source')
+                if blend_pv:
+                    pv_bought += solar
+                    pv_stock += solar
+                    pv_cost += solar * tariff_out
                 deficit = max(0., held_floor - stock) if bounded_grid_fill else 0.
                 solar_to_reserve = min(solar, deficit)
                 grid_to_reserve = min(grid, deficit - solar_to_reserve)
@@ -784,6 +827,8 @@ def evaluate_battery_plan(slots, windows, *, now, initial, capacity, max_charge,
                         inventory.append((trade_grid, grid_batch))
                 cost += tariff_out * solar + tariff_in * grid
                 if stock >= capacity - EPSILON:
+                    if prove_pv:
+                        prove_pv = provisional_floor = False
                     needs_refill = False
                     floor = (0. if fallback_reserve is not None and not bounded_grid_fill
                              else discharge_floor)
@@ -793,12 +838,28 @@ def evaluate_battery_plan(slots, windows, *, now, initial, capacity, max_charge,
                     grid_fill = False
                     completed_solar_fill |= mode == SOLAR and energy > 1e-9
             else:
+                if prove_pv and (mode != HOME or pv_until is not None
+                        or (pv_reserve_cost is not None and tariff_in + 1e-9 < pv_reserve_cost)):
+                    return reject('reserve_requires_full_solar_from_minimum')
                 home_kw = min(max_discharge, max(0., -net))
                 export_floor = slot.get('export_price_floor', tariff_out)
-                if mode == EXPORT and (require_known_export or fixed_history is not None) and (
+                if mode == EXPORT and (require_known_export or fixed_history is not None or pv_left) and (
                         export_floor is None or not isfinite(export_floor) or export_floor <= 0):
                     return reject('missing_or_nonpositive_export_tariff')
+                if pv_left:
+                    # Even a fresh command using a different recipe/end must pay
+                    # the measured PV stock's margin and respect its original floor.
+                    basis = pv_cost / pv_stock if blend_pv and pv_stock > 1e-9 else historical_basis
+                    if grid_basis is not None:
+                        basis = max(basis, grid_basis)
+                    if (minimum_profit is None or (mode == HOME and not standby and home_kw <= 1e-9)
+                            or ((mode == HOME or home_kw > 1e-9) and tariff_in + 1e-9 < basis + minimum_profit)
+                            or (mode == EXPORT and export_floor + 1e-9 < basis + minimum_profit)):
+                        return reject('partial_solar_margin')
                 if fixed_history is not None:
+                    if (fixed_history.get('require_home_outlet') and mode == HOME and not standby
+                            and home_kw <= 1e-9):
+                        return reject('published_discharge_no_outlet')
                     uses_home = mode == HOME or home_kw > 1e-9
                     margin = (fixed_basis + minimum_profit if fixed_basis is not None else 0.)
                     redispatch = fixed_history['redispatch'] and not standby and mode == HOME
@@ -808,19 +869,20 @@ def evaluate_battery_plan(slots, windows, *, now, initial, capacity, max_charge,
                     if ((uses_home and (tariff_in <= 0 or (not redispatch and tariff_in + 1e-9 < margin)))
                             or (mode == EXPORT and not loss_completion and export_floor + 1e-9 < margin)):
                         return reject('published_discharge_tariff')
-                    if standby:
-                        standby_energy += max_discharge * hours
-                        if (slot.get('solar_transition') != 'tail' or grid_fill
-                                or standby_energy > max(0., min(initial, stock)
-                                - max(floor, reserve)) + EPSILON):
-                            return reject('published_standby_reserve')
-                        cursor = until
-                        if slot_end > end:
-                            break
-                        i += 1
-                        continue
+                protected_floor = max(floor, historical_reserve) if historical_quantity else floor
+                if standby:
+                    standby_energy += max_discharge * hours
+                    if (slot.get('solar_transition') != 'tail' or grid_fill
+                            or standby_energy > max(0., min(initial, stock)
+                            - max(protected_floor, reserve)) + EPSILON):
+                        return reject('published_standby_reserve')
+                    cursor = until
+                    if slot_end > end:
+                        break
+                    i += 1
+                    continue
                 energy = (max_discharge if mode == EXPORT else home_kw) * hours
-                available = max(0., stock - floor)
+                available = max(0., stock - protected_floor)
                 if nominal and energy > max(0., available - standby_energy) + EPSILON:
                     return reject('discharge_reserve')
                 energy = min(available, energy)
@@ -833,11 +895,30 @@ def evaluate_battery_plan(slots, windows, *, now, initial, capacity, max_charge,
                 if energy > EPSILON:
                     night_grid, solar_in_fill = False, 0.
                 stock -= energy
+                if pv_left:
+                    pv_left = min(pv_left, max(0., stock - historical_reserve))
                 if fixed_history is not None and stock <= .01:
                     fixed_basis = None
                 if provisional_floor and energy > 1e-9 and stock < reserve - EPSILON:
                     needs_refill = True
                 home = min(energy, home_kw * hours)
+                if blend_pv:
+                    existing = min(old_free, energy)
+                    old_free -= existing
+                    if energy - existing > 1e-9:
+                        if minimum_profit is None or pv_stock <= 0. or energy - existing > pv_stock + EPSILON:
+                            return reject('partial_solar_margin')
+                        pv_basis = pv_cost / pv_stock
+                        pv_peak_basis = pv_basis if pv_peak_basis is None else max(pv_peak_basis, pv_basis)
+                        if ((home > 1e-9 and tariff_in + 1e-9 < pv_basis + minimum_profit)
+                                or (energy - home > 1e-9 and (
+                                    export_floor is None or not isfinite(export_floor) or export_floor <= 0
+                                    or export_floor + 1e-9 < pv_basis + minimum_profit))):
+                            return reject('partial_solar_margin')
+                        used = energy - existing
+                        pv_used += used
+                        pv_stock = max(0., pv_stock - used)
+                        pv_cost = pv_stock * pv_basis
                 if check_margin and energy > 1e-9:
                     grid_batch = None
                     export_basis = max((batch.highest_price for quantity, batch in inventory
@@ -869,6 +950,9 @@ def evaluate_battery_plan(slots, windows, *, now, initial, capacity, max_charge,
             i += 1
         if cursor != end:
             return reject('missing_executable_tariff')
+    if pv_check and (pv_bought <= EPSILON or pv_used <= 0.
+                     or pv_used + EPSILON < pv_bought + historical_quantity):
+        return reject('partial_solar_unused')
     if nominal and needs_refill:
         return reject('reserve_refill_not_executable')
     if any(batch.value + 1e-9 < batch.used * (batch.cost / batch.bought + minimum_profit)
@@ -877,7 +961,7 @@ def evaluate_battery_plan(slots, windows, *, now, initial, capacity, max_charge,
     unspent_grid = sum(quantity for quantity, batch in inventory if batch is not None)
     return BatteryScore(cost, peak, stock, switches, incomplete_grid_fill or grid_fill,
                         completed_solar_fill, topup_completed, unspent_grid, sum(batch.used for batch in batches),
-                        retained_initial, completed_grid_fill, reserve_grid_cost)
+                        retained_initial, completed_grid_fill, reserve_grid_cost, pv_peak_basis)
 
 
 def optimize_battery_plan(*, candidates, simulate, settings, clock=monotonic,
@@ -887,7 +971,7 @@ def optimize_battery_plan(*, candidates, simulate, settings, clock=monotonic,
                           deadline_fallback=None, validate_first_continuation=False,
                           active_home_discharge_end=None, published_plan=(),
                           replay_published=None, replay_proposal=None, validate_published=None,
-                          validate_discharge_prefix=None,
+                          validate_discharge_prefix=None, record_partial_solar_proof=None,
                           replay_baseline='reserve_only', repair_active_bounded_fill=False,
                           background_search=False, stop_requested=lambda: False):
     """Return the best validated candidate found within the search budget.
@@ -938,6 +1022,10 @@ def optimize_battery_plan(*, candidates, simulate, settings, clock=monotonic,
         policy = {**settings, 'topup_target': topup_target, 'require_known_export': bool(published_key)}
         if candidate_settings is not None:
             policy.update(candidate_settings(candidate))
+        if candidate[0] == 'partial_solar':
+            policy['partial_solar'] = True
+            policy['allow_refill_backed_discharge'] = False
+            policy['discharge_floor'] = policy['fallback_reserve']
         partial = candidate[0] == 'partial_overnight_refill'
         bounded_continuation = candidate[0] == 'bounded_grid_continuation'
         bounded = partial or bounded_continuation
@@ -951,11 +1039,22 @@ def optimize_battery_plan(*, candidates, simulate, settings, clock=monotonic,
         profit_outlook = policy.pop('profit_outlook', windows)
         if validated_outlook is not None:
             profit_outlook = validated_outlook
+        check_reversal = policy.pop('check_solar_reversal', False)
         require_solar_completion = policy.pop('require_solar_completion', False)
         normal = evaluate_battery_plan(windows=windows, on_reject=mark, **policy)
+        # Another recipe may emit precisely the same partial PV reversal. Its
+        # name cannot exempt the surviving commands from the NEW-PV proof.
+        if (normal is not None and check_reversal and not policy.get('partial_solar')
+                and not normal.completed_solar_fill and any(w['mode'] == SOLAR for w in windows)
+                and not any(w['mode'] == GRID for w in windows)):
+            policy.update(partial_solar=True, allow_refill_backed_discharge=False,
+                          discharge_floor=policy['fallback_reserve'])
+            normal = evaluate_battery_plan(windows=windows, on_reject=mark, **policy)
         if normal is None:
             mark('invalid_executable_plan')
             return None
+        if record_partial_solar_proof is not None and normal.partial_solar_basis is not None:
+            record_partial_solar_proof(candidate, normal.partial_solar_basis)
         if normal.incomplete_grid_fill and not (partial or continuing):
             mark('grid_fill_does_not_reach_full')
             return None
@@ -1022,8 +1121,8 @@ def optimize_battery_plan(*, candidates, simulate, settings, clock=monotonic,
                 normal, cloudy = profit, cloudy_outlook
                 objective = .5 * (normal.cost + cloudy.cost) + normal.switches * _SWITCH_COST
                 execution_cloud = evaluate_battery_plan(windows=windows, solar_factor=.75,
-                    solar_factors=cloudy_solar_factors, **policy) if published_key else cloudy
-                if execution_cloud is None:
+                    solar_factors=cloudy_solar_factors, **policy) if partial or published_key else cloudy
+                if published_key and execution_cloud is None:
                     return None
                 return normal, objective, cloudy, (executable_nominal, execution_cloud)
         cloudy = evaluate_battery_plan(windows=windows, solar_factor=.75,
@@ -1044,7 +1143,8 @@ def optimize_battery_plan(*, candidates, simulate, settings, clock=monotonic,
         # tails. Do not book a saving earned by draining more stored energy.
         clear, cloud = trial[3]
         old_clear, old_cloud = previous[3]
-        return (clear.end >= old_clear.end - EPSILON
+        return (cloud is not None and old_cloud is not None
+                and clear.end >= old_clear.end - EPSILON
                 and cloud.end >= old_cloud.end - EPSILON
                 and clear.cost <= old_clear.cost + 1e-9
                 and cloud.cost <= old_cloud.cost + 1e-9
@@ -1084,7 +1184,7 @@ def optimize_battery_plan(*, candidates, simulate, settings, clock=monotonic,
             # the former with its normal look-ahead; it cannot waive the latter.
             rejected_published = candidate is None or bool(published_checks & {
                 'missing_executable_tariff', 'missing_or_nonpositive_export_tariff',
-                'published_discharge_tariff', 'published_standby_reserve',
+                'published_discharge_tariff', 'published_discharge_no_outlet', 'published_standby_reserve',
                 'maximum_soc', 'discharge_reserve', 'unfinished_grid_fill_discharge',
                 'reserve_refill_not_executable', 'solar_charge_not_allowed', 'export_disabled',
             })
@@ -1204,8 +1304,15 @@ def optimize_battery_plan(*, candidates, simulate, settings, clock=monotonic,
                   and (preferred_topup is None or value < preferred_topup[0])):
                 preferred_topup = value, candidate
             elif candidate[0] == 'partial_overnight_refill':
-                if preferred_partial is None or value < preferred_partial[0]:
-                    preferred_partial = value, candidate
+                # Equal forecast bills can hide different costs in the commands
+                # actually published. Don't let round-off or generator order
+                # displace the cheaper prefix at equivalent forecast stock.
+                previous = preferred_partial[0] if preferred_partial else None
+                tied = previous is not None and nominal.switches == previous[0].switches and all(
+                    abs(new.cost - old.cost) <= 1e-9 and abs(new.end - old.end) <= EPSILON
+                    for new, old in ((nominal, previous[0]), (cloudy, previous[2])))
+                if previous is None or (strictly_better(trial, previous) if tied else value < previous[1]):
+                    preferred_partial = trial, candidate
             elif candidate[0] == 'reserve_only':
                 reserve_only = candidate
                 reserve_has_commands = any(w['mode'] != IDLE for w in windows)

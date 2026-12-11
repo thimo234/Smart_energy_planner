@@ -1,6 +1,9 @@
 """A nearly full afternoon battery must not erase tomorrow's charge cycle."""
 
+from copy import deepcopy
 from datetime import datetime
+import json
+from pathlib import Path
 import unittest
 from unittest.mock import patch
 
@@ -67,38 +70,64 @@ class TomorrowCycleTest(unittest.TestCase):
                          datetime.fromisoformat("2026-09-25T16:00:00+02:00"))
 
     def test_tomorrow_inputs_and_preview_cannot_change_live_plan_or_state(self):
-        options = dict(snapshot="2026_09_25_afternoon",
-                       timestamp="2026-09-25T15:17:12.932148+02:00",
-                       soc=99, reserve=60, tax_deduction=.11, isolated_cycles=True)
-        live = coordinator()
-        _, _, baseline = replay_full_plan(**options, instance=live)
-        cls = type(live)
-        original = cls._estimate_unknown_price_plan
-        def changed_preview(instance, **inputs):
-            if inputs.get("include_known_prices"):
-                cutoff = inputs["preview_start"]
-                inputs["slots"] = [{**s, "import_price": -1.0, "export_price": -1.11,
-                                     "solar_kwh": 0.0, "net_solar_kwh": -s["demand_kwh"]}
-                                    if s["start"] >= cutoff else s for s in inputs["slots"]]
-            return original(instance, **inputs)
-        for preview_disabled in (False, True):
-            other = coordinator()
-            if preview_disabled:
-                with patch.object(cls, "_estimate_unknown_price_plan", return_value=[]):
-                    _, _, result = replay_full_plan(**options, instance=other)
-            else:
-                with patch.object(cls, "_estimate_unknown_price_plan", changed_preview):
-                    _, _, result = replay_full_plan(**options, instance=other)
-            with self.subTest(preview_disabled=preview_disabled):
+        timestamp = "2026-09-25T15:17:12.932148+02:00"
+        options = dict(timestamp=timestamp, soc=99, reserve=60, tax_deduction=.11, isolated_cycles=True)
+        fixture = Path(__file__).parent / "fixtures/battery_2026_09_25_afternoon.json"
+        data = json.loads(fixture.read_text())
+        # A known peak inside the executable horizon keeps the discharge running
+        # past midnight; tomorrow's date alone does not make a price speculative.
+        for w in data["upcoming_energy_price_windows"]:
+            if w["start"].startswith("2026-09-26T01:"):
+                w["price"] = .55
+
+        def running_charge():
+            c = coordinator()
+            # At 99% the remaining PV fill lasts only three minutes. It can
+            # finish an established charge block, not start a new one.
+            c._battery_charge_source = "laden_van_net"
+            c._battery_block_timing = {"windows": [{"mode": "laden_van_net",
+                "start": "2026-09-25T14:30:00+02:00", "end": timestamp}]}
+            return c
+
+        live = running_charge()
+        now, slots, baseline = replay_full_plan(**options, fixture_data=data, instance=live)
+        self.assertTrue(baseline.planned_battery_mode_windows, baseline.battery_planner_engine_reason)
+        preview = baseline.estimated_battery_mode_windows
+        self.assertTrue(preview, "the comparison requires a real successor preview")
+        trace = energy_trace(now, slots, baseline.planned_battery_mode_windows, initial=9.9)
+        self.assertAlmostEqual(max(e for _, e, _ in trace), 10., places=5)
+        self.assertAlmostEqual(trace[-1][1], 6., places=5)
+        for change in ("tomorrow_pv", "tomorrow_price", "preview_disabled"):
+            with self.subTest(change=change):
+                other = running_charge()
+                changed = deepcopy(data)
+                if change == "preview_disabled":
+                    with patch.object(type(other), "_estimate_unknown_price_plan", return_value=[]):
+                        _, _, result = replay_full_plan(**options, fixture_data=changed, instance=other)
+                    self.assertEqual(result.estimated_battery_mode_windows, [])
+                else:
+                    # Change raw inputs, not the slots passed to the preview:
+                    # the live planner sees the same perturbation as the preview.
+                    if change == "tomorrow_pv":
+                        for w in changed["estimated_hourly_solar_forecast"]:
+                            if w["start"] >= preview[0]["start"]:
+                                w["estimated_kwh"] = 0.
+                    else:
+                        for w in changed["upcoming_energy_price_windows"]:
+                            if w["start"] >= "2026-09-26T17:00:00+02:00":
+                                w["price"] = .22
+                    _, _, result = replay_full_plan(**options, fixture_data=changed, instance=other)
+                    self.assertTrue(result.estimated_battery_mode_windows)
+                    self.assertNotEqual(preview, result.estimated_battery_mode_windows)
                 for key in ("battery_strategy", "planned_battery_mode_windows", "planned_battery_mode_schedule",
                             "battery_reserved_energy_kwh", "battery_no_charge_reserve_active",
                             "next_charge_window_start", "next_discharge_window_start", "current_price", "price_spread"):
                     self.assertEqual(getattr(baseline, key), getattr(result, key), key)
-                for key in ("_charge_session_started", "_discharge_session_started",
-                            "_active_charge_phase_end", "_active_charge_phase_mode", "_battery_grid_charge_price"):
+                for key in ("_charge_session_started", "_discharge_session_started", "_battery_charge_source",
+                            "_active_charge_phase_end", "_active_charge_phase_mode", "_battery_grid_charge_price",
+                            "_battery_cycle_discharge_floor_kwh", "_battery_block_timing", "_battery_margin_state"):
                     self.assertEqual(getattr(live, key, None), getattr(other, key, None), key)
-        self.assertTrue(all(w["planning_estimated"] and not w["price_estimated"]
-                            for w in baseline.estimated_battery_mode_windows))
+        self.assertTrue(all(w["planning_estimated"] and not w["price_estimated"] for w in preview))
         self.assertEqual(baseline.planned_battery_mode_windows[-1]["end"],
                          baseline.estimated_battery_mode_windows[0]["start"])
         families = []

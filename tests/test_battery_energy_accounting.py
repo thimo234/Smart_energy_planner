@@ -141,6 +141,26 @@ def energy_trace(now, slots, windows, initial=6.8, max_charge=3, max_discharge=3
     return trace
 
 
+def first_trial_deadline(instance):
+    """Expire after one real simulation, without changing production budgets."""
+    namespace = instance._build_plan_for_horizon.__globals__
+    optimize = namespace['optimize_battery_plan']
+
+    def bounded(**kwargs):
+        simulate = kwargs['simulate']
+        finished = False
+
+        def simulate_first(candidate):
+            nonlocal finished
+            windows = simulate(candidate)
+            finished = True
+            return windows
+
+        return optimize(**{**kwargs, 'simulate': simulate_first, 'clock': lambda: 60. if finished else 0.})
+
+    return patch.dict(namespace, optimize_battery_plan=bounded)
+
+
 class EnergyAccountingTest(unittest.TestCase):
     def test_removed_battery_controls_do_not_change_forecast_or_dispatch(self):
         options = dict(battery_enabled=False, battery_charge_safety_margin=50,
@@ -155,36 +175,79 @@ class EnergyAccountingTest(unittest.TestCase):
         self.assertEqual(actual.planned_battery_mode_windows, expected.planned_battery_mode_windows)
 
     def test_solar_moves_to_cheapest_sufficient_daytime_slots(self):
-        now, slots, result = replay_full_plan(
-            "2026_09_24_cheap_solar", "2026-09-24T20:04:29.361358+02:00",
-            soc=28, discharging=True, reserve=60, max_charge=2.5,
-        )
-        solar = result.planned_solar_charge_windows
-        self.assertGreaterEqual(solar[0]["start"], "2026-09-25T11:45:00+02:00")
-        # The new full refill releases the saved reserve. A later small
-        # replenishment may add energy beyond the main eight-kWh refill.
-        self.assertGreaterEqual(sum(w["charge_kwh"] for w in solar), 8.)
-        trace = energy_trace(now, slots, result.planned_battery_mode_windows,
-                             initial=2.8, max_charge=2.5)
-        self.assertGreaterEqual(min(e for _, e, _ in trace), 1.995)
-        self.assertLessEqual(max(e for _, e, _ in trace), 10.005)
+        with first_trial_deadline(coordinator()):
+            now, slots, result = replay_full_plan(
+                "2026_09_24_cheap_solar", "2026-09-24T20:04:29.361358+02:00",
+                soc=28, discharging=True, reserve=60, max_charge=2.5,
+            )
         self.assertEqual(result.planned_grid_charge_windows, [])
-        # All selected energy fits in slots <=22 ct; the earlier morning
-        # surplus has a higher opportunity cost and must remain unselected.
-        for window in solar:
-            for slot in slots:
-                if slot["end"] > datetime.fromisoformat(window["start"]) and slot["start"] < datetime.fromisoformat(window["end"]):
-                    if slot['start'].hour < 16:
-                        self.assertLessEqual(slot["import_price"], .22)
-                    else:
-                        # A later tiny partial refill follows real discharge;
-                        # retain a profitable outlet and the cheap main fill.
-                        later = [s['import_price'] for s in slots if s['start'] >= slot['end']]
-                        self.assertGreaterEqual(max(later)-slot['export_price'], .1)
-        trace = energy_trace(now, slots, result.planned_battery_mode_windows, initial=2.8, max_charge=2.5)
-        # Profitable PV no longer has to reach full before supplying the home.
-        self.assertGreater(max(row[1] for row in trace), 9.)
-        self.assertLessEqual(max(row[1] for row in trace), 10.005)
+        solar = result.planned_solar_charge_windows
+        self.assertTrue(solar, result.battery_planner_engine_reason)
+        self.assertAlmostEqual(sum(w['charge_kwh'] for w in solar), 8., places=4)
+        commands = result.planned_battery_mode_windows
+        pv = [w for w in commands if w['mode'] == 'laden_met_zonne_energie']
+        self.assertEqual(len(pv), 1, 'reserve release requires one uninterrupted refill')
+        self.assertEqual(pv[0]['start'], '2026-09-25T12:15:00+02:00')
+        trace = energy_trace(now, slots, commands, initial=2.8, max_charge=2.5)
+        before = [e for end, e, _ in trace if end <= pv[0]['start']]
+        self.assertAlmostEqual(before[-1], 2., delta=.005)
+        self.assertGreaterEqual(min(e for _, e, _ in trace), 1.995)
+        self.assertAlmostEqual(max(e for _, e, _ in trace), 10., delta=.005)
+
+        # At <=22 ct/import the longest uninterrupted run has only 7.5 kWh.
+        # Compare actual foregone export for every sufficient contiguous run,
+        # rather than imposing a per-slot ceiling that requires a broken refill.
+        costs = []
+        cheap = longest = 0.
+        for i, slot in enumerate(slots):
+            available = min(2.5 * slot['hours'], max(0., slot['net_solar_kwh']))
+            cheap = cheap + available if available and slot['import_price'] <= .22 else 0.
+            longest = max(longest, cheap)
+            remaining, cost = 8., 0.
+            for later in slots[i:]:
+                take = min(remaining, 2.5 * later['hours'], later['net_solar_kwh'])
+                if take <= 0.:
+                    break
+                cost += take * later['export_price']
+                remaining -= take
+                if remaining < 1e-9:
+                    costs.append(cost)
+                    break
+        self.assertAlmostEqual(longest, 7.5)
+        spent = 0.
+        start, end = (datetime.fromisoformat(pv[0][key]) for key in ('start', 'end'))
+        for slot in slots:
+            hours = max(0., (min(end, slot['end']) - max(start, slot['start'])).total_seconds() / 3600)
+            spent += hours * min(2.5, max(0., slot['net_solar_kwh']) / slot['hours']) * slot['export_price']
+        self.assertAlmostEqual(spent, min(costs), places=5)
+
+    def test_solar_reserve_release_requires_at_cost_home_then_one_full_pv_block(self):
+        from custom_components.smart_energy_planner.battery_optimizer import evaluate_battery_plan
+
+        now = datetime.fromisoformat('2026-09-25T10:00:00+02:00')
+        slots = [dict(start=now+timedelta(hours=i), end=now+timedelta(hours=i+1), hours=1.,
+                      solar_kwh=pv, demand_kwh=demand, net_solar_kwh=pv-demand,
+                      import_price=.30, export_price=.05, price_known=True)
+                 for i, (pv, demand) in enumerate(((0., .5), (1., 0.), (1., 0.), (1., 0.)))]
+        def command(i, mode):
+            return dict(start=slots[i]['start'].isoformat(), end=slots[i]['end'].isoformat(), mode=mode)
+
+        home = command(0, 'ontladen')
+        first, second, late = (command(i, 'laden_met_zonne_energie') for i in (1, 2, 3))
+        def score(commands, **changes):
+            settings = dict(now=now, initial=.5, capacity=2., max_charge=1., max_discharge=1.,
+                            fallback_reserve=1., allow_refill_backed_discharge=True, pv_reserve_cost=.30)
+            return evaluate_battery_plan(slots, commands, **{**settings, **changes})
+
+        valid = [home, first, second]
+        self.assertTrue(score(valid).completed_solar_fill)
+        self.assertAlmostEqual(score(valid, solar_factor=.75).end, 1.5)
+        for commands, changes in ((valid, {'pv_reserve_cost': .31}), (valid, {'initial': .6}),
+                ([home, first], {}), ([home, first, late], {}),
+                ([home, first, dict(second, mode='laden_van_net')], {}),
+                ([dict(home, mode='ontladen_naar_net'), first, second], {})):
+            with self.subTest(commands=commands, changes=changes):
+                self.assertIsNone(score(commands, **changes))
 
     def test_cheap_solar_waits_in_morning_then_completes_across_updates(self):
         _, _, result = replay_full_plan(
@@ -306,38 +369,62 @@ class EnergyAccountingTest(unittest.TestCase):
         c._reconcile_elapsed_battery_phase(stationary, now, 98.5)
         self.assertTrue(c._charge_session_started)
 
-    def test_partial_solar_release_between_refreshes_keeps_reserve(self):
+    def _partial_solar_between_refreshes(self, *, measured_soc=None):
         c = coordinator()
         c._charge_session_started = False
         c._discharge_session_started = True
         c._battery_cycle_discharge_floor_kwh = 4.
-        _, _, first = replay_full_plan(
-            "2026_09_23", "2026-09-24T16:40:04.999681+02:00",
-            soc=62.5, reserve=60, max_charge=2.5, instance=c, isolated_cycles=True,
-        )
-        # The partial-PV policy now admits a current solar command here rather
-        # than deferring it until after the update. No forecast-only latch.
-        self.assertEqual(first.battery_strategy, 'laden_met_zonne_energie')
+        options = dict(reserve=60, max_charge=2.5, instance=c, isolated_cycles=True)
+        start, slots, first = replay_full_plan(
+            "2026_09_23", "2026-09-24T16:40:04.999681+02:00", soc=62.5, **options)
+        refresh = start + timedelta(minutes=15)
         self.assertTrue(c._charge_session_started)
         self.assertEqual(c._battery_charge_source, 'laden_met_zonne_energie')
-        self.assertTrue(any(w['mode'].startswith('laden_')
-                            and w['start'] < '2026-09-24T16:55:04.999681+02:00'
-                            for w in first.planned_battery_mode_windows))
-        soc = 62.18605176514447
-        now, slots, result = replay_full_plan(
-            "2026_09_23", "2026-09-24T16:55:04.999681+02:00",
-            soc=soc, reserve=60, max_charge=2.5, instance=c, isolated_cycles=True,
-        )
-        # PV-only charging may release the latch below full, but cannot
-        # claim a full-cycle boundary or spend energy below the reserve.
+        self.assertEqual(c._partial_pv_stock['quantity'], 0.)  # Admission is not acquisition.
+        executed = [dict(w, end=min(refresh, datetime.fromisoformat(w['end'])).isoformat())
+                    for w in first.planned_battery_mode_windows if datetime.fromisoformat(w['start']) < refresh]
+        self.assertEqual([(w['start'], w['end'], w['mode']) for w in executed],
+                         [(start.isoformat(), refresh.isoformat(), 'laden_met_zonne_energie')])
+        # Feed back the independently integrated published command, or the original
+        # adverse sensor reading. Do not treat later forecast PV as a measurement.
+        delivered = energy_trace(start, slots, executed, initial=6.25, max_charge=2.5)[-1][1] - 6.25
+        self.assertAlmostEqual(delivered, .319)
+        soc = (6.25 + delivered) * 10 if measured_soc is None else measured_soc
+        c.data = first
+        now, slots, result = replay_full_plan("2026_09_23", refresh.isoformat(), soc=soc, **options)
+        trace = energy_trace(now, slots, result.planned_battery_mode_windows, initial=soc / 10, max_charge=2.5)
+        self.assertTrue(trace)
+        self.assertAlmostEqual(c._battery_cycle_discharge_floor_kwh, 4.)  # plus 2 kWh physical minimum
+        self.assertGreaterEqual(min(e for _, e, _ in trace), 6. - 1e-6)
+        return c, slots, result, trace
+
+    def test_partial_solar_release_between_refreshes_keeps_reserve(self):
+        c, slots, result, trace = self._partial_solar_between_refreshes()
         self.assertFalse(c._charge_session_started)
         self.assertTrue(c._discharge_session_started)
         self.assertEqual(c._battery_charge_source, 'laden_met_zonne_energie')
-        self.assertAlmostEqual(c._battery_cycle_discharge_floor_kwh, 4.)
-        self.assertTrue(result.battery_strategy.startswith('ontladen'))
-        trace = energy_trace(now, slots, result.planned_battery_mode_windows,
-                             initial=soc / 10, max_charge=2.5)
-        self.assertGreaterEqual(min(energy for _, energy, _ in trace), 6. - .005)
+        self.assertAlmostEqual(c._partial_pv_stock['quantity'], .319)
+        self.assertAlmostEqual(c._partial_pv_stock['basis'], .22)  # dearest elapsed export tariff
+        self.assertAlmostEqual(c._partial_pv_stock['reserve'], 4.)
+        self.assertEqual([w['mode'] for w in result.planned_battery_mode_windows], ['accu_uit', 'ontladen'])
+        home = result.planned_battery_mode_windows[-1]
+        start, end = map(datetime.fromisoformat, (home['start'], home['end']))
+        for slot in slots:
+            if slot['start'] < end and start < slot['end']:
+                self.assertGreaterEqual(slot['import_price'], .22 + .08)
+        self.assertAlmostEqual(trace[-1][1], 6.)
+
+    def test_declining_soc_between_refreshes_earns_no_pv_or_reserve_release(self):
+        c, _, result, trace = self._partial_solar_between_refreshes(measured_soc=62.18605176514447)
+        self.assertIsNone(c._partial_pv_stock)
+        self.assertTrue(c._charge_session_started)
+        self.assertFalse(c._discharge_session_started)
+        self.assertEqual(c._battery_charge_source, 'laden_van_net')
+        self.assertEqual([w['mode'] for w in result.planned_battery_mode_windows],
+                         ['laden_van_net', 'accu_uit', 'ontladen'])
+        # The later home command is backed by the new grid purchase, not by
+        # the failed PV charge or by borrowing from reserve/starting stock.
+        self.assertAlmostEqual(trace[-1][1], 62.18605176514447 / 10, places=5)
 
     def test_complete_charge_keeps_direction_until_boundary_across_updates(self):
         c, history = self.run_feedback_updates(

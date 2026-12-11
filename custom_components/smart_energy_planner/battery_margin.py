@@ -201,6 +201,33 @@ def observed_stock(previous, now, energy, reserve, minimum):
     return stock
 
 
+def observed_partial_pv(previous, now, energy):
+    """Close the old publication at now; only SOC changes establish inventory."""
+    if not previous:
+        return None
+    pending = []
+    for start, end, kw, price in previous['pending']:
+        end = min(now, datetime.fromisoformat(end))
+        if datetime.fromisoformat(start) < end:
+            pending.append((start, end.isoformat(), kw, price))
+    delta = 0. if energy is None else energy - previous['energy']
+    if abs(delta) <= 1e-9:
+        # A missing/unchanged sample tells us nothing about the split. Keep
+        # elapsed tariffs until a measurement settles them, never future ones.
+        return dict(previous, pending=pending) if pending or previous['quantity'] else None
+    acquired = max(0., delta) if pending else 0.
+    quantity = previous['quantity'] + acquired
+    if quantity <= 1e-9 or energy <= previous['reserve'] + 1e-9:
+        return None
+    # Forecast power is not a meter or a physical delivery limit. In the
+    # absence of a boundary reading, price the entire observed gain at the
+    # dearest possible elapsed tariff. Only separately measured gains blend.
+    new_cost = acquired * max(row[3] for row in pending) if acquired else 0.
+    basis = (previous['quantity'] * previous['basis'] + new_cost) / quantity
+    return dict(quantity=min(quantity, energy - previous['reserve']), basis=basis,
+                reserve=previous['reserve'], energy=energy, pending=[])
+
+
 def charge_stock(stock, slots, start, end, mode, max_charge):
     ceiling = None
     for action in execution_actions([dict(start=start.isoformat(), end=end.isoformat(), mode=mode)],
@@ -235,5 +262,5 @@ def execution_actions(windows, slots, max_charge, max_discharge):
             sale = ((home*slot['import_price']+(power-home)*slot['export_price'])/power) if power else 0.
             actions.append(dict(start=start.isoformat(), end=end.isoformat(), mode=mode,
                 solar_kw=solar, grid_kw=grid, power=power, sale_price=sale,
-                import_price=slot['import_price']))
+                import_price=slot['import_price'], export_price=slot['export_price']))
     return sorted(actions, key=lambda a: a['start'])
