@@ -525,6 +525,35 @@ class OptimizerScoreTest(unittest.TestCase):
             topup_target=(self.slots[1]['start'], self.slots[1]['end'], 1.))
         self.assertEqual(result[0], options[1])
 
+    def test_dispatch_cost_beats_transient_peak_in_either_candidate_order(self):
+        early, late = ('early', None), ('late', None)
+        for first, last, expected in ((.65, .30, early), (.30, .65, late)):
+            self.slots = [self.slot(0, solar=0, demand=1, tariff=first),
+                          self.slot(1, solar=1, demand=0, tariff=.20),
+                          self.slot(2, solar=0, demand=1, tariff=last)]
+            solar = self.window(1, 'laden_met_zonne_energie')
+            windows = {early: [self.window(0, 'ontladen'), solar],
+                       late: [solar, self.window(2, 'ontladen')]}
+            settings = dict(slots=self.slots, now=self.now, initial=7., capacity=10.,
+                            max_charge=2., max_discharge=2., fallback_reserve=6.,
+                            discharge_floor=6., minimum_profit=.08)
+            for factor, end in ((1., 7.), (.75, 6.75)):
+                scores = {k: evaluate_battery_plan(windows=w, solar_factor=factor, **settings)
+                          for k, w in windows.items()}
+                self.assertEqual(scores[early].end, end)
+                self.assertEqual(scores[late].end, end)
+                self.assertLess(scores[early].peak, scores[late].peak)
+                self.assertAlmostEqual(scores[late].cost - scores[early].cost, first - last)
+            for order in ((late, early), (early, late)):
+                with self.subTest(first=first, order=order):
+                    kwargs = dict(candidates=order, simulate=windows.__getitem__,
+                                  settings=settings, clock=lambda: 0.)
+                    self.assertEqual(optimize_battery_plan(**kwargs),
+                                     (expected, 'battery_cost_and_cloud_risk'))
+                    other = late if expected == early else early
+                    self.assertEqual(optimize_battery_plan(**kwargs, held_plan=windows[other]),
+                                     (other, 'manual_plan_selected'))
+
     def test_cheaper_clear_weather_cannot_hide_cloud_cost_or_lower_stock(self):
         incumbent = ('grid', 1)
         candidate = ('grid', 2)

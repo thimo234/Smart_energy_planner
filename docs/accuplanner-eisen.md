@@ -46,7 +46,12 @@
   Een alternatief zonneblok moet volledig kunnen
   vullen. Vergelijk kandidaten op de gepubliceerde opdrachten, kosten en
   eindvoorraad bij de gewone én 25% lagere zonneprognose, geplande piek-SOC
-  en schakelgedrag. De lagere prognose is geen garantie bij live weer.
+  en schakelgedrag. Zonder verplicht laaddoel is een hogere tussentijdse SOC
+  geen reden om een goedkoper uitvoerbaar plan af te wijzen. Bij automatische
+  selectie mogen kosten en eindvoorraad in geen van beide zonprognoses slechter
+  zijn; de besparing moet na schakelkosten de bestaande keuzedrempel overschrijden.
+  Laadverplichtingen en een opnieuw geldig bevonden handkeuze blijven gelden.
+  De lagere prognose is geen garantie bij live weer.
 - V2 kan huisontlading op de lopende dag combineren met één aaneengesloten
   netlaadblok in de volgende nacht. De laadduur volgt uit de resterende voorraad
   na de uitvoerbare ontlaadcommando's. Netladen wordt pas toegelaten als het

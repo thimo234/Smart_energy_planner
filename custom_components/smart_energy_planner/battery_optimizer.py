@@ -1317,12 +1317,14 @@ def optimize_battery_plan(*, candidates, simulate, settings, clock=monotonic,
                 reserve_only = candidate
                 reserve_has_commands = any(w['mode'] != IDLE for w in windows)
             elif (incumbent is None or (
-                        nominal.peak >= incumbent[0].peak - EPSILON
-                        and nominal.cost <= incumbent[0].cost + 1e-9
+                        # Required charge targets have already been checked by assess().
+                        # A transient stock peak is not a saving on the executable bill.
+                        nominal.cost <= incumbent[0].cost + 1e-9
                         and cloudy.cost <= incumbent[2].cost + 1e-9
                         and nominal.end >= incumbent[0].end - EPSILON
                         and cloudy.end >= incumbent[2].end - EPSILON
                         and (value < incumbent[1] - .01 or (preference > incumbent_preference
+                            and nominal.peak >= incumbent[0].peak - EPSILON
                             and value <= incumbent[1] + 1e-9)))):
                 best, incumbent = candidate, trial
                 best_has_commands = any(w['mode'] != IDLE for w in windows)
