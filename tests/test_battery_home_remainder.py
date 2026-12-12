@@ -233,6 +233,81 @@ class HomeRemainderTest(unittest.TestCase):
         observe(249, 4.1)
         self.assertTrue(c.confirm_home_remainder(h.now))
 
+    def future_refill(self):
+        c = self.h.c
+        start = datetime.fromisoformat('2026-12-12T16:00:00+01:00')
+        c._start_background_battery_search = lambda *args: None
+        c._battery_margin_state['at'] = start.isoformat()
+        c._battery_margin_state.pop('home_remainder')
+
+        def rows(values, key):
+            return [dict(start=(start + timedelta(hours=i)).isoformat(),
+                         end=(start + timedelta(hours=i+1)).isoformat(), price_known=True, **{key: v})
+                    for i, v in enumerate(values)]
+
+        def refresh(minutes, sale=.35, soc=61.):
+            data = dict(upcoming_energy_price_windows=rows([.38, .32] + [sale]*5, 'price'),
+                        upcoming_export_price_windows=rows([.01]*7, 'price'),
+                        estimated_hourly_solar_forecast=rows([0.]*7, 'estimated_kwh'),
+                        estimated_hourly_home_demand=rows([0., 0.] + [1.]*5, 'estimated_kwh'))
+            at = start + timedelta(minutes=minutes)
+            _, _, c.data = replay_full_plan(timestamp=at.isoformat(), fixture_data=data,
+                live_battery_replan=True, soc=soc, reserve=60., profit=.02, max_charge=2.5,
+                isolated_cycles=True, snapshot_exports=True, optimizer_v2=True, instance=c)
+            return [(w['mode'], w['start'], w['end']) for w in c.data.planned_battery_mode_windows
+                    if w['mode'] != 'accu_uit']
+
+        return refresh
+
+    def test_future_refill_revalidates_unchanged_through_start(self):
+        refresh = self.future_refill()
+        expected = refresh(0)
+        self.assertEqual([w[0] for w in expected], ['laden_van_net', 'ontladen'])
+        self.assertEqual(expected[0][1], '2026-12-12T17:00:00+01:00')
+        for minutes in range(0, 61, 5):
+            actual = refresh(minutes)
+            reasons = self.h.c.data.battery_plan_rejection_reasons
+            self.assertNotIn('published_plan_not_revalidated', reasons, minutes)
+            self.assertEqual(actual, expected, minutes)
+            self.assertEqual(self.h.c._battery_margin_state['lots'], [[.1, .40]])
+
+    def test_future_refill_rechecks_new_margin_before_start(self):
+        refresh = self.future_refill()
+        self.assertEqual(refresh(0)[0][0], 'laden_van_net')
+        self.assertNotIn('laden_van_net', [w[0] for w in refresh(5, sale=.339)])
+        self.assertIn('published_discharge_tariff', self.h.c.data.battery_plan_rejection_reasons)
+
+    def test_future_refill_revalidates_each_measured_step(self):
+        refresh = self.future_refill()
+        charge, discharge = refresh(0)
+        for minutes in range(60, 121, 5):
+            at = datetime.fromisoformat(charge[1]) + timedelta(minutes=minutes-60)
+            active = refresh(minutes, soc=61. + (minutes-60)*25/60)
+            expected = [] if minutes == 120 else [(charge[0], at.isoformat(), charge[2])]
+            self.assertEqual(active, expected + [discharge], minutes)
+            lots = self.h.c._battery_margin_state['lots']
+            self.assertEqual(lots[0], [.1, .40])
+            self.assertAlmostEqual(sum(q for q, _ in lots[1:]), (minutes-60)*2.5/60)
+            self.assertNotIn('published_plan_not_revalidated', self.h.c.data.battery_plan_rejection_reasons)
+
+    def test_future_refill_adjusts_discharge_to_rounded_measurement(self):
+        refresh = self.future_refill()
+        charge, discharge = refresh(0)
+        refresh(60)
+        adjusted = refresh(65, soc=63.)
+        self.assertEqual([w[0] for w in adjusted], ['laden_van_net', 'ontladen'])
+        self.assertEqual(adjusted[0][2], charge[2])
+        self.assertEqual(adjusted[1][1], discharge[1])
+        self.assertLess(adjusted[1][2], discharge[2])
+        self.assertAlmostEqual(sum(q for q, _ in self.h.c._battery_margin_state['lots']), .3)
+
+    def test_measured_refill_still_rejects_lost_margin(self):
+        refresh = self.future_refill()
+        refresh(0)
+        self.assertEqual(refresh(60)[0][0], 'laden_van_net')
+        self.assertNotIn('laden_van_net', [w[0] for w in refresh(65, soc=63., sale=.339)])
+        self.assertAlmostEqual(sum(q for q, _ in self.h.c._battery_margin_state['lots']), .3)
+
     def replay_refill(self, *, grant, split=False, export=.01, sale=.35):
         c = self.h.c
         start = datetime.fromisoformat('2026-12-12T16:00:00+01:00')

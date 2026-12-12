@@ -213,6 +213,12 @@ geverifieerd is. Lees ook de open punten onderaan.
   huisverbruik uit de nieuwe inkoop aan de eigen prijs plus minimumwinst, ook
   bij herplanning tijdens het laden. Voorbeeld: bij € 0,32 inkoop en € 0,02
   minimumwinst voldoet € 0,35 voor het huis, ook met 0,1 kWh van € 0,40 eronder.
+- Herhaal de controle vóór de start met dezelfde invoer en daarna iedere vijf
+  minuten tot na het laden. Boek geplande inkoop niet als gemeten voorraad.
+  Toets bij doorladen alleen de meeropbrengst van de resterende inkoop, zonder
+  de opbrengst van een al geladen restje mee te tellen. Pas bij afgeronde
+  metingen zo nodig de latere huisontlading aan de beschikbare energie aan.
+  Vervalt de marge, dan mag ook een eerder gekozen aankoop niet doorgaan.
 - Offline gecontroleerd met `test_battery_home_remainder` en
   `test_household_flows`. Nog niet live gecontroleerd in Home Assistant.
 

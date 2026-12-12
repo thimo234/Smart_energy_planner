@@ -3743,6 +3743,11 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                     refill = stock.refill_costs(fallback_reserve)
                     if refill:
                         history['home_basis'] = max(refill)
+                    elif (refill == [] and fixed_kind == 'partial_overnight_refill'
+                          and abs(initial - fallback_reserve) <= 1e-9):
+                        # No purchase measured yet. Only a simulated import above
+                        # this protected floor may start a new household basis.
+                        history['pending_refill'] = True
                 return {'fixed_history': history,
                         **({'discharge_floor': fallback_reserve, 'committed_full': False}
                            if independent_discharge else {}),
@@ -3759,13 +3764,27 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                 costs.extend(cost for cost in (stock.held_cost, getattr(self, '_battery_grid_charge_price', None))
                              if cost is not None)
                 pv_reserve_cost = max(costs, default=0.)
-            return {'pv_reserve_cost': pv_reserve_cost,
+            # Rounding of a measured SOC can invalidate the exact discharge
+            # end. Recheck the rebuilt home-only tail against the same purchases.
+            history = None
+            held = plan['no_charge_reserve_kwh']
+            fallback_reserve = adjusted_floor(variant) or held
+            if (bounded_active and variant[0] == 'bounded_grid_continuation'
+                    and held < fallback_reserve < initial
+                    and not getattr(self, '_battery_require_profitable_cycle', False)
+                    and all(w['mode'] in ('laden_van_net', 'ontladen', 'accu_uit') for w in assessed[-1][6])):
+                stock = observed_stock(getattr(self, '_battery_margin_state', None), now,
+                    initial, held, plan['battery_min_profit'])
+                refill = stock.refill_costs(fallback_reserve)
+                if refill:
+                    history = dict(basis=max(refill), home_basis=max(refill))
+            return {'pv_reserve_cost': pv_reserve_cost, 'fixed_history': history,
                     'check_solar_reversal': bool(try_partial_solar and initial > reserve + .005
                         and getattr(self, '_discharge_session_started', False)),
                     'allow_refill_backed_discharge': assessed[-1][5],
                     'require_solar_completion': need_full_solar,
                     'profit_outlook': assessed[-1][6],
-                    'fallback_reserve': adjusted_floor(variant) or plan['no_charge_reserve_kwh']}
+                    'fallback_reserve': fallback_reserve}
 
         try:
             selected, reason = optimize_battery_plan(candidates=candidates(), simulate=simulate,

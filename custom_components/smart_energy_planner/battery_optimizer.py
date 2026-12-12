@@ -36,6 +36,7 @@ class BatteryScore:
     completed_grid_fill: bool = False
     reserve_grid_cost: float = 0.
     partial_solar_basis: float | None = None  # Foregone export; never a historical grid cost.
+    peak_home_tariff: float = 0.
 
 
 @dataclass(slots=True)
@@ -688,6 +689,7 @@ def evaluate_battery_plan(slots, windows, *, now, initial, capacity, max_charge,
     solar_in_fill = 0.
     night_grid = topup_completed = False
     stock = peak = initial
+    peak_home_tariff = 0.
     check_margin = (nominal or bounded_grid_fill) and minimum_profit is not None
     # Reserve stock is not an outlet for new purchases. Only the initially
     # dispatchable stock competes with new energy for scheduled demand. Retained
@@ -809,6 +811,8 @@ def evaluate_battery_plan(slots, windows, *, now, initial, capacity, max_charge,
                     fixed_basis = tariff_in if fixed_basis is None else max(tariff_in, fixed_basis)
                     if home_basis is not None:
                         home_basis = max(home_basis, tariff_in)
+                    elif fixed_history.get('pending_refill'):
+                        home_basis = tariff_in
                 if energy > EPSILON:
                     provisional_floor = False
                     floor = reserve
@@ -960,6 +964,8 @@ def evaluate_battery_plan(slots, windows, *, now, initial, capacity, max_charge,
                         if quantity - used > 1e-9:
                             inventory.appendleft((quantity - used, batch))
                     retained_initial = max(0., retained_initial - remaining)
+                if home > 1e-9:
+                    peak_home_tariff = max(peak_home_tariff, tariff_in)
                 cost -= tariff_in * home + tariff_out * (energy - home)
             peak = max(peak, stock)
             cursor = until
@@ -979,7 +985,7 @@ def evaluate_battery_plan(slots, windows, *, now, initial, capacity, max_charge,
     unspent_grid = sum(quantity for quantity, batch in inventory if batch is not None)
     return BatteryScore(cost, peak, stock, switches, incomplete_grid_fill or grid_fill,
                         completed_solar_fill, topup_completed, unspent_grid, sum(batch.used for batch in batches),
-                        retained_initial, completed_grid_fill, reserve_grid_cost, pv_peak_basis)
+                        retained_initial, completed_grid_fill, reserve_grid_cost, pv_peak_basis, peak_home_tariff)
 
 
 def optimize_battery_plan(*, candidates, simulate, settings, clock=monotonic,
@@ -1131,11 +1137,25 @@ def optimize_battery_plan(*, candidates, simulate, settings, clock=monotonic,
                         or cloudy_outlook.unspent_grid_kwh > unused_limit):
                     mark('grid_unproven_profit')
                     return None
-                if (reserve_outlook is None
-                        or profit.end < reserve_outlook[0].end - EPSILON
-                        or cloudy_outlook.end < reserve_outlook[1].end - EPSILON
-                        or profit.cost - profit.reserve_grid_cost >= reserve_outlook[0].cost - 1e-9
-                        or cloudy_outlook.cost - cloudy_outlook.reserve_grid_cost >= reserve_outlook[1].cost - 1e-9):
+                measured_home = (repair_active_bounded_fill
+                    and (policy.get('fixed_history') or {}).get('home_basis') is not None
+                    and all(w['mode'] in (GRID, HOME, IDLE) for w in profit_outlook))
+
+                def saves(trial, waiting):
+                    cost = trial.cost - trial.reserve_grid_cost
+                    gap = waiting.end - trial.end
+                    if gap > EPSILON:
+                        # Stopping can strand a measured slice due to minimum block
+                        # or pause duration. Exclude its entire potential saving
+                        # at the highest home tariff from the remaining purchase.
+                        if not (measured_home and waiting.end <= policy['initial'] + 1e-9
+                                and trial.end >= held_reserve - 1e-9):
+                            return False
+                        cost += gap * trial.peak_home_tariff
+                    return cost < waiting.cost - 1e-9
+
+                if (reserve_outlook is None or not saves(profit, reserve_outlook[0])
+                        or not saves(cloudy_outlook, reserve_outlook[1])):
                     mark('partial_grid_no_equivalent_savings')
                     return None
                 normal, cloudy = profit, cloudy_outlook
