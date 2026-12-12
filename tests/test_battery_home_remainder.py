@@ -1,0 +1,307 @@
+"""An explicit household waiver must not turn into a discount on future imports."""
+import json
+import unittest
+from datetime import datetime, timedelta
+
+import test_battery_bound_cycle_policy as policy
+from test_battery_energy_accounting import energy_trace, replay_full_plan
+
+
+class HomeRemainderTest(unittest.TestCase):
+    def setUp(self):
+        h = self.h = policy.BoundCyclePolicyTest()
+        h.setUp()
+        h.c._battery_cycle_discharge_floor_kwh = 4.
+        h.c._battery_grid_charge_price = .36
+        h.c._battery_margin_state = dict(at=h.now.isoformat(), energy=4.1, reserve=0.,
+            lots=[[4., .36], [.1, .40]], provenance_version=1, credit=0., actions=[], pending_actions=[],
+            home_remainder=dict(reserve=4., quantity=.1, cost=.40))
+
+    def fill(self, sale, *, initial=4.1, floor=4.1):
+        h = self.h
+        slots = h.slots(count=5, home=1., price=sale)
+        slots[0].update(import_price=.32)
+        modes = h.c._build_mode_windows_from_hourly_plan(slots=slots, now=h.now,
+            planned_solar_charge_windows=[], planned_grid_charge_windows=[h.charge(0, .5, 1.25)],
+            initial_usable_energy_kwh=initial, usable_capacity_kwh=8., no_charge_reserve_kwh=4.,
+            battery_min_profit=.02, average_price=.35, average_export_price=.01,
+            max_charge_kw=2.5, max_discharge_kw=3., bounded_grid_fill=True,
+            bounded_discharge_floor=floor)[0]
+        trace = energy_trace(h.now, slots, modes, initial=initial+2., max_charge=2.5)
+        self.assertGreaterEqual(min(e for _, e, _ in trace), 6.1-1e-6)
+        self.assertEqual(next(w['mode'] for w in modes if w['mode'] != 'accu_uit'), 'laden_van_net')
+        return [w for w in modes if w['mode'].startswith('ontladen')]
+
+    def test_fill_without_first_discharging_charges_its_own_price(self):
+        self.assertTrue(self.fill(.35))
+        self.assertAlmostEqual(self.h.c._battery_margin_state['lots'][-1][1], .40)
+
+    def test_new_grid_energy_still_needs_two_cents(self):
+        self.assertFalse(self.fill(.339))
+
+    def test_no_implicit_permission_for_unknown_or_unapproved_stock(self):
+        self.h.c._battery_margin_state.pop('home_remainder')
+        self.assertFalse(self.fill(.35, floor=4.))
+
+    def test_matched_stock_does_not_need_a_waiver_to_buy(self):
+        self.h.c._battery_margin_state.pop('home_remainder')
+        self.assertTrue(self.fill(.34))
+
+    def test_protected_stock_cannot_subsidize_a_purchase(self):
+        self.h.c._battery_margin_state.pop('home_remainder')
+        self.assertFalse(self.fill(.339))
+
+    def test_authorized_home_draw_cannot_cross_the_reserve(self):
+        h = self.h
+        slots = h.slots(count=2, home=3., price=.25)
+        h.c._battery_block_timing = {'windows': [dict(
+            start=(h.now-timedelta(minutes=40)).isoformat(),
+            end=(h.now+timedelta(minutes=5)).isoformat(), mode='ontladen')]}
+        modes = h.build(slots, 4.1)
+        self.assertTrue(any(w['mode'] == 'ontladen' for w in modes))
+        self.assertAlmostEqual(energy_trace(h.now, slots, modes, initial=6.1)[-1][1], 6.)
+
+    def test_idle_approval_survives_restart_once_but_not_elapsed_draw(self):
+        h = self.h
+        state = h.c._battery_margin_state
+        state.pop('home_remainder')
+        self.assertTrue(h.c.confirm_home_remainder(h.now))
+        h.c._battery_margin_state = json.loads(json.dumps(h.c._battery_margin_state))
+        self.assertFalse(h.c.confirm_home_remainder(h.now))
+        self.assertTrue(self.fill(.35))
+        h.c._battery_margin_state['actions'] = [dict(mode='ontladen', start=h.now.isoformat(),
+            end=(h.now+timedelta(minutes=2)).isoformat(), sale_price=.25, power=3., grid_kw=0.)]
+        h.now += timedelta(minutes=3)
+        h.build(h.slots(count=2, home=1., price=.25), 4.1)
+        self.assertNotIn('home_remainder', h.c._battery_margin_state)
+        self.assertFalse(h.c.confirm_home_remainder(h.now))
+
+    def test_reject_stale_unknown_or_open_inventory(self):
+        h = self.h
+        state = h.c._battery_margin_state
+        state.pop('home_remainder')
+        self.assertFalse(h.c.confirm_home_remainder(h.now+timedelta(hours=1)))
+        for change in (dict(energy=4.2), dict(lots=[[4., .36], [.1, None]]),
+                       dict(actions=[dict(mode='ontladen')]), dict(pending_actions=[{}])):
+            h.c._battery_margin_state = dict(state, **change)
+            self.assertFalse(h.c.confirm_home_remainder(h.now))
+
+    def test_replan_after_confirmed_charge_does_not_transfer_home_waiver(self):
+        h = self.h
+        self.assertTrue(self.fill(.35))
+        h.now += timedelta(minutes=45)
+        slots = h.slots(count=3, home=1., price=.339)
+        slots[1]['import_price'] = .35
+        # Completed bounded block: replay measured import, not an open fill.
+        h.c._charge_session_started = False
+        h.c._discharge_session_started = True
+        h.c._battery_margin_state = json.loads(json.dumps(h.c._battery_margin_state))
+        modes = h.c._build_mode_windows_from_hourly_plan(slots=slots, now=h.now,
+            planned_solar_charge_windows=[], planned_grid_charge_windows=[],
+            initial_usable_energy_kwh=5.35, usable_capacity_kwh=8., no_charge_reserve_kwh=4.,
+            battery_min_profit=.02, average_price=.35, average_export_price=.01,
+            max_charge_kw=2.5, max_discharge_kw=3.)[0]
+        self.assertTrue(any(w['mode'] == 'ontladen' for w in modes), modes)
+        self.assertFalse(any(w['mode'] == 'ontladen' and w['start'] < slots[1]['start'].isoformat()
+                             for w in modes), modes)
+
+    def test_idle_soc_rise_keeps_price_but_cannot_be_released(self):
+        h = self.h
+        state = h.c._battery_margin_state
+        state.pop('home_remainder')
+        state.update(energy=4., lots=[[4., .36]])
+        for _ in range(2):
+            h.now += timedelta(minutes=1)
+            h.build(h.slots(count=2, home=0., price=.25), 4.1)
+            h.c._battery_margin_state = json.loads(json.dumps(h.c._battery_margin_state))
+            self.assertEqual(h.c._battery_margin_state['lots'][-1][1], .36)
+            self.assertFalse(h.c.confirm_home_remainder(h.now))
+
+    def test_missing_history_does_not_authorize_estimated_opening_cost(self):
+        h = self.h
+        h.c._battery_margin_state = None
+        self.assertTrue(self.fill(.35))
+        state = json.loads(json.dumps(h.c._battery_margin_state))
+        self.assertEqual(state['lots'][0][1], .36)
+        self.assertEqual(state.get('unattributed_lots'), [0])
+
+    def test_missing_history_stays_unknown_after_measured_refill_and_restart(self):
+        self.h.c._battery_margin_state = None
+        self.check_unknown_remainder(missing_history=True)
+
+    def test_priced_legacy_stock_is_not_source_evidence(self):
+        h = self.h
+        legacy = dict(at=h.now.isoformat(), energy=4.1, reserve=4., lots=[[.1, .36]],
+                      held_cost=None, credit=0., actions=[], pending_actions=[])
+        for refresh in (False, True):
+            with self.subTest(refresh=refresh):
+                h.c._battery_margin_state = json.loads(json.dumps(legacy))
+                if refresh:
+                    h.now += timedelta(minutes=1)
+                    h.build(h.slots(count=2, home=0., price=.25), 4.1)
+                    h.c._battery_margin_state = json.loads(json.dumps(h.c._battery_margin_state))
+                self.assertFalse(h.c.confirm_home_remainder(h.now))
+        self.assertTrue(self.fill(.35))
+
+    def test_legacy_stock_stays_separate_from_measured_purchases(self):
+        self.h.c._battery_margin_state = dict(at=self.h.now.isoformat(), energy=4.1, reserve=4.,
+            lots=[[.1, .36]], held_cost=None, credit=0., actions=[], pending_actions=[])
+        self.check_unknown_remainder(missing_history=True, draw_end=204)
+
+    def test_excess_household_draw_does_not_replace_unknown_stock(self):
+        self.h.c._battery_margin_state = None
+        self.check_unknown_remainder(missing_history=True, draw_end=204)
+
+    def test_mixed_draws_keep_the_remaining_protected_lot(self):
+        from custom_components.smart_energy_planner.battery_margin import observed_stock
+
+        h = self.h
+        for floors in ((None, 4.1), (4.1, None), (4.1, 4.2), (4.2, 4.1)):
+            with self.subTest(floors=floors):
+                actions = [dict(mode='ontladen', power=1., sale_price=.35, grid_kw=0.,
+                    start=(h.now+timedelta(minutes=i*3)).isoformat(),
+                    end=(h.now+timedelta(minutes=(i+1)*3)).isoformat(), refill_floor=floor)
+                    for i, floor in enumerate(floors)]
+                state = dict(h.c._battery_margin_state, reserve=4., energy=4.4,
+                             lots=[[.1, .36], [.1, .33], [.2, .32]], unattributed_lots=[0],
+                             home_remainder=None, actions=actions)
+                # An ordinary FIFO draw spends half the old lot. The extra
+                # measured use must still come from the bounded refill first.
+                energy = 4.05 if None in floors else 4.1
+                stock = observed_stock(state, h.now+timedelta(minutes=6), energy, 4., .02)
+                self.assertEqual(stock.unattributed, [True])
+                self.assertEqual(stock.lots[0][1], .36)
+                self.assertAlmostEqual(stock.lots[0][0], energy - 4.)
+                self.assertLessEqual(stock.credit, 0.)
+
+    def test_unknown_remainder_survives_refill_and_measured_home_use(self):
+        h = self.h
+        h.c._battery_margin_state = dict(at=(h.now-timedelta(minutes=1)).isoformat(),
+            energy=4., reserve=0., lots=[[4., .36]], credit=0., actions=[])
+        self.check_unknown_remainder(missing_history=False)
+
+    def check_unknown_remainder(self, *, missing_history, draw_end=210):
+        from custom_components.smart_energy_planner.battery_margin import observed_stock
+
+        h = self.h
+        c = h.c
+        start = h.now
+
+        def observe(minutes, energy, mode=None, duration=0, reserve=4.):
+            h.now = start + timedelta(minutes=minutes)
+            windows = [dict(mode=mode, start=h.now.isoformat(),
+                end=(h.now+timedelta(minutes=duration)).isoformat())] if mode else []
+            c._apply_retained_battery_plan(windows, dict(now=h.now,
+                slots=h.slots(count=3, home=1., price=.32 if mode == 'laden_van_net' else .35),
+                initial_usable_energy_kwh=energy, no_charge_reserve_kwh=reserve,
+                battery_min_profit=.02, max_charge_kw=2.5, max_discharge_kw=3.,
+                battery_soc_percent=70.), bounded_grid_fill=True, refill_floor=4.1)
+            c._battery_margin_state = json.loads(json.dumps(c._battery_margin_state))
+            return c._battery_margin_state
+
+        if missing_history:
+            state = observe(0, 4.1)
+            self.assertEqual(state['lots'][0][1], .36)
+        else:
+            state = observe(0, 4.1, reserve=0.)
+            self.assertFalse(c.confirm_home_remainder(h.now))
+            # Also exercise a saved state from the original tail-only format.
+            state.pop('provenance_version', None)
+            state.pop('unattributed_lots', None)
+            self.assertTrue(state['unattributed_tail'])
+        observe(0, 4.1, 'laden_van_net', 60)
+        for minutes, energy, duration in ((60, 6.6, 60), (120, 5.6, 90)):
+            state = observe(minutes, energy, 'ontladen', duration)
+            stock = observed_stock(state, h.now, energy, 4., .02)
+            self.assertEqual(stock.refill_costs(4.1), [.32])
+        state = observe(draw_end, 4.1)
+        if draw_end == 210:
+            self.assertAlmostEqual(state['credit'], 2.5 * (.35 - .32 - .02))
+        else:
+            self.assertEqual(state['credit'], 0.)
+        self.assertAlmostEqual(state['lots'][-1][0], .1)
+        self.assertEqual(state['lots'][-1][1], .36)
+        self.assertFalse(c.confirm_home_remainder(h.now))
+        state = observe(211, 4.05)
+        self.assertAlmostEqual(state['lots'][0][0], .05)
+        self.assertFalse(c.confirm_home_remainder(h.now))
+        observe(212, 4.05, reserve=0.)
+        self.assertFalse(c.confirm_home_remainder(h.now))
+        # Once the unknown lot is actually gone, a new purchase is eligible.
+        observe(213, 4., 'laden_van_net', 12)
+        observe(225, 4.5, 'ontladen', 24)
+        observe(249, 4.1)
+        self.assertTrue(c.confirm_home_remainder(h.now))
+
+    def replay_refill(self, *, grant, split=False, export=.01, sale=.35):
+        c = self.h.c
+        start = datetime.fromisoformat('2026-12-12T16:00:00+01:00')
+        c._start_background_battery_search = lambda *args: None
+        state = c._battery_margin_state
+        state['at'] = start.isoformat()
+        if not grant:
+            state.pop('home_remainder')
+        if split:
+            state['lots'][1:] = [[.05, .40], [.05, .40]]
+
+        def rows(values, key):
+            return [dict(start=(start + timedelta(hours=i)).isoformat(),
+                         end=(start + timedelta(hours=i+1)).isoformat(), price_known=True, **{key: v})
+                    for i, v in enumerate(values)]
+
+        data = dict(upcoming_energy_price_windows=rows([.32] + [sale]*6, 'price'),
+                    upcoming_export_price_windows=rows([export]*7, 'price'),
+                    estimated_hourly_solar_forecast=rows([0.]*7, 'estimated_kwh'),
+                    estimated_hourly_home_demand=rows([0.] + [1.]*6, 'estimated_kwh'))
+        draws = []
+        for minutes, soc in ((0, 61.), (30, 73.5), (60, 86.)):
+            at = start + timedelta(minutes=minutes)
+            _, _, plan = replay_full_plan(timestamp=at.isoformat(), fixture_data=data,
+                live_battery_replan=bool(minutes), soc=soc, reserve=60., profit=.02, max_charge=2.5,
+                isolated_cycles=True, snapshot_exports=True, optimizer_v2=True, instance=c)
+            c.data = plan
+            windows = plan.planned_battery_mode_windows
+            active = [w for w in windows if w['mode'] != 'accu_uit' and not w.get('standby')]
+            self.assertTrue(active, (at, plan.battery_planner_engine_reason))
+            self.assertEqual(datetime.fromisoformat(active[0]['start']), at)
+            if minutes < 60:
+                self.assertEqual(active[0]['mode'], 'laden_van_net')
+                self.assertEqual(datetime.fromisoformat(active[0]['end']), start + timedelta(hours=1))
+            else:
+                self.assertEqual(active[0]['mode'], 'ontladen')
+                self.assertAlmostEqual(sum(q for q, price in c._battery_margin_state['lots']
+                                           if price == .32), 2.5)
+            self.assertNotIn('ontladen_naar_net', [w['mode'] for w in windows])
+            hours = sum((datetime.fromisoformat(w['end']) - datetime.fromisoformat(w['start'])).total_seconds()
+                        / 3600 for w in active if w['mode'] == 'ontladen')
+            self.assertGreaterEqual(hours, 2.5 - 1e-6)
+            draws.append(hours)
+        for hours in draws[:2]:
+            self.assertLessEqual(hours, 2.5 + 1e-6)
+        self.assertLessEqual(draws[-1], (2.6 if grant else 2.5) + 1e-6)
+        if split:
+            # Measured household use must consume the refill, not silently
+            # exchange the two protected lots for cheaper inventory.
+            for minutes, soc in ((90, 81.), (120, 76.), (210, 61.)):
+                at = start + timedelta(minutes=minutes)
+                _, _, c.data = replay_full_plan(timestamp=at.isoformat(), fixture_data=data,
+                    live_battery_replan=True, soc=soc, reserve=60., profit=.02, max_charge=2.5,
+                    isolated_cycles=True, snapshot_exports=True, optimizer_v2=True, instance=c)
+                self.assertEqual(c._battery_margin_state['lots'][:2], [[.05, .40], [.05, .40]])
+                self.assertNotIn('home_remainder', c._battery_margin_state)
+                if minutes < 210:
+                    self.assertTrue(any(w['mode'] == 'ontladen' and w['end'] ==
+                                        (start + timedelta(minutes=210)).isoformat()
+                                        for w in c.data.planned_battery_mode_windows))
+
+    def test_v2_measured_refill_keeps_own_basis_with_release(self):
+        self.replay_refill(grant=True)
+
+    def test_v2_measured_refill_keeps_own_basis_without_release(self):
+        self.replay_refill(grant=False)
+
+    def test_v2_split_opening_inventory_needs_no_release_or_depletion(self):
+        self.replay_refill(grant=False, split=True)
+
+    def test_v2_separate_home_basis_never_discounts_exports(self):
+        self.replay_refill(grant=False, export=.37)

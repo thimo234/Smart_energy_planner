@@ -47,7 +47,7 @@ from .demand_forecast import read_forecast
 from .battery_models import SolarWindow
 from . import battery_window_receipts as window_receipts
 from .battery_profit import grid_supplement_profit
-from .battery_margin import observed_stock, execution_actions, charge_stock, observed_partial_pv
+from .battery_margin import observed_stock, execution_actions, charge_stock, observed_partial_pv, home_remainder
 from .battery_planner import (
     bundle_slot_allocations,
     build_battery_mode_schedule,
@@ -282,6 +282,31 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
             _LOGGER.info("Smart Energy Planner: cancelling source error retry")
             self._source_error_retry_unsub()
             self._source_error_retry_unsub = None
+
+    def confirm_home_remainder(self, now=None) -> bool:
+        """Authorize one idle, unlinked lot; never change a price or a command."""
+        now = now or dt_util.now()
+        state = getattr(self, '_battery_margin_state', None)
+        floor = getattr(self, '_battery_cycle_discharge_floor_kwh', None)
+        receipts = getattr(self, '_window_receipts', None) or {}
+        if (not state or not state.get('lots') or state.get('home_remainder')
+                or state.get('unattributed_tail') or state.get('pending_actions') or not floor or floor <= 0.
+                or not getattr(self, '_discharge_session_started', False)
+                or getattr(self, '_charge_session_started', False)
+                or any(receipts.get(key) for key in ('lots', 'charges', 'redemptions'))
+                or getattr(self, '_partial_pv_stock', None)
+                or any(a['mode'] != 'accu_uit' for a in state['actions'])
+                or not timedelta(0) <= now - datetime.fromisoformat(state['at']) <= timedelta(minutes=15)):
+            return False
+        quantity, cost = state['lots'][-1]
+        grant = dict(reserve=floor, quantity=quantity, cost=cost)
+        candidate = {**state, 'home_remainder': grant}
+        if (abs(state['energy'] - floor - quantity) > 1e-9
+                or not home_remainder(candidate, now, state['energy'], floor)):
+            return False
+        self._battery_margin_state = candidate
+        self._store_battery_cycle_state_snapshot(now)
+        return True
 
     def _store_battery_cycle_state_snapshot(self, now: datetime) -> None:
         if not hasattr(self, "hass"):
@@ -1679,15 +1704,18 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
             require_export_tariff=separate_export,
         )
         margin_state = getattr(self, "_battery_margin_state", None)
+        recipe = getattr(self, '_published_battery_recipe', None)
+        refill_floor = (recipe[3] if recipe and len(recipe) >= 4 and recipe[0] in (
+            'partial_overnight_refill', 'bounded_grid_continuation') else None)
         actions = []
         if margin_state is not None or self._released_window_kwh(now) > 0.:
             actions = execution_actions(
                 result.planned_battery_mode_windows, slots,
                 float(self._config.get(CONF_BATTERY_MAX_CHARGE_KW, DEFAULT_BATTERY_MAX_CHARGE_KW)),
-                float(self._config.get(CONF_BATTERY_MAX_DISCHARGE_KW, DEFAULT_BATTERY_MAX_DISCHARGE_KW)))
+                float(self._config.get(CONF_BATTERY_MAX_DISCHARGE_KW, DEFAULT_BATTERY_MAX_DISCHARGE_KW)),
+                refill_floor=refill_floor)
         if margin_state is not None:
             self._battery_margin_state = {**margin_state, "actions": actions}
-            recipe = getattr(self, '_published_battery_recipe', None)
             if recipe and recipe[0] == 'partial_solar' and len(recipe) == 5:
                 # Record only the final executable PV segments. At the next SOC
                 # reading, settle their elapsed part independently of the recipe.
@@ -2291,6 +2319,7 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
         )
         bounded_grid_fill = (selected is not None
                              and selected[4][0] in ('partial_overnight_refill', 'bounded_grid_continuation'))
+        refill_floor = selected[4][3] if bounded_grid_fill and len(selected[4]) >= 4 else None
         if bounded_grid_fill:
             active_no_charge_reserve_kwh = no_charge_reserve_kwh
         battery_reserved_energy_kwh = min(battery_energy_available_kwh, active_no_charge_reserve_kwh)
@@ -2312,7 +2341,7 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
         if retained:
             full_planned_mode_windows = selected[2]
             planned_current_mode = battery_planner._apply_retained_battery_plan(
-                full_planned_mode_windows, select_args, bounded_grid_fill=bounded_grid_fill)
+                full_planned_mode_windows, select_args, bounded_grid_fill=bounded_grid_fill, refill_floor=refill_floor)
         for reserve_pass in range(2 if selected is not None and not retained else 0):
             full_planned_mode_windows, planned_current_mode = battery_planner._build_mode_windows_from_hourly_plan(
                 slots=energy_balance_slots,
@@ -2330,7 +2359,7 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                 max_discharge_kw=max_discharge,
                 grid_prefill=selected[3],
                 bounded_grid_fill=bounded_grid_fill,
-                bounded_discharge_floor=selected[4][3] if bounded_grid_fill and len(selected[4]) >= 4 else None,
+                bounded_discharge_floor=refill_floor,
                 prefill_discharge_floor=selected[4][4] if bounded_grid_fill and len(selected[4]) == 5 else None,
             )
             if selected[4][0] == 'active_home_replay':
@@ -2957,7 +2986,7 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
         tomorrow = now.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
         return executable_windows(windows, self._two_cycle_end(windows) or tomorrow)
 
-    def _apply_retained_battery_plan(self, windows, plan, *, bounded_grid_fill=False):
+    def _apply_retained_battery_plan(self, windows, plan, *, bounded_grid_fill=False, refill_floor=None):
         """Record observed state and exactly the commands just admitted, not a resimulation."""
         now, slots = plan['now'], plan['slots']
         energy, minimum = plan['initial_usable_energy_kwh'], plan['battery_min_profit']
@@ -2966,10 +2995,15 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
         cost = getattr(self, '_battery_grid_charge_price', None) if energy > .01 else None
         if cost is not None and not getattr(self, '_battery_margin_state', None):
             stock.lots = [[quantity, cost if basis is None else basis] for quantity, basis in stock.lots]
+        grant = home_remainder(getattr(self, '_battery_margin_state', None), now, energy,
+                               plan['no_charge_reserve_kwh'])
         self._battery_margin_state = dict(at=now.isoformat(), energy=energy, reserve=reserve,
+            **({'home_remainder': grant} if grant else {}),
+            **stock.provenance(),
             held_cost=stock.held_cost,
             lots=stock.lots, credit=stock.credit, pending_actions=stock.pending_actions,
-            actions=execution_actions(windows, slots, plan['max_charge_kw'], plan['max_discharge_kw']))
+            actions=execution_actions(windows, slots, plan['max_charge_kw'], plan['max_discharge_kw'],
+                                      refill_floor=refill_floor))
         command = next((w for w in windows if instant(w['start']) <= instant(now) < instant(w['end'])), {})
         mode = command.get('mode', 'accu_uit')
         self._battery_grid_charge_price = cost
@@ -3132,7 +3166,9 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                 return
             if bounded_active:
                 yield 'finish_partial_grid_fill', None
-                floor = matching_floor('finish_partial_grid_fill')
+                # An interim SOC already includes part of the purchase. Keep
+                # the opening stock protected, not the new SOC as a whole.
+                floor = adjusted_floor(fixed_variant) or matching_floor('finish_partial_grid_fill')
                 # Retry the live fill with a freshly sized discharge, not the
                 # published discharge that assumed energy we haven't received.
                 # A longer variant starts now and is admitted by the same
@@ -3161,9 +3197,9 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                     if bounded_prefill is not None:
                         yield 'bounded_grid_continuation', window, (*key, floor or reserve, bounded_prefill)
                     else:
-                        yield 'bounded_grid_continuation', window, key
                         if floor is not None:
                             yield 'bounded_grid_continuation', window, (*key, floor)
+                        yield 'bounded_grid_continuation', window, key
                 return
             if compare_grid_extension:
                 yield 'finish_partial_grid_fill', None
@@ -3459,6 +3495,11 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                 trial._battery_cycle_discharge_floor_kwh = plan['no_charge_reserve_kwh']
             trial._full_arbitrage_intervals = []
             if kind == 'finish_partial_grid_fill':
+                # The no-more-purchases comparison can sell the measured
+                # portion of this same refill, not the protected opening stock.
+                if (bounded_active or bounded_done) and adjusted_floor(fixed_variant) is not None:
+                    bounded_floor = adjusted_floor(fixed_variant)
+                    bounded_fill = True
                 # Releasing direction is not completion at full SOC and must
                 # not inherit a previous refill's permission to use reserve.
                 trial._charge_session_started = False
@@ -3587,7 +3628,13 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
         fixed_recipe: tuple = incumbent_recipe or ('published_commands',)
         fixed_kind = fixed_recipe[0]
         released_grid_fill = compare_grid_extension and not bounded_active
-        if released_grid_fill:
+        # A discharge-only suffix sells measured stock. It cannot prove a
+        # second purchase, and must still respect the original refill floor.
+        refill_tail = (fixed_kind in ('partial_overnight_refill', 'bounded_grid_continuation')
+                       and len(fixed_recipe) >= 4 and fixed_recipe[3] > plan['no_charge_reserve_kwh']
+                       and not any(battery_direction(w['mode']) == 'charge' and instant(w['end']) > instant(now)
+                                   for w in published_plan))
+        if released_grid_fill or refill_tail:
             fixed_kind = 'finish_partial_grid_fill'
         elif self._has_grid_fill_latch() and fixed_kind not in (
                 'partial_overnight_refill', 'bounded_grid_continuation', 'night_topup'):
@@ -3673,8 +3720,8 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
             need_full_solar = released_solar_fill and not (active_partial and variant[0] == 'partial_solar')
             if variant is fixed_variant or variant is discharge_prefix_variant:
                 independent_discharge = (variant is discharge_prefix_variant
-                                         or fixed_kind == discharge_prefix_recipe[0] or partial_tail)
-                held = plan['no_charge_reserve_kwh'] if fixed_kind in (
+                                         or fixed_kind == discharge_prefix_recipe[0] or partial_tail or refill_tail)
+                held = plan['no_charge_reserve_kwh'] if fixed_recipe[0] in (
                     'partial_overnight_refill', 'bounded_grid_continuation') else 0.
                 stock = observed_stock(getattr(self, '_battery_margin_state', None), now,
                     initial, held, plan['battery_min_profit'])
@@ -3690,7 +3737,13 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                     # PV basis AND existing historical costs. Never record PV as a grid lot.
                     costs.append(fixed_recipe[2])
                     fallback_reserve = max(fallback_reserve, fixed_recipe[3])
-                return {'fixed_history': dict(basis=max(costs, default=None), require_home_outlet=partial_tail),
+                history = dict(basis=max(costs, default=None), require_home_outlet=partial_tail)
+                if (held and adjusted_floor(variant) and held < fallback_reserve <= initial + 1e-9
+                        and not getattr(self, '_battery_require_profitable_cycle', False)):
+                    refill = stock.refill_costs(fallback_reserve)
+                    if refill:
+                        history['home_basis'] = max(refill)
+                return {'fixed_history': history,
                         **({'discharge_floor': fallback_reserve, 'committed_full': False}
                            if independent_discharge else {}),
                         'require_solar_completion': need_full_solar,
@@ -3785,6 +3838,9 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                 if hasattr(admitted, attr):
                     setattr(self, attr, getattr(admitted, attr))
             recipe = ('active_home_replay', active_home_end) if selected[0] == 'active_home_replay' else recipe_of(selected)
+            if (selected[0] == 'finish_partial_grid_fill' and (bounded_active or bounded_done)
+                    and adjusted_floor(fixed_variant) is not None):
+                recipe = fixed_recipe
             if id(selected) in solar_proofs:
                 recipe = certified_recipe(selected, executable)
             return (solar, purchased, executable, grid_prefill, recipe), (
@@ -5583,12 +5639,22 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
         if initial_usable_energy_kwh <= 0.01:
             grid_cost_floor = None
             self._battery_grid_charge_price = None
+        grant = home_remainder(getattr(self, '_battery_margin_state', None), now,
+                               initial_usable_energy_kwh, no_charge_reserve_kwh) if measured_start else None
+        split_home = (grant and cycle_floor >= no_charge_reserve_kwh - 1e-9
+                      and not getattr(self, '_battery_require_profitable_cycle', False))
+        matched_refill = (bounded_grid_fill and bounded_discharge_floor is not None
+                          and bounded_discharge_floor > no_charge_reserve_kwh + 1e-9
+                          and bounded_discharge_floor <= initial_usable_energy_kwh + 1e-9
+                          and not getattr(self, '_battery_require_profitable_cycle', False))
         margin_reserve = no_charge_reserve_kwh if bounded_grid_fill else 0.
         if not charge_windows and cycle_floor >= no_charge_reserve_kwh - 1e-9:
             # Ending a bounded refill does not make its expensive held reserve
             # tradable. Price only stock above the still-binding reserve.
             measured_margin = getattr(self, '_battery_margin_state', None) or {}
             margin_reserve = min(no_charge_reserve_kwh, measured_margin.get('reserve', 0.))
+        if split_home:
+            margin_reserve = no_charge_reserve_kwh
         margin_stock = observed_stock(getattr(self, "_battery_margin_state", None),
             now, initial_usable_energy_kwh, margin_reserve, battery_min_profit)
         if grid_cost_floor is not None and not getattr(self, "_battery_margin_state", None):
@@ -5596,6 +5662,15 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
             # upgrading from a version without persisted margin lots.
             margin_stock.lots = [[quantity, grid_cost_floor if cost is None else cost]
                                  for quantity, cost in margin_stock.lots]
+        # Only a single identified opening lot may be excluded. Object identity
+        # survives partial FIFO draws but cannot match a later equal-priced lot.
+        separate_lot = None
+        if margin_stock.lots:
+            opening = margin_stock.lots[0]
+            if (split_home and grant is not None and opening[1] == grant['cost']
+                    and abs(opening[0] - grant['quantity']) < 1e-9):
+                separate_lot = opening
+
         def discharge_profitable(slot, price_key, minimum_profit=battery_min_profit):
             # Protect every remaining acquisition lot, also for avoided imports.
             # Future revenue cannot waive this per-slot floor; tariffs are net.
@@ -5628,11 +5703,24 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
         home_only_replan = discharge_only and cycle_floor >= no_charge_reserve_kwh - 1e-9
         old_window_kwh = min(self._released_window_kwh(now) if measured_start else 0.,
                              max(0., initial_usable_energy_kwh - no_charge_reserve_kwh))
+        if split_home and grant is not None:
+            old_window_kwh = max(old_window_kwh, grant['quantity'])
         released_kwh = old_window_kwh if discharge_only else 0.
         unmeasured_draw_kwh = (getattr(self, '_window_receipts', None) or {}).get('half_step', 0.)
         pv_receipt = getattr(self, '_partial_pv_stock', None) or {}
 
         def home_profitable(slot):
+            # Value only the separately metered purchase. Keep all FIFO lots
+            # intact for realized profit, export and full-cycle accounting.
+            costs = margin_stock.refill_costs(cycle_floor) if matched_refill else None
+            if costs is None and separate_lot is not None and cycle_floor >= no_charge_reserve_kwh - 1e-9:
+                lots = margin_stock.lots
+                if lots and lots[0] is separate_lot:
+                    lots = lots[1:]
+                costs = [cost for _, cost in lots]
+            if costs and None not in costs:
+                return (slot.get('price_known', True) and float(slot['import_price']) > 0
+                        and float(slot['import_price']) + 1e-9 >= max(costs) + battery_min_profit)
             if (old_window_kwh > 0. and discharge_only and pv_receipt.get('quantity', 0.) > 0.
                     and sim_usable_energy_kwh > pv_receipt['reserve'] + 1e-9
                     and float(slot['import_price']) + 1e-9 < pv_receipt['basis'] + battery_min_profit):
@@ -5698,6 +5786,8 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
 
         observed_margin_state = dict(at=now.isoformat(), energy=initial_usable_energy_kwh,
             reserve=margin_reserve, held_cost=margin_stock.held_cost,
+            **margin_stock.provenance(),
+            **({'home_remainder': grant} if grant else {}),
             lots=[lot[:] for lot in margin_stock.lots],
             credit=margin_stock.credit,
             pending_actions=[action.copy() for action in margin_stock.pending_actions])
@@ -6231,7 +6321,8 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                 for s in segment_slots if home_eligible(s)
                 and not any(s['end'] > w['start'] and s['start'] < w['end']
                             for w in charge_windows)]
-            if commitment is None:
+            # A waived slot may not absorb the strict allocation next to it.
+            if commitment is None and not (released_plan and split_home):
                 planned_discharge_kwh = bundle_slot_allocations(
                     home_bundle_candidates, planned_discharge_kwh,
                 )
@@ -6566,7 +6657,8 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                         authorized = max_discharge_kw * (active_hours if remainder_mode == "ontladen" else discharge_hours)
                         released_kwh = max(0., released_kwh - authorized)
                         unmeasured_draw_kwh += max(0., authorized - used_kwh)
-                        margin_stock.discharge(used_kwh, sale_price, battery_min_profit)
+                        margin_stock.discharge(used_kwh, sale_price, battery_min_profit,
+                            cycle_floor if matched_refill and mode == 'ontladen' else None)
                         sim_usable_energy_kwh = max(reserve_kwh, energy_before_slot - used_kwh)
 
                 # Standby is a household-only command, not a forecast sale.
@@ -6662,7 +6754,8 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                 self._battery_cycle_discharge_floor_kwh = no_charge_reserve_kwh
         self._battery_cycle_state_initialized = True
         self._battery_margin_state = {**observed_margin_state,
-            "actions": execution_actions(complete_modes, slots, max_charge_kw, max_discharge_kw)}
+            "actions": execution_actions(complete_modes, slots, max_charge_kw, max_discharge_kw,
+                                         refill_floor=cycle_floor if matched_refill else None)}
         self._store_battery_cycle_state_snapshot(now)
 
         self._update_active_charge_phase_state(

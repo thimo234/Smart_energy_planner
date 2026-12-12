@@ -282,8 +282,12 @@ class PlatformContractTest(unittest.IsolatedAsyncioTestCase):
         await buttons.async_setup_entry(hass, home, add)
         self.assertEqual({c.kwargs['config_subentry_id'] for c in add.call_args_list}, {'hour', 'quarter'})
         self.assertEqual(add.call_count, 2)
-        good, bad = next(c.args[0] for c in add.call_args_list if c.kwargs['config_subentry_id'] == 'hour')
+        good, bad, release = next(c.args[0] for c in add.call_args_list if c.kwargs['config_subentry_id'] == 'hour')
         self.assertEqual([good._attr_translation_key, bad._attr_translation_key], ['approve_plan', 'reject_plan'])
+        hour.confirm_home_remainder = Mock(return_value=False)
+        with self.assertRaises(RuntimeError):
+            await release.async_press()
+        self.assertEqual(release._attr_translation_key, 'release_remainder')
         await good.async_press()
         hour.async_request_refresh.assert_not_awaited()
         self.assertFalse(getattr(hour, '_manual_battery_refresh_pending', False))
@@ -311,10 +315,10 @@ class PlatformContractTest(unittest.IsolatedAsyncioTestCase):
         await coordinator._plan_feedback.async_load()
         add = Mock()
         await buttons.async_setup_entry(hass, planner, add)
-        good, _ = add.call_args.args[0]
+        good, _, release = add.call_args.args[0]
         await good.async_press()
         await buttons.async_setup_entry(hass, planner, add)
-        new_good, _ = add.call_args.args[0]
+        new_good, _, _ = add.call_args.args[0]
         self.assertEqual(good._attr_unique_id, new_good._attr_unique_id)
         for _ in range(feedback.FEEDBACK_LIMIT + 1):
             await new_good.async_press()
@@ -322,6 +326,9 @@ class PlatformContractTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(records), feedback.FEEDBACK_LIMIT)
         self.assertTrue(all(r['vote'] == 'approved' for r in records))
         coordinator.async_request_refresh.assert_not_awaited()
+        coordinator.confirm_home_remainder = Mock(return_value=True)
+        await release.async_press()
+        coordinator.async_request_refresh.assert_awaited_once()
 
     async def test_no_vote_or_refresh_without_a_published_plan(self):
         store_module, storage = load_feedback()

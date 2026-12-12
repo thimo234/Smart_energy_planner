@@ -2,7 +2,7 @@
 
 ## Handmatige feedback op een planning
 
-- Per accuplanner zijn er twee knoppen: `Planning goedkeuren` en `Volgend plan`.
+- Per accuplanner zijn er twee knoppen voor planfeedback: `Planning goedkeuren` en `Volgend plan`.
   De laatste hergebruikt de entiteit-ID van de vroegere afkeurknop. Hij doorloopt
   unieke, opnieuw gevalideerde uitvoerbare plannen en begint na het laatste bij
   het eerste. Er wordt geen afwijzing opgeslagen. Zonder ander geldig plan
@@ -192,6 +192,29 @@ geverifieerd is. Lees ook de open punten onderaan.
   van die rest te wachten. Onderbreek een nog actief blok niet om afwisselend te
   laden en te ontladen. Offline gecontroleerd met `test_battery_window_bounds`;
   geen livecontrole in Home Assistant.
+
+## Losse restlading en onafhankelijk bijladen
+
+- Zonder gekoppeld huisvenster vervalt de winsttoets niet automatisch. Met
+  ‘Restlading vrijgeven voor huisverbruik’ kan de gebruiker één herkenbare,
+  gemeten partij boven de reserve bij stilstand vrijgeven. Weiger bij een
+  open venster, onduidelijke herkomst of verouderde meting. Een conservatieve
+  boekprijs bewijst de herkomst niet, ook niet na bijladen en een herstart.
+  Oudere momentopnamen zonder herkomstversie onderscheiden een geschatte prijs
+  niet van een gemeten aankoop. Die oude partijen blijven daarom uitgesloten
+  van handmatige vrijgave. Rendabel bijladen blijft mogelijk; nieuwe gemeten
+  aankopen worden afzonderlijk bijgehouden.
+- De vrijgave geldt alleen voor huisverbruik uit die partij. Zij wijzigt geen
+  boekprijs, exportmarge of reserve en gaat niet over op latere aankopen.
+  Een verstreken ontlaadopdracht mag niet opnieuw worden vrijgegeven op grond
+  van dezelfde toestemming.
+- Toets rendabel bijladen ook zonder vrijgave of voorafgaande ontlading. Houd
+  de oude voorraad dan apart, ook als zij uit meerdere partijen bestaat. Toets
+  huisverbruik uit de nieuwe inkoop aan de eigen prijs plus minimumwinst, ook
+  bij herplanning tijdens het laden. Voorbeeld: bij € 0,32 inkoop en € 0,02
+  minimumwinst voldoet € 0,35 voor het huis, ook met 0,1 kWh van € 0,40 eronder.
+- Offline gecontroleerd met `test_battery_home_remainder` en
+  `test_household_flows`. Nog niet live gecontroleerd in Home Assistant.
 
 ## Ontladen na een afgelopen netlaadblok
 

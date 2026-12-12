@@ -1,6 +1,8 @@
 {
   "entity": {
     "button": {
+      "release_remainder": {"name": "Release remaining charge for household use"},
+      "release_remainder_standalone": {"name": "{planner}: Release remaining charge for household use"},
       "approve_plan": {"name": "Approve plan"},
       "reject_plan": {"name": "Next plan"},
       "approve_plan_standalone": {"name": "{planner}: approve plan"},

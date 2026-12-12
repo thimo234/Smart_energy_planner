@@ -1,6 +1,8 @@
 {
   "entity": {
     "button": {
+      "release_remainder": {"name": "Restlading vrijgeven voor huisverbruik"},
+      "release_remainder_standalone": {"name": "{planner}: Restlading vrijgeven voor huisverbruik"},
       "approve_plan": {"name": "Planning goedkeuren"},
       "reject_plan": {"name": "Volgend plan"},
       "approve_plan_standalone": {"name": "{planner}: planning goedkeuren"},

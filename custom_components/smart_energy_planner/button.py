@@ -22,7 +22,8 @@ async def _async_setup_buttons(hass, entry, async_add_entities) -> None:
     if feedback is None:
         return
     async_add_entities([PlanFeedbackButton(entry, feedback, reject=False),
-                        PlanFeedbackButton(entry, feedback, reject=True)])
+                        PlanFeedbackButton(entry, feedback, reject=True),
+                        PlanFeedbackButton(entry, feedback, reject=False, release=True)])
 
 
 class PlanFeedbackButton(CoordinatorEntity, ButtonEntity):
@@ -30,14 +31,19 @@ class PlanFeedbackButton(CoordinatorEntity, ButtonEntity):
 
     _attr_has_entity_name = True
 
-    def __init__(self, entry, feedback: PlanFeedback, *, reject: bool) -> None:
+    def __init__(self, entry, feedback: PlanFeedback, *, reject: bool, release: bool = False) -> None:
         super().__init__(feedback.coordinator)
         self._feedback = feedback
         self._reject = reject
         key = "reject_plan" if reject else "approve_plan"
+        self._release = release
+        if release:
+            key = 'release_remainder'
         self._attr_unique_id = f"{entry.entry_id}_{key}"
         self._attr_translation_key = key
         self._attr_icon = "mdi:skip-next" if reject else "mdi:thumb-up-outline"
+        if release:
+            self._attr_icon = 'mdi:battery-lock-open'
         if hasattr(entry, "subentry_id"):
             self._attr_device_info = {
                 "identifiers": {(DOMAIN, entry.entry_id)}, "name": entry.title,
@@ -50,6 +56,13 @@ class PlanFeedbackButton(CoordinatorEntity, ButtonEntity):
 
     async def async_press(self) -> None:
         """Approve the displayed plan or ask for the next valid one."""
+        if self._release:
+            coordinator = self._feedback.coordinator
+            if not coordinator.confirm_home_remainder():
+                raise HomeAssistantError('Geen eenduidige, stilstaande restlading om vrij te geven.')
+            coordinator._manual_battery_refresh_pending = True
+            await coordinator.async_request_refresh()
+            return
         try:
             await self._feedback.async_vote(reject=self._reject)
         except NoBatteryPlanError as err:

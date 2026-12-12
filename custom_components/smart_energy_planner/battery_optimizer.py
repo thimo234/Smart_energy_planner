@@ -722,6 +722,7 @@ def evaluate_battery_plan(slots, windows, *, now, initial, capacity, max_charge,
     previous_end = now
     standby_energy = 0.
     fixed_basis = fixed_history['basis'] if fixed_history is not None else None
+    home_basis = fixed_history.get('home_basis') if fixed_history is not None else None
     # Enforce isolation here as well as in candidate generation. A fresh
     # charge anywhere in the evaluated commands disables this outlet.
     unmeasured_draw_kwh = soc_uncertainty
@@ -806,6 +807,8 @@ def evaluate_battery_plan(slots, windows, *, now, initial, capacity, max_charge,
                 trade_grid = grid - grid_to_reserve
                 if fixed_history is not None and trade_grid > 1e-9:
                     fixed_basis = tariff_in if fixed_basis is None else max(tariff_in, fixed_basis)
+                    if home_basis is not None:
+                        home_basis = max(home_basis, tariff_in)
                 if energy > EPSILON:
                     provisional_floor = False
                     floor = reserve
@@ -871,7 +874,10 @@ def evaluate_battery_plan(slots, windows, *, now, initial, capacity, max_charge,
                             and home_kw <= 1e-9):
                         return reject('published_discharge_no_outlet')
                     uses_home = mode == HOME or home_kw > 1e-9
-                    margin = (fixed_basis + minimum_profit if fixed_basis is not None else 0.)
+                    # Only pure household use above a protected refill floor
+                    # may use the new purchase basis. Exports retain all costs.
+                    basis = home_basis if mode == HOME and home_basis is not None else fixed_basis
+                    margin = (basis + minimum_profit if basis is not None else 0.)
                     # Preserve the committed full cycle's below-reserve export
                     # exception, but never waive the simultaneous home margin.
                     loss_completion = committed_full and not grid_fill and stock <= reserve + 1e-9

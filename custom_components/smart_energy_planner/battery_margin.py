@@ -4,12 +4,51 @@ Unknown/pre-existing and solar stock never subsidize grid-import profits.
 Only observed execution (not a future projection) is carried across replans.
 """
 from datetime import datetime, timedelta
+from math import isfinite
 
 
 # Quantized SOC may lag execution. Keep only recent attribution evidence, never
 # forecast debt: expiry affects attribution, not purchased lots or realized credit.
 _UNCONFIRMED_WINDOW = timedelta(hours=1)
 _MAX_UNCONFIRMED_ACTIONS = 360
+_PROVENANCE_VERSION = 1
+
+
+def _unattributed(state, index):
+    # Legacy prices can be fallback estimates. Only a source-aware snapshot
+    # can establish that an unmarked lot is a measured purchase.
+    return (state.get('provenance_version') != _PROVENANCE_VERSION or
+            index in state.get('unattributed_lots', ()) or
+            (index == len(state['lots']) - 1 and bool(state.get('unattributed_tail'))))
+
+
+def home_remainder(state, now, energy, reserve):
+    """Return only explicitly confirmed, still unspent household inventory.
+
+    This is not an inference from SOC, age, or an unknown meter resolution.
+    An elapsed draw spends the permission even if the SOC reading lags.
+    A later purchase must never inherit it.
+    """
+    grant = (state or {}).get('home_remainder')
+    if not isinstance(grant, dict):
+        return None
+    amount, cost = grant.get('quantity'), grant.get('cost')
+    if (not all(type(v) in (float, int) and isfinite(v) for v in (amount, cost, grant.get('reserve')))
+            or amount <= 0 or abs(grant['reserve'] - reserve) > 1e-9
+            or min(energy, state['energy']) < reserve + amount - 1e-9
+            or energy < state['energy'] - 1e-9 or now < datetime.fromisoformat(state['at'])
+            or any(a['mode'].startswith('ontladen') and datetime.fromisoformat(a['start']) < now
+                   for a in state['actions'] + state.get('pending_actions', []))):
+        return None
+    # The authorized lot must be the first lot immediately above the reserve.
+    offset = state['reserve']
+    for index, (quantity, basis) in enumerate(state['lots']):
+        if abs(offset - reserve) < 1e-9:
+            if not _unattributed(state, index) and basis == cost and abs(quantity - amount) < 1e-9:
+                return grant
+            break
+        offset += quantity
+    return None
 
 
 class MarginStock:
@@ -21,14 +60,45 @@ class MarginStock:
         self.credit = credit
         self.held_cost = None
         self.pending_actions = []
+        # Keep origin separate from the conservative price and the public
+        # [quantity, cost] lot format. Partial draws leave the marker intact.
+        # Opening SOC without stored lots has no source evidence, even if
+        # the coordinator later supplies the last known grid price.
+        self.unattributed = [lots is None] * len(self.lots)
 
-    def charge(self, amount, cost):
+    def provenance(self):
+        indices = [i for i, unknown in enumerate(self.unattributed) if unknown]
+        state = {'provenance_version': _PROVENANCE_VERSION, 'unattributed_lots': indices}
+        if indices and self.unattributed[-1]:
+            state['unattributed_tail'] = True
+        return state
+
+    def _remove_lot(self, index):
+        self.lots.pop(index)
+        self.unattributed.pop(index)
+
+    def charge(self, amount, cost, *, unattributed=False):
         held = min(amount, max(0., self.reserve-self.energy))
         if held > 1e-9 and cost is not None:
             self.held_cost = cost if self.held_cost is None else max(cost, self.held_cost)
         self.energy += amount
         if amount-held > 1e-9:
             self.lots.append([amount-held, cost])
+            self.unattributed.append(unattributed)
+
+    def refill_costs(self, floor):
+        """Only a whole protected prefix can be excluded for household use."""
+        if floor <= self.reserve + 1e-9:
+            return None
+        offset = self.reserve
+        for index, (quantity, _) in enumerate(self.lots, 1):
+            offset += quantity
+            if abs(offset - floor) < 1e-9:
+                if any(self.unattributed[index:]):
+                    return None
+                costs = [cost for _, cost in self.lots[index:]]
+                return costs if None not in costs else None
+        return None
 
     def available(self, price, minimum, future=(), requested=None):
         """Largest FIFO prefix retaining a funded, reachable weighted cycle.
@@ -80,17 +150,23 @@ class MarginStock:
             amount += quantity
         return min(amount, limit)
 
-    def discharge(self, amount, price, minimum):
+    def discharge(self, amount, price, minimum, refill_floor=None):
+        # FIFO within the refill. If the measured draw exceeds it, account
+        # for the excess against old stock rather than hiding a real loss.
+        costs = self.refill_costs(refill_floor) if refill_floor is not None else None
+        index = len(self.lots) - len(costs) if costs else 0
         remaining = amount
         while remaining > 1e-9 and self.lots:
-            quantity, cost = self.lots[0]
+            if index >= len(self.lots):
+                index = 0
+            quantity, cost = self.lots[index]
             used = min(quantity, remaining)
             if cost is not None:
                 self.credit += used*(price-cost-minimum)
-            self.lots[0][0] -= used
+            self.lots[index][0] -= used
             remaining -= used
-            if self.lots[0][0] <= 1e-9:
-                self.lots.pop(0)
+            if self.lots[index][0] <= 1e-9:
+                self._remove_lot(index)
         self.energy -= amount
 
 
@@ -104,6 +180,8 @@ def observed_stock(previous, now, energy, reserve, minimum):
         return MarginStock(energy, reserve)
     stock = MarginStock(previous['energy'], previous['reserve'], previous['lots'], previous['credit'])
     stock.held_cost = previous.get('held_cost')
+    stock.unattributed = [_unattributed(previous, i) for i, (q, _) in enumerate(previous['lots'])
+                          if q > 1e-9]
     at = datetime.fromisoformat(previous['at'])
     evidence = []
     # Previously clipped intervals retain their historical prices even when
@@ -150,13 +228,30 @@ def observed_stock(previous, now, energy, reserve, minimum):
     elif solar_only and delta > 0:
         stock.charge(delta, None)
     discharge_scale = min(1., max(0., -delta) / predicted_discharge) if predicted_discharge > 0 else 0.
+    # Resolve each boundary before replay. A different command may spend part
+    # of its protected prefix. The lot quantities shrink in place, even when
+    # the exhausted lot is subsequently removed from stock.lots.
+    protected: dict[float, list] = {}
+    if delta < 0:
+        for action, _ in elapsed:
+            floor = action.get('refill_floor')
+            if action['mode'] == 'ontladen' and isinstance(floor, (int, float)) and floor not in protected:
+                costs = stock.refill_costs(floor)
+                if costs:
+                    protected[floor] = stock.lots[:-len(costs)]
+
+    def remaining_floor(floor):
+        if floor not in protected:
+            return floor
+        return previous['reserve'] + sum(q for q, _ in protected[floor])
+
     for action, hours in elapsed:
         if action['mode'].startswith('laden'):
             stock.charge(action['solar_kw'] * hours * charge_scale, None)
             stock.charge(action['grid_kw'] * hours * charge_scale, action['import_price'])
         elif action['mode'].startswith('ontladen'):
             stock.discharge(action['power'] * hours * discharge_scale,
-                            action['sale_price'], minimum)
+                            action['sale_price'], minimum, remaining_floor(action.get('refill_floor')))
     if stock.reserve > reserve:
         # Full-cycle accounting exposes stock previously hidden by the reserve.
         # Retain purchased FIFO lots and realized debt; a policy migration is
@@ -167,6 +262,7 @@ def observed_stock(previous, now, energy, reserve, minimum):
         costs += [a['import_price'] for a in previous['actions'] if a['grid_kw'] > 0]
         exposed = max(0., stock.energy-reserve) - sum(q for q, _ in stock.lots)
         if exposed > 1e-9:
+            stock.unattributed.insert(0, True)
             stock.lots.insert(0, [exposed, max(costs) if costs else None])
         stock.reserve = reserve
     difference = energy-stock.energy
@@ -177,12 +273,18 @@ def observed_stock(previous, now, energy, reserve, minimum):
             costs.append(stock.held_cost)
         costs += [a['import_price'] for a in previous['actions'] if a['grid_kw'] > 0]
         if difference > 0:
-            stock.charge(difference, max(costs) if costs else None)
+            stock.charge(difference, max(costs) if costs else None, unattributed=True)
         else:
-            # Remove unobserved consumption from FIFO stock, but do not invent
-            # a zero-price sale or realized debt without an executed command.
+            # Demand can outrun the forecast. Spend the bounded refills first,
+            # highest floor first if the elapsed commands span several plans.
+            # This extra draw is not evidence of a sale at any tariff.
             credit = stock.credit
-            stock.discharge(-difference, 0., minimum)
+            for boundary in sorted(protected, reverse=True):
+                floor = remaining_floor(boundary)
+                amount = stock.energy - max(energy, floor)
+                if amount > 1e-9:
+                    stock.discharge(amount, 0., minimum, floor)
+            stock.discharge(stock.energy - energy, 0., minimum)
             stock.credit = credit
     stock.energy = energy
     if stock.reserve < reserve:
@@ -196,7 +298,7 @@ def observed_stock(previous, now, energy, reserve, minimum):
             stock.lots[0][0] -= used
             held -= used
             if stock.lots[0][0] <= 1e-9:
-                stock.lots.pop(0)
+                stock._remove_lot(0)
         stock.reserve = reserve
     return stock
 
@@ -241,7 +343,7 @@ def charge_stock(stock, slots, start, end, mode, max_charge):
     return ceiling
 
 
-def execution_actions(windows, slots, max_charge, max_discharge):
+def execution_actions(windows, slots, max_charge, max_discharge, *, refill_floor=None):
     actions = []
     for window in windows:
         # Standby does not establish a sale or a completed discharge phase.
@@ -263,4 +365,6 @@ def execution_actions(windows, slots, max_charge, max_discharge):
             actions.append(dict(start=start.isoformat(), end=end.isoformat(), mode=mode,
                 solar_kw=solar, grid_kw=grid, power=power, sale_price=sale,
                 import_price=slot['import_price'], export_price=slot['export_price']))
+            if mode == 'ontladen' and refill_floor is not None:
+                actions[-1]['refill_floor'] = refill_floor
     return sorted(actions, key=lambda a: a['start'])
