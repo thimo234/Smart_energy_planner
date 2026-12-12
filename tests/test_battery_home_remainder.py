@@ -301,6 +301,196 @@ class HomeRemainderTest(unittest.TestCase):
         self.assertLess(adjusted[1][2], discharge[2])
         self.assertAlmostEqual(sum(q for q, _ in self.h.c._battery_margin_state['lots']), .3)
 
+    def idle_restart(self, *, lots=None, unknown=(0,), legacy=False, reserve=60.):
+        # No remembered recipe, charge window or command. Only the persisted
+        # ledger can distinguish the measured purchases from the opening stock.
+        c = self.h.c
+        start = datetime.fromisoformat('2026-12-12T16:30:00+01:00')
+        c._start_background_battery_search = lambda *args: None
+        c._charge_session_started = False
+        c._discharge_session_started = True
+        c._battery_cycle_state_restored_recent = True
+        c._battery_grid_charge_price = .357
+        state = dict(at=start.isoformat(), energy=4.8, reserve=(reserve - 20.) / 10, credit=-.01428,
+                     lots=lots or [[.1, .40], [.3, .347], [.3, .348], [.1, .347]],
+                     actions=[], pending_actions=[])
+        if not legacy:
+            state.update(provenance_version=1, unattributed_lots=list(unknown))
+        c._battery_margin_state = json.loads(json.dumps(state))
+
+        def refresh(minutes=0, soc=68., demand=.7, price=.38, live=True):
+            at = start + timedelta(minutes=minutes)
+
+            def rows(value, key):
+                return [dict(start=(start + timedelta(minutes=15*i)).isoformat(),
+                             end=(start + timedelta(minutes=15*(i+1))).isoformat(),
+                             price_known=True, **{key: value}) for i in range(10)]
+
+            data = dict(upcoming_energy_price_windows=rows(price, 'price'),
+                        upcoming_export_price_windows=rows(.01, 'price'),
+                        estimated_hourly_solar_forecast=rows(0., 'estimated_kwh'),
+                        estimated_hourly_home_demand=rows(demand/4, 'estimated_kwh'))
+            _, slots, c.data = replay_full_plan(timestamp=at.isoformat(), fixture_data=data,
+                live_battery_replan=live, soc=soc, reserve=reserve, profit=.02, max_charge=2.5,
+                isolated_cycles=True, snapshot_exports=True, optimizer_v2=True, instance=c)
+            windows = c.data.planned_battery_mode_windows
+            trace = energy_trace(at, slots, windows, initial=soc/10)
+            if windows:
+                self.assertGreaterEqual(min(e for _, e, _ in trace), 6.1 - 1e-8)
+            return [(w['mode'], w['start'][11:19], w['end'][11:19]) for w in windows if w['mode'] != 'accu_uit']
+        return refresh
+    def test_idle_restart_nonlive_refresh_cannot_spend_lost_ledger(self):
+        refresh = self.idle_restart()
+        self.assertTrue(refresh())
+        c = self.h.c
+        c._battery_margin_state = c._battery_grid_charge_price = None
+        self.assertEqual(refresh(5, price=.10, live=False), [])
+        self.assertEqual(refresh(10, price=.10), [])
+
+    def test_idle_restart_zero_usable_reserve_keeps_refill_basis(self):
+        refresh = self.idle_restart(lots=[[4.1, .40], [.7, .348]], reserve=20.)
+        self.h.c._battery_cycle_discharge_floor_kwh = None
+        self.assertEqual(refresh(), [('ontladen', '16:30:00', '17:30:00')])
+        self.assertEqual(refresh(30, 65.), [('ontladen', '17:00:00', '17:30:00')])
+        self.assertEqual(self.h.c._battery_margin_state['lots'][0], [4.1, .40])
+        self.assertEqual(refresh(60, 61.), [])
+
+
+    def test_idle_restart_recovers_measured_refill_and_debits_only_it(self):
+        refresh = self.idle_restart()
+        self.assertEqual(refresh(), [('ontladen', '16:30:00', '17:30:00')])
+        state = self.h.c._battery_margin_state
+        self.assertAlmostEqual(state['credit'], -.01428)
+        self.assertAlmostEqual(state['actions'][0]['refill_floor'], 4.1)
+        self.h.c._battery_margin_state = json.loads(json.dumps(state))
+        self.assertEqual(refresh(30, 65.), [('ontladen', '17:00:00', '17:30:00')])
+        state = self.h.c._battery_margin_state
+        self.assertEqual(state['lots'][0], [.1, .40])
+        self.assertAlmostEqual(state['credit'], -.01428 + .3*(.38 - .347 - .02))
+        self.assertEqual(refresh(60, 61.), [])
+        self.assertEqual(self.h.c._battery_margin_state['lots'], [[.1, .40]])
+
+    def test_idle_restart_split_prefix_and_exact_margin(self):
+        refresh = self.idle_restart(lots=[[.06, .41], [.04, .40], [.7, .348]], unknown=())
+        self.assertEqual(refresh(price=.368), [('ontladen', '16:30:00', '17:30:00')])
+        self.assertEqual(refresh(5, price=.3679), [])
+
+    def test_idle_restart_invalidates_stale_proof(self):
+        for missing in (True, False):
+            with self.subTest(missing=missing):
+                self.setUp()
+                refresh = self.idle_restart()
+                self.assertTrue(refresh())
+                c = self.h.c
+                if missing:
+                    c._battery_margin_state = None
+                    c._battery_grid_charge_price = None
+                    self.assertEqual(refresh(5, price=.10), [])
+                else:
+                    self.assertEqual(refresh(5, soc=69., price=.43), [])
+                self.assertNotEqual((c._published_battery_recipe or (None,))[0], 'measured_home')
+                state = c._battery_margin_state or {}
+                self.assertFalse(any('refill_floor' in a for a in state.get('actions', ())))
+
+    def test_idle_restart_lost_ledger_stays_protected(self):
+        for malformed in (False, True):
+            with self.subTest(malformed=malformed):
+                self.setUp()
+                refresh = self.idle_restart()
+                self.assertTrue(refresh())
+                c = self.h.c
+                c._battery_margin_state = c._battery_grid_charge_price = None
+                if malformed:
+                    recipe = ('measured_home',)
+                    c._published_battery_recipe = recipe
+                    c._battery_plan_for_revalidation = (c.data.planned_battery_mode_windows, recipe)
+                self.assertEqual(refresh(5, price=.10), [])
+                c._battery_margin_state = json.loads(json.dumps(c._battery_margin_state))
+                self.assertEqual(refresh(35, price=.10), [])
+                self.assertEqual(refresh(40, price=.43), [])
+
+    def test_idle_restart_partial_ledger_cannot_authorize_measured_discharge(self):
+        refresh = self.idle_restart(lots=[[.1, .40], [.7, .348]])
+        self.assertEqual(refresh(), [('ontladen', '16:30:00', '17:30:00')])
+        c = self.h.c
+        self.assertEqual(c._published_battery_recipe[0], 'measured_home')
+        c._battery_margin_state['lots'][1][0] = .1  # SOC is still 68%.
+        self.assertEqual(refresh(5), [])
+        self.assertTrue(c._battery_margin_state['unproven_home'])
+        c._battery_margin_state = json.loads(json.dumps(c._battery_margin_state))
+        self.assertEqual(refresh(10), [])
+
+    def test_idle_restart_unexplained_soc_round_trip_cannot_restore_proof(self):
+        refresh = self.idle_restart()
+        self.assertTrue(refresh())
+        c = self.h.c
+        self.assertEqual(refresh(5, 69., price=.43), [])
+        state = c._battery_margin_state
+        self.assertAlmostEqual(state['energy'], 4.9)
+        self.assertTrue(state['unattributed_tail'])
+        c._battery_margin_state = json.loads(json.dumps(state))
+        self.assertEqual(refresh(10, 68.), [])
+        self.assertTrue(c._battery_margin_state['unattributed_tail'])
+        self.assertEqual(refresh(40, 68., price=.43), [])
+
+    def test_idle_restart_new_purchase_after_loss_is_not_blocked(self):
+        refresh = self.idle_restart()
+        self.assertTrue(refresh())
+        c = self.h.c
+        c._battery_margin_state = c._battery_grid_charge_price = None
+        self.assertEqual(refresh(5, price=.10), [])
+        # A later metered increase during a grid command proves only that lot.
+        state = c._battery_margin_state
+        assert state is not None
+        start = datetime.fromisoformat(state['at'])
+        state['actions'] = [dict(mode='laden_van_net', start=state['at'],
+            end=(start + timedelta(minutes=80)).isoformat(), grid_kw=2.4,
+            solar_kw=0., import_price=.345)]
+        c._battery_margin_state = json.loads(json.dumps(state))
+        self.assertEqual(refresh(35, soc=80.), [])
+        self.assertTrue(c._charge_session_started)
+        state = c._battery_margin_state
+        assert state is not None
+        state['actions'] = [dict(mode='laden_van_net', start=state['at'],
+            end=(start + timedelta(minutes=80)).isoformat(), grid_kw=2.4,
+            solar_kw=0., import_price=.345)]
+        c._battery_margin_state = json.loads(json.dumps(state))
+        self.assertEqual(refresh(85, soc=100., demand=3.), [('ontladen', '17:55:00', '18:59:00')])
+        self.assertEqual(c._published_battery_recipe[0], 'measured_home')
+        self.assertAlmostEqual(c._published_battery_recipe[1], 4.8)
+        self.assertEqual(refresh(149, soc=68., price=.43), [])
+
+    def test_idle_restart_ledger_lost_at_or_below_saved_floor(self):
+        for soc, floor in ((61., 4.1), (61., 4.8), (68., 4.8)):
+            with self.subTest(soc=soc, floor=floor):
+                self.setUp()
+                refresh = self.idle_restart()
+                self.assertTrue(refresh())
+                c = self.h.c
+                c._battery_margin_state = c._battery_grid_charge_price = None
+                recipe = ('measured_home', floor)
+                c._published_battery_recipe = recipe
+                c._battery_plan_for_revalidation = (c.data.planned_battery_mode_windows, recipe)
+                self.assertEqual(refresh(60, soc, price=.10), [])
+                c._battery_margin_state = json.loads(json.dumps(c._battery_margin_state))
+                self.assertEqual(refresh(65, soc, price=.43), [])
+
+    def test_idle_restart_malformed_recipe_cannot_bypass_validation(self):
+        refresh = self.idle_restart()
+        self.assertTrue(refresh())
+        c = self.h.c
+        c._published_battery_recipe = ('measured_home',)
+        c._battery_plan_for_revalidation = (c.data.planned_battery_mode_windows, ('measured_home',))
+        self.assertEqual(refresh(5, price=.32), [])
+
+    def test_idle_restart_rejects_unproven_or_unusable_refill(self):
+        for options, settings in [({'legacy': True}, {}), ({'unknown': [0, 3]}, {}),
+                                  ({'lots': [[.1, .40], [.7, None]]}, {}),
+                                  ({}, {'price': .366}), ({}, {'demand': 1.5})]:
+            with self.subTest(options=options, settings=settings):
+                self.setUp()
+                self.assertEqual(self.idle_restart(**options)(**settings), [])
+
     def waiting_after_refill(self):
         c = self.h.c
         start = datetime.fromisoformat('2026-12-12T12:45:00+01:00')

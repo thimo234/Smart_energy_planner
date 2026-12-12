@@ -86,9 +86,32 @@ class MarginStock:
             self.lots.append([amount-held, cost])
             self.unattributed.append(unattributed)
 
+    def home_refill_floors(self):
+        """Protect whole older lots; try the largest measured purchase first.
+
+        Dropping a lot only adds a new price opportunity when it lowers the
+        maximum basis. Never look through a lot of uncertain provenance.
+        """
+        floor = self.energy
+        peak = None
+        floors = []
+        for i in reversed(range(len(self.lots))):
+            quantity, cost = self.lots[i]
+            unknown = self.unattributed[i] or cost is None
+            if peak is not None and (unknown or cost > peak):
+                floors.append(floor)
+            if unknown:
+                break
+            peak = cost if peak is None else max(cost, peak)
+            floor -= quantity
+        return reversed(floors)
+
     def refill_costs(self, floor):
         """Only a whole protected prefix can be excluded for household use."""
         if floor <= self.reserve + 1e-9:
+            return None
+        # A priced suffix proves a refill only if the ledger covers measured SOC.
+        if abs(sum(q for q, _ in self.lots) - (self.energy - self.reserve)) > 1e-6:
             return None
         offset = self.reserve
         for index, (quantity, _) in enumerate(self.lots, 1):
