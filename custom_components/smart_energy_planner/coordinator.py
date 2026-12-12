@@ -3690,6 +3690,24 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                 return None
             return fixed_variant if commands_pass_timing(fixed_windows) else None
 
+        def resize_published_home(limit):
+            # The optimizer has verified a single household block (possibly
+            # split across tariffs). Keep the original recipe and lot floor.
+            shortened = []
+            for window in fixed_windows:
+                start, end = instant(window['start']), instant(window['end'])
+                if start >= limit:
+                    break
+                if end > limit:
+                    local_end = limit.astimezone(now.tzinfo) if now.tzinfo else limit
+                    window = dict(window, end=local_end.isoformat(),
+                                  usable_hours=(limit - start).total_seconds() / 3600)
+                shortened.append(window)
+            if not commands_pass_timing(shortened):
+                return None
+            fixed_windows[:] = shortened
+            return fixed_variant
+
         def revalidate_discharge_prefix():
             if continuing or self._has_grid_fill_latch():
                 return None
@@ -3808,6 +3826,7 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                 held_plan=getattr(self, '_battery_held_plan', None), replay_incumbent=replay_incumbent,
                 published_plan=published_plan,
                 validate_published=revalidate_commands,
+                resize_published_home=resize_published_home if refill_tail else None,
                 validate_discharge_prefix=revalidate_discharge_prefix,
                 record_partial_solar_proof=record_partial_solar_proof,
                 replay_published=(lambda: replay_recipe(incumbent_recipe)) if incumbent_recipe else None,

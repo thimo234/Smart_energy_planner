@@ -651,7 +651,8 @@ def evaluate_battery_plan(slots, windows, *, now, initial, capacity, max_charge,
                           minimum_profit=None, allow_refill_backed_discharge=False,
                           committed_grid_fill=False, bounded_grid_fill=False, on_reject=None,
                           fixed_history=None, require_known_export=False, physical_reserve=None, partial_solar=False,
-                          acquired_pv=None, released_home_kwh=0., soc_uncertainty=0.):
+                          acquired_pv=None, released_home_kwh=0., soc_uncertainty=0.,
+                          on_home_limit=None):
     """Replay published commands using import and export rates separately.
 
     Baseline and candidates have identical idle-grid costs, so only battery
@@ -903,7 +904,12 @@ def evaluate_battery_plan(slots, windows, *, now, initial, capacity, max_charge,
                     continue
                 energy = (max_discharge if mode == EXPORT else home_kw) * hours
                 available = max(0., stock - protected_floor)
-                if nominal and energy > max(0., available - standby_energy) + EPSILON:
+                budget = max(0., available - standby_energy)
+                if nominal and energy > budget + EPSILON:
+                    # Report the exact point of exhaustion, not a rounded slot end.
+                    # The original command still fails; a shorter one needs a full replay.
+                    if mode == HOME and on_home_limit is not None:
+                        on_home_limit(begin + timedelta(hours=budget / home_kw))
                     return reject('discharge_reserve')
                 energy = min(available, energy)
                 if energy > 1e-9 and grid_fill and bounded_grid_fill:
@@ -996,6 +1002,7 @@ def optimize_battery_plan(*, candidates, simulate, settings, clock=monotonic,
                           active_home_discharge_end=None, published_plan=(),
                           replay_published=None, replay_proposal=None, validate_published=None,
                           validate_discharge_prefix=None, record_partial_solar_proof=None,
+                          resize_published_home=None,
                           replay_baseline='reserve_only', repair_active_bounded_fill=False,
                           background_search=False, stop_requested=lambda: False):
     """Return the best validated candidate found within the search budget.
@@ -1030,6 +1037,7 @@ def optimize_battery_plan(*, candidates, simulate, settings, clock=monotonic,
         return stop_requested() or (deadline is not None and clock() >= deadline)
 
     published_checks = None
+    home_limits = []
     def mark(reason):
         if published_checks is not None:
             published_checks.add(reason)
@@ -1067,6 +1075,8 @@ def optimize_battery_plan(*, candidates, simulate, settings, clock=monotonic,
             policy['released_home_kwh'] = 0.  # Even when cutoff hides the later purchase.
         check_reversal = policy.pop('check_solar_reversal', False)
         require_solar_completion = policy.pop('require_solar_completion', False)
+        if published_checks is not None and resize_published_home is not None:
+            policy['on_home_limit'] = home_limits.append
         normal = evaluate_battery_plan(windows=windows, on_reject=mark, **policy)
         # Another recipe may emit precisely the same partial PV reversal. Its
         # name cannot exempt the surviving commands from the NEW-PV proof.
@@ -1246,7 +1256,17 @@ def optimize_battery_plan(*, candidates, simulate, settings, clock=monotonic,
             published, published_score = candidate, score
         else:
             mark('published_plan_not_revalidated')
-            if validate_discharge_prefix is not None and not (background_search and expired()):
+            if (resize_published_home is not None and home_limits
+                    and len(published_key) == 1 and published_key[0][2] == (HOME, False)
+                    and not (background_search and expired())):
+                start, end, mode = published_key[0]
+                limit = home_limits[0]
+                if start < limit < end:
+                    candidate, score, key = replay(lambda: resize_published_home(limit), needs_baseline=False)
+                    if score is not None and key == ((start, limit, mode),):
+                        published, published_score, retained_key = candidate, score, key
+                        mark('published_home_shortened')
+            if published is None and validate_discharge_prefix is not None and not (background_search and expired()):
                 candidate, score, key = replay(validate_discharge_prefix, needs_baseline=False)
                 if (score is not None and 0 < len(key) < len(published_key)
                         and key == published_key[:len(key)]):

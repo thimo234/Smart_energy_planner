@@ -219,6 +219,13 @@ geverifieerd is. Lees ook de open punten onderaan.
   de opbrengst van een al geladen restje mee te tellen. Pas bij afgeronde
   metingen zo nodig de latere huisontlading aan de beschikbare energie aan.
   Vervalt de marge, dan mag ook een eerder gekozen aankoop niet doorgaan.
+- Na het netladen kan tijdens het wachten of ontladen de vraag toenemen.
+  Past het enige resterende huisblok van deze bijlading niet meer boven de
+  beschermde voorraad, toets dan hetzelfde blok tot het berekende moment
+  van uitputting. Behoud begintijd, oude voorraad, inkoopbasis en reserve.
+  Controleer opnieuw de minimale blokduur (inclusief reeds uitgevoerde tijd),
+  tarieven en winst. Dit is geen vrijstelling voor export, stand-by of een
+  reeks blokken die van een nieuwe lading afhangen.
 - Offline gecontroleerd met `test_battery_home_remainder` en
   `test_household_flows`. Nog niet live gecontroleerd in Home Assistant.
 

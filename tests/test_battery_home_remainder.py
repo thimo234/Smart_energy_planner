@@ -301,6 +301,82 @@ class HomeRemainderTest(unittest.TestCase):
         self.assertLess(adjusted[1][2], discharge[2])
         self.assertAlmostEqual(sum(q for q, _ in self.h.c._battery_margin_state['lots']), .3)
 
+    def waiting_after_refill(self):
+        c = self.h.c
+        start = datetime.fromisoformat('2026-12-12T12:45:00+01:00')
+        c._start_background_battery_search = lambda *args: None
+        c._battery_margin_state['at'] = start.isoformat()
+        c._battery_margin_state.pop('home_remainder')
+
+        def rows(values, key):
+            return [dict(start=(start + timedelta(minutes=15*i)).isoformat(),
+                         end=(start + timedelta(minutes=15*(i+1))).isoformat(), price_known=True, **{key: v})
+                    for i, v in enumerate(values)]
+
+        def refresh(minutes, soc=68., demand=.64, sale=.35):
+            data = dict(upcoming_energy_price_windows=rows([.32]*2 + [.33]*9 + [sale]*10, 'price'),
+                        upcoming_export_price_windows=rows([.01]*21, 'price'),
+                        estimated_hourly_solar_forecast=rows([0.]*21, 'estimated_kwh'),
+                        estimated_hourly_home_demand=rows([0.]*11 + [demand/4]*10, 'estimated_kwh'))
+            at = start + timedelta(minutes=minutes)
+            _, slots, c.data = replay_full_plan(timestamp=at.isoformat(), fixture_data=data,
+                live_battery_replan=True, soc=soc, reserve=60., profit=.02, max_charge=2.5,
+                isolated_cycles=True, snapshot_exports=True, optimizer_v2=True, instance=c)
+            trace = energy_trace(at, slots, c.data.planned_battery_mode_windows, initial=soc/10)
+            self.assertGreaterEqual(min(e for _, e, _ in trace), 6.1 - 1e-8)
+            return [(w['mode'], w['start'], w['end']) for w in c.data.planned_battery_mode_windows
+                    if w['mode'] != 'accu_uit']
+
+        # Slower than the planned 2.5 kW; the observed increase is only 0.7 kWh.
+        for minute, soc in ((0, 61), (10, 63), (20, 66), (30, 68), (45, 68)):
+            refresh(minute, soc)
+        before = refresh(139)  # 15:04, still idle
+        self.assertEqual(before, [('ontladen', '2026-12-12T15:30:00+01:00',
+                                   '2026-12-12T16:35:37.500000+01:00')])
+        return refresh, before
+
+    def test_waiting_refill_shortens_only_when_needed_and_keeps_purchase_basis(self):
+        refresh, before = self.waiting_after_refill()
+        self.assertEqual(refresh(139), before)
+        original = self.h.c._published_battery_recipe
+        # 0.7 kWh at 0.8 kW lasts 52.5 min, including a partial last quarter.
+        adjusted = [('ontladen', before[0][1], '2026-12-12T16:22:30+01:00')]
+        for minute in range(140, 166, 5):
+            self.assertEqual(refresh(minute, demand=.8), adjusted, minute)
+            self.assertEqual(self.h.c._published_battery_recipe, original)
+            state = self.h.c._battery_margin_state
+            self.assertEqual(state['lots'][0], [.1, .40])
+            self.assertEqual(state['actions'][-1]['end'], adjusted[0][2])
+
+    def test_active_refill_responds_to_rounded_soc_and_second_forecast_change(self):
+        refresh, _ = self.waiting_after_refill()
+        end = refresh(140, demand=.8)[0][2]
+        for minute, soc in zip(range(165, 215, 5), (68, 67, 67, 66, 65, 65, 64, 63, 63, 62), strict=True):
+            at = datetime.fromisoformat('2026-12-12T12:45:00+01:00') + timedelta(minutes=minute)
+            (block,) = refresh(minute, soc, demand=.8 if minute < 175 else .88)
+            self.assertEqual(block[:2], ('ontladen', at.isoformat()))
+            self.assertLessEqual(block[2], end)
+            if minute in (170, 180):
+                self.assertLess(block[2], end)
+            end = block[2]
+            self.assertEqual(self.h.c._battery_margin_state['lots'][0], [.1, .40])
+        self.assertEqual(refresh(215, 61, demand=.88), [])
+        self.assertEqual(self.h.c._battery_margin_state['lots'], [[.1, .40]])
+
+    def test_waiting_refill_accepts_exact_minimum_at_margin(self):
+        refresh, before = self.waiting_after_refill()
+        self.assertEqual(refresh(140, demand=1.4, sale=.34),
+                         [('ontladen', before[0][1], '2026-12-12T16:00:00+01:00')])
+
+    def test_waiting_refill_rejects_short_new_block(self):
+        refresh, _ = self.waiting_after_refill()
+        self.assertEqual(refresh(140, demand=1.6), [])
+
+    def test_waiting_refill_cannot_waive_margin(self):
+        refresh, _ = self.waiting_after_refill()
+        self.assertEqual(refresh(140, demand=.8, sale=.339), [])
+        self.assertIn('published_discharge_tariff', self.h.c.data.battery_plan_rejection_reasons)
+
     def test_measured_refill_still_rejects_lost_margin(self):
         refresh = self.future_refill()
         refresh(0)
