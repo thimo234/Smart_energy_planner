@@ -252,6 +252,11 @@ geverifieerd is. Lees ook de open punten onderaan.
   bij een bruikbare SOC-stijging over een aaneengesloten laadinterval. Gebruik
   dan het waargenomen gemiddelde laadvermogen (nooit boven het ingestelde
   maximum). Een eenmaal gestopt blok wordt niet achteraf als doorlopend gezien.
+- Vergelijk bij vrije ruimte boven de reserve ook volledig bijladen vanaf de
+  gemeten accustand zonder eerst te ontladen. Vergelijk met wachten en kortere
+  blokken op financieel resultaat bij behoud van de eindvoorraad. Het bereiken
+  van 100% geeft geen toestemming om beschermde beginvoorraad te verhandelen.
+  De reserve, minimale winst en overige uitvoeringsregels blijven gelden.
 - Als een lopend, gedeeltelijk nachtelijk netlaadblok achterblijft en het oude
   plan niet meer valideert, bereken de ontlading opnieuw vanuit gemeten SOC.
   Toets ook aansluitende verlengingen binnen het nachtvenster. Verleng alleen

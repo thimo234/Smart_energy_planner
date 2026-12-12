@@ -67,8 +67,29 @@ class DischargePolicyTest(unittest.TestCase):
         self.assertEqual(c._battery_margin_state['lots'], [[8., .90]])
         self.assertEqual(c._battery_margin_state['credit'], -3.)
 
-    def test_high_cost_partial_reserve_rejects_discharge_despite_profitable_refill(self):
+    def test_high_cost_partial_reserve_protects_opening_stock_during_profitable_refill(self):
         prices = [.20]*4 + [.60]*8 + [.05]*4 + [.60]*8
+        c, result, slots = self.build(soc=80, prices=prices)
+        grid, = result.planned_grid_charge_windows
+        self.assertAlmostEqual(grid['charge_kwh'], 2.)
+        self.assertAlmostEqual(grid['price'], .05)
+        self.assertFalse(result.planned_solar_charge_windows)
+        actions = [w for w in result.planned_battery_mode_windows if w['mode'] != 'accu_uit']
+        self.assertEqual([w['mode'] for w in actions], ['laden_van_net', 'ontladen'])
+        self.assertGreaterEqual(datetime.fromisoformat(actions[1]['start']), self.now + timedelta(hours=16))
+        trace = energy_trace(self.now, slots, actions, initial=8, max_charge=2.5)
+        self.assertGreaterEqual(min(e for _, e, _ in trace), 8. - 1e-6)
+        self.assertAlmostEqual(max(e for _, e, _ in trace), 10.)
+        self.assertAlmostEqual(trace[-1][1], 8.)
+        self.assertEqual(c._battery_cycle_discharge_floor_kwh, 4.)
+        state = c._battery_margin_state
+        self.assertEqual(state['credit'], -3.)
+        self.assertEqual((state['reserve'], state['held_cost']), (4., .90))
+        self.assertEqual(state['lots'], [[2., .90]])
+
+    def test_high_cost_partial_reserve_rejects_refill_below_margin(self):
+        # No earlier cheap block; the only spread is 9 cents against a 10-cent minimum.
+        prices = [.60]*12 + [.05]*4 + [.14]*8
         c, result, slots = self.build(soc=80, prices=prices)
         self.assertFalse(result.planned_grid_charge_windows)
         self.assertFalse(result.planned_solar_charge_windows)

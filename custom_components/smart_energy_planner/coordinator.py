@@ -3214,6 +3214,16 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                 projected_stock_cache[key] = None if score is None else max(0., score.end - reserve)
             return projected_stock_cache[key]
 
+        def measured_topup(terminal_floor):
+            # Keep the no-purchase plan's terminal stock. The separate prefill
+            # floor prevents spending opening stock to make room for this buy.
+            offers = self._overnight_grid_refills(plan['slots'], now, capacity - initial,
+                plan['max_charge_kw'], margin=plan['battery_min_profit'])
+            if offers:
+                block = offers[0]
+                yield 'partial_overnight_refill', block, ('partial_overnight_refill',
+                    instant(block['start']), instant(block['end']), terminal_floor, initial)
+
         def candidates(recipe=None):
             if bounded_done:
                 yield 'finish_partial_grid_fill', None
@@ -3231,7 +3241,7 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                 # A prefill floor ties this window to an already approved
                 # discharge/refill pair; don't resize that separate recipe.
                 limit = tick if bounded_prefill is not None else tick + timedelta(
-                    hours=max(0., capacity - initial - .006) / plan['max_charge_kw'])
+                    hours=max(0., capacity - initial) / plan['max_charge_kw'])
                 cursor, ends = tick, []
                 for slot in plan['slots']:
                     end = instant(slot['end'])
@@ -3359,6 +3369,13 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                         yield 'partial_overnight_refill', block, ('partial_overnight_refill', start, end)
                         if (floor := matching_floor('reserve_only')) is not None:
                             yield 'partial_overnight_refill', block, ('partial_overnight_refill', start, end, floor)
+                compare_topup = recipe is None and initial > reserve + .005 and not bounded_pending
+                if compare_topup:
+                    floor = matching_floor('reserve_only')
+                    # If waiting cannot use the opening stock, try this before
+                    # spending the foreground deadline on discharge-first plans.
+                    if floor is not None and floor >= initial - .005:
+                        yield from measured_topup(floor)
                 # Give the highest-ranked full refill priority over joint proposals.
                 if (first_full := next(full, None)) is not None:
                     yield 'contiguous_grid_refill', first_full, ('contiguous_grid_refill', instant(first_full['start']))
@@ -3368,7 +3385,6 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                 prioritized_partial_keys = set()
                 if first_partial is not None:
                     tried_matching_stock = True
-                    floor = matching_floor('reserve_only')
                     first_key = ('partial_overnight_refill', instant(first_partial['start']),
                                  instant(first_partial['end']))
                     if floor is not None:
@@ -3379,12 +3395,14 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                             prioritized_partial_keys.add(key)
                             yield 'partial_overnight_refill', block, (*key, floor)
                         partial = iter(remaining_partial)
-                if recipe is None and initial > reserve + .005 and not bounded_pending:
-                    terminal_floor = matching_floor('reserve_only') or reserve
+                if compare_topup:
+                    terminal_floor = floor or reserve
                     for block, prefill_floor in self._joint_overnight_grid_refills(plan, terminal_floor):
                         yield 'partial_overnight_refill', block, (
                             'partial_overnight_refill', instant(block['start']), instant(block['end']),
                             terminal_floor, prefill_floor)
+                    if terminal_floor < initial - .005:
+                        yield from measured_topup(terminal_floor)
                 if first_partial is not None:
                     yield 'partial_overnight_refill', first_partial, first_key
                 while True:
@@ -3625,7 +3643,7 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                 start, end = max(instant(now), value[0]), value[1]
                 amount = (end - start).total_seconds() / 3600 * plan['max_charge_kw']
                 purchased = self._contiguous_grid_extension(plan['slots'], start, amount, plan['max_charge_kw'])
-                if not purchased or amount >= capacity - initial - .005:
+                if not purchased or amount > capacity - initial + 1e-9:
                     return None
                 solar = []
                 if bounded_active:
@@ -3679,7 +3697,7 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                 amount = capacity - stock.end
                 if bounded_fill:
                     amount = float(value['charge_kwh'])
-                    if stock.end + amount >= capacity - .005:
+                    if stock.end + amount > capacity + 1e-9:
                         return None
                 if amount / plan['max_charge_kw'] < .5:
                     return None
@@ -6070,7 +6088,9 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
             slot = slots[slot_index]
             slot_start = slot["start"]
             slot_end = slot["end"]
-            if (simulated_fill_seen and not simulated_charge_incomplete
+            # Reaching 100% in a reserve-bound purchase does not turn the
+            # protected opening balance into part of the new trading cycle.
+            if (simulated_fill_seen and not bounded_grid_fill and not simulated_charge_incomplete
                     and not getattr(self, "_battery_require_profitable_cycle", False)):
                 # Rebind only simulated new stock; never advance the live cycle.
                 successor = copy(self)

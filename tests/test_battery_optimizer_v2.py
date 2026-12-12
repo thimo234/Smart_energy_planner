@@ -688,6 +688,58 @@ class OptimizerIntegrationTest(unittest.TestCase):
                                          for w in result.planned_battery_mode_windows))
                 self.assertFalse(result.planned_grid_charge_windows)
 
+    def test_overnight_refill_compares_full_headroom_with_cheapest_short_block(self):
+        now = datetime.fromisoformat('2026-12-12T20:00:00+01:00')
+
+        def series(step, values, field):
+            return [dict(start=(now + i * step).isoformat(), end=(now + (i + 1) * step).isoformat(),
+                         price_known=True, **{field: value}) for i, value in enumerate(values)]
+
+        for tail, expected in ((.27, 3.4), (.39, 1.875)):
+            with self.subTest(tail=tail):
+                tariffs = [.40] * 112
+                tariffs[33:39] = [.25] * 3 + [tail] * 3
+                data = dict(
+                    upcoming_energy_price_windows=series(timedelta(minutes=15), tariffs, 'price'),
+                    upcoming_export_price_windows=series(timedelta(minutes=15), [0.] * 112, 'price'),
+                    estimated_hourly_home_demand=series(timedelta(hours=1),
+                        [0.] * 21 + [1.5] * 3 + [0.] * 4, 'estimated_kwh'),
+                    estimated_hourly_solar_forecast=[],
+                )
+                instance = coordinator()
+                instance._charge_session_started = False
+                instance._discharge_session_started = True
+                instance._battery_cycle_discharge_floor_kwh = 6.
+                scores = {}
+
+                def capture(**kwargs):
+                    score = evaluate_battery_plan(**kwargs)
+                    if score and kwargs.get('bounded_grid_fill') and score.spent_grid_kwh:
+                        key = round(score.spent_grid_kwh, 3), kwargs.get('solar_factor', 1.)
+                        scores.setdefault(key, score)
+                    return score
+
+                with patch.dict(optimize_battery_plan.__globals__, evaluate_battery_plan=capture):
+                    _, slots, result = replay_full_plan(timestamp=now.isoformat(), fixture_data=data,
+                        soc=66., reserve=60., max_charge=2.5, profit=.02, isolated_cycles=True,
+                        snapshot_exports=True, instance=instance)
+                commands = [w for w in result.planned_battery_mode_windows
+                            if w['mode'] != 'accu_uit' and not w.get('standby')]
+                self.assertEqual(commands[0]['mode'], 'laden_van_net')
+                self.assertEqual(commands[-1]['mode'], 'ontladen')
+                grid, = result.planned_grid_charge_windows
+                self.assertAlmostEqual(grid['charge_kwh'], expected)
+                trace = energy_trace(now, slots, commands, initial=6.6, max_charge=2.5)
+                self.assertAlmostEqual(max(kwh for _, kwh, _ in trace), 6.6 + expected, places=4)
+                self.assertGreaterEqual(min(kwh for _, kwh, _ in trace), 5.995)
+                for factor in (1., .75):
+                    chosen = scores[expected, factor]
+                    self.assertAlmostEqual(chosen.unspent_grid_kwh, 0.)
+                    if expected > 1.875:
+                        short = scores[1.875, factor]
+                        self.assertAlmostEqual(chosen.end, short.end)
+                        self.assertLess(chosen.cost, short.cost)
+
     def test_joint_overnight_search_can_refill_above_ninety_percent(self):
         now = datetime.fromisoformat('2026-12-02T20:00:00+01:00')
 
