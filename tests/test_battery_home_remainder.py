@@ -259,6 +259,80 @@ class HomeRemainderTest(unittest.TestCase):
 
         return refresh
 
+    def guarded_refill(self):
+        refresh = self.future_refill()
+        self.h.c._battery_margin_state.update(unproven_home=True, unattributed_lots=[1])
+        return refresh
+
+    def test_guarded_refill_only_spends_new_purchase_across_refreshes(self):
+        refresh = self.guarded_refill()
+        c = self.h.c
+        plan = refresh(0)
+        self.assertEqual([w[0] for w in plan], ['laden_van_net', 'ontladen'])
+        self.assertEqual(c._published_battery_recipe[3], 4.1)
+        self.assertEqual(refresh(60), plan)
+        self.assertEqual(refresh(90, soc=73.5)[-1:], plan[-1:])
+        self.assertEqual(refresh(120, soc=86.), plan[-1:])
+        self.assertEqual(refresh(270), [])
+        self.assertTrue(c._battery_margin_state['unproven_home'])
+        self.assertAlmostEqual(c._battery_margin_state['lots'][0][0], .1)
+        self.assertEqual(c._battery_margin_state['unattributed_lots'], [0])
+
+    def check_guarded_high_tariff(self, *, replan):
+        refresh = self.guarded_refill()
+        c = self.h.c
+        c._battery_margin_state.update(energy=4.8, reserve=4., lots=[[.8, .40]], unattributed_lots=[0])
+        expected = [
+            ('laden_van_net', '2026-12-12T17:00:00+01:00', '2026-12-12T18:00:00+01:00'),
+            ('ontladen', '2026-12-12T18:00:00+01:00', '2026-12-12T20:30:00+01:00'),
+        ]
+        if replan:
+            self.assertEqual(refresh(0, sale=.35, soc=68.), expected)
+        self.assertEqual(refresh(5 if replan else 0, sale=.45, soc=68.), expected)
+        self.assertNotIn('published_plan_not_revalidated', c.data.battery_plan_rejection_reasons)
+        self.assertAlmostEqual(c._published_battery_recipe[3], 4.8)
+        self.assertTrue(c._battery_margin_state['unproven_home'])
+        self.assertEqual(c._battery_margin_state['unattributed_lots'], [0])
+
+    def test_guarded_refill_survives_home_tariff_rise(self):
+        self.check_guarded_high_tariff(replan=True)
+
+    def test_guarded_refill_at_high_home_tariff_from_scratch(self):
+        self.check_guarded_high_tariff(replan=False)
+
+    def test_guarded_high_tariff_waits_without_purchase(self):
+        refresh = self.guarded_refill()
+        c = self.h.c
+        c._battery_margin_state.update(energy=4.8, reserve=4., lots=[[.8, .40]], unattributed_lots=[0])
+        self.assertEqual(refresh(120, sale=.45, soc=68.), [])
+        self.assertNotIn('publication_mismatch', c.data.battery_plan_rejection_reasons)
+        self.assertEqual(c._battery_margin_state['lots'], [[.8, .40]])
+        self.assertTrue(c._battery_margin_state['unproven_home'])
+        self.assertEqual(c._battery_margin_state['unattributed_lots'], [0])
+
+    def test_guarded_active_purchase_survives_one_candidate_budget(self):
+        from itertools import islice
+        from unittest.mock import patch
+
+        refresh = self.guarded_refill()
+        charge, discharge = refresh(0)
+        refresh(60)
+        context = self.h.c._select_battery_plan.__globals__
+        optimize = context['optimize_battery_plan']
+        with patch.dict(context, optimize_battery_plan=lambda **kw: optimize(
+                **dict(kw, candidates=islice(kw['candidates'], 1), clock=lambda: 0.))):
+            active = refresh(90, soc=73.5)
+        self.assertEqual(active, [(charge[0], '2026-12-12T17:30:00+01:00', charge[2]), discharge])
+        self.assertNotIn('published_plan_not_revalidated', self.h.c.data.battery_plan_rejection_reasons)
+
+    def test_guarded_refill_rejects_lost_purchase_and_insufficient_margin(self):
+        refresh = self.guarded_refill()
+        self.assertEqual(refresh(0, sale=.339), [])
+        self.assertTrue(refresh(60))
+        self.h.c._battery_margin_state['actions'] = []
+        self.assertEqual(refresh(120, soc=86.), [])
+        self.assertTrue(self.h.c._battery_margin_state['unproven_home'])
+
     def test_future_refill_revalidates_unchanged_through_start(self):
         refresh = self.future_refill()
         expected = refresh(0)

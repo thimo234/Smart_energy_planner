@@ -195,6 +195,29 @@ class OptimizerScoreTest(unittest.TestCase):
         self.assertAlmostEqual(score.unspent_grid_kwh, 1.)
         self.assertAlmostEqual(score.spent_grid_kwh, 1.)
 
+    def test_overnight_purchase_can_only_exclude_protected_opening_stock(self):
+        self.slots[0].update(solar_kwh=0., net_solar_kwh=-1., import_price=.30)
+        grid = self.window(0, 'laden_van_net')
+        grid['end'] = (self.now + timedelta(minutes=30)).isoformat()
+        discharge = self.window(1, 'ontladen')
+        baseline, refill = ('reserve_only', None), ('partial_overnight_refill', None)
+        # Of 4.8 kWh at opening, 4 kWh is physical reserve. Only a higher
+        # enforced floor can set aside the other 0.8 for the no-buy plan.
+        for floor, demand, tariff, expected in (
+                (4.8, 1.25, .42, refill), (4., 1.25, .42, baseline),
+                (4.8, 1.25, .319, baseline), (4.8, .75, .65, refill),
+                (4.8, .74, .65, baseline),
+                (4.8, 0., .65, baseline), (4.8, 1.30, .42, baseline)):
+            with self.subTest(floor=floor, demand=demand, tariff=tariff):
+                self.slots[1].update(import_price=tariff, demand_kwh=demand, net_solar_kwh=-demand)
+                winner, _ = optimize_battery_plan(candidates=[baseline, refill],
+                    simulate={baseline: [], refill: [grid, discharge]}.__getitem__, clock=lambda: 0.,
+                    settings=dict(slots=self.slots, now=self.now, initial=4.8, capacity=8.,
+                        max_charge=2.5, max_discharge=3., minimum_profit=.02, discharge_floor=4.,
+                        fallback_reserve=4., physical_reserve=4.),
+                    candidate_settings=lambda variant: {'fallback_reserve': floor} if variant == refill else {})
+                self.assertEqual(winner, expected)
+
     def test_mixed_discharge_keeps_separate_export_margin(self):
         windows = [self.window(0, 'laden_van_net'), self.window(1, 'ontladen_naar_net')]
         self.slots[0].update(solar_kwh=0., net_solar_kwh=-1., import_price=.20)
@@ -910,8 +933,12 @@ class OptimizerIntegrationTest(unittest.TestCase):
             chosen = outlooks[charge['start'], charge['end'], scenario]
             self.assertAlmostEqual(chosen.end, cheap.end)
             self.assertLess(chosen.cost, cheap.cost)
-            self.assertAlmostEqual(chosen.spent_grid_kwh, 1.9)
-            self.assertAlmostEqual(chosen.unspent_grid_kwh, .1)
+            # The no-buy plan leaves 4.1 kWh, including 0.1 above reserve.
+            # None of that protected balance can also count as home use.
+            self.assertAlmostEqual(chosen.retained_initial_kwh, 4.1)
+            self.assertAlmostEqual(chosen.end, chosen.retained_initial_kwh)
+            self.assertAlmostEqual(chosen.spent_grid_kwh, charge['charge_kwh'])
+            self.assertAlmostEqual(chosen.unspent_grid_kwh, 0.)
         trace = energy_trace(now, slots, windows, initial=8.6, max_charge=2.5)
         self.assertGreaterEqual(min(energy for _, energy, _ in trace), 5.995)
         self.assertLessEqual(max(energy for _, energy, _ in trace), 10.005)

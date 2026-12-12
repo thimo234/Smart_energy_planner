@@ -652,7 +652,7 @@ def evaluate_battery_plan(slots, windows, *, now, initial, capacity, max_charge,
                           committed_grid_fill=False, bounded_grid_fill=False, on_reject=None,
                           fixed_history=None, require_known_export=False, physical_reserve=None, partial_solar=False,
                           acquired_pv=None, released_home_kwh=0., soc_uncertainty=0.,
-                          on_home_limit=None):
+                          on_home_limit=None, protect_opening_stock=True):
     """Replay published commands using import and export rates separately.
 
     Baseline and candidates have identical idle-grid costs, so only battery
@@ -695,7 +695,11 @@ def evaluate_battery_plan(slots, windows, *, now, initial, capacity, max_charge,
     # Reserve stock is not an outlet for new purchases. Only the initially
     # dispatchable stock competes with new energy for scheduled demand. Retained
     # initial stock is decremented if commands actually discharge below it.
-    retained_initial = min(initial, max(0., held_floor)) if check_margin else 0.
+    # A bounded refill can hold more than the physical reserve to match the
+    # no-buy plan. That opening stock cannot serve demand under this floor.
+    # Only the physical reserve (held_floor) can exempt new grid purchases.
+    opening_floor = reserve if protect_opening_stock else held_floor
+    retained_initial = min(initial, max(0., opening_floor)) if check_margin else 0.
     inventory = deque([(initial - retained_initial, None)]) if check_margin else deque()
     batches = []
     # For a partial PV trial prove that the *commands* sell the new lot after

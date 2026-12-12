@@ -2337,6 +2337,9 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
         bounded_grid_fill = (selected is not None
                              and selected[4][0] in ('partial_overnight_refill', 'bounded_grid_continuation', 'measured_home'))
         refill_floor = _refill_floor(selected[4]) if bounded_grid_fill else None
+        # Replay the same protected wait if no purchase won.
+        guarded_wait = (selected is not None and selected[4][0] == 'reserve_only'
+                        and (draft_state.get('_battery_margin_state') or {}).get('unproven_home', False))
         if bounded_grid_fill:
             active_no_charge_reserve_kwh = no_charge_reserve_kwh
         battery_reserved_energy_kwh = min(battery_energy_available_kwh, active_no_charge_reserve_kwh)
@@ -2375,8 +2378,8 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                 max_charge_kw=max_charge,
                 max_discharge_kw=max_discharge,
                 grid_prefill=selected[3],
-                bounded_grid_fill=bounded_grid_fill,
-                bounded_discharge_floor=refill_floor,
+                bounded_grid_fill=bounded_grid_fill or guarded_wait,
+                bounded_discharge_floor=battery_energy_available_kwh if guarded_wait else refill_floor,
                 prefill_discharge_floor=selected[4][4] if bounded_grid_fill and len(selected[4]) == 5 else None,
             )
             if selected[4][0] == 'active_home_replay':
@@ -3142,8 +3145,17 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
         def recipe_of(variant):
             return variant[2] if len(variant) == 3 else (variant[0],)
 
+        def dispatch_recipe(variant):
+            # Both the optimizer's replay and the normal search construct a
+            # stop-buying baseline. Its measured discharge belongs to the
+            # existing refill, but it is not itself a new purchase candidate.
+            if (variant[0] == 'finish_partial_grid_fill' and (bounded_active or bounded_done)
+                    and _refill_floor(fixed_recipe) is not None):
+                return fixed_recipe
+            return recipe_of(variant)
+
         def adjusted_floor(variant):
-            return _refill_floor(recipe_of(variant))
+            return _refill_floor(dispatch_recipe(variant))
 
         solar_fallback = ('grid', frozenset(), ('grid', 'without_grid')) if target and night else None
         # The night top-up already has a separately validated solar fallback.
@@ -3536,12 +3548,22 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
 
         def simulate(variant):
             windows = simulate_commands(variant)
-            if unproven_home and windows:
-                # A new measured suffix may stand on its own. Never replace a
-                # failed proof with a generic FIFO sale on a later refresh.
-                kind = fixed_recipe[0] if variant is fixed_variant else variant[0]
-                if kind != 'measured_home' and any(battery_direction(w['mode']) == 'discharge' for w in windows):
-                    return None
+            if unproven_home and windows and any(battery_direction(w['mode']) == 'discharge' for w in windows):
+                # Never replace lost proof with a FIFO sale. A bounded household
+                # purchase can still stand alone if it protects the entire opening
+                # balance, or if the increase above its floor is already metered.
+                recipe = dispatch_recipe(variant)
+                if recipe[0] != 'measured_home':
+                    floor = adjusted_floor(variant)
+                    if (len(recipe) != 4 or floor is None or not reserve < floor <= initial + 1e-9
+                            or getattr(self, '_battery_require_profitable_cycle', False)
+                            or any(w['mode'] not in ('accu_uit', 'laden_van_net', 'ontladen') for w in windows)):
+                        return None
+                    stock = observed_stock(getattr(self, '_battery_margin_state', None), now,
+                        initial, reserve, plan['battery_min_profit'])
+                    costs = stock.refill_costs(floor)
+                    if costs is None or (not costs and not any(w['mode'] == 'laden_van_net' for w in windows)):
+                        return None
             return windows
 
         def simulate_commands(variant):
@@ -3564,9 +3586,7 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
             if kind == 'finish_partial_grid_fill':
                 # The no-more-purchases comparison can sell the measured
                 # portion of this same refill, not the protected opening stock.
-                if (bounded_active or bounded_done) and adjusted_floor(fixed_variant) is not None:
-                    bounded_floor = adjusted_floor(fixed_variant)
-                    bounded_fill = True
+                bounded_fill = bounded_floor is not None
                 # Releasing direction is not completion at full SOC and must
                 # not inherit a previous refill's permission to use reserve.
                 trial._charge_session_started = False
@@ -3592,6 +3612,10 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                 trial._battery_cycle_discharge_floor_kwh = plan['no_charge_reserve_kwh']
             elif kind in ('reserve_only', 'active_home_replay', 'measured_home'):
                 solar, purchased = [], []
+                if kind == 'reserve_only' and unproven_home:
+                    # Compare against waiting, not a sale of unproven stock,
+                    # for both the matching floor and the savings replays.
+                    bounded_fill, bounded_floor = True, initial
                 if getattr(trial, '_battery_cycle_discharge_floor_kwh', None) != 0.0:
                     trial._battery_cycle_discharge_floor_kwh = plan['no_charge_reserve_kwh']
             elif kind in ('contiguous_grid_refill', 'partial_overnight_refill'):
@@ -3900,6 +3924,10 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                               max_charge=plan['max_charge_kw'], max_discharge=plan['max_discharge_kw'],
                               allow_export=self._cycle_export_enabled, fallback_reserve=plan['no_charge_reserve_kwh'],
                               committed_full=committed_full, acquired_pv=acquired_pv, minimum_profit=plan['battery_min_profit'],
+                              # A running discharge without a known positive floor
+                              # cannot promise to retain the old surplus.
+                              protect_opening_stock=(not getattr(self, '_discharge_session_started', False)
+                                  or (getattr(self, '_battery_cycle_discharge_floor_kwh', None) or 0.) > 0.),
                               soc_uncertainty=(getattr(self, '_window_receipts', None) or {}).get('half_step', 0.),
                               released_home_kwh=self._released_window_kwh(now) if not continuing
                               and not getattr(self, '_battery_require_profitable_cycle', False)
@@ -3965,10 +3993,8 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                          '_discharge_session_started', '_battery_charge_source', '_grid_fill_end'):
                 if hasattr(admitted, attr):
                     setattr(self, attr, getattr(admitted, attr))
-            recipe = ('active_home_replay', active_home_end) if selected[0] == 'active_home_replay' else recipe_of(selected)
-            if (selected[0] == 'finish_partial_grid_fill' and (bounded_active or bounded_done)
-                    and adjusted_floor(fixed_variant) is not None):
-                recipe = fixed_recipe
+            recipe = (('active_home_replay', active_home_end) if selected[0] == 'active_home_replay'
+                      else dispatch_recipe(selected))
             if id(selected) in solar_proofs:
                 recipe = certified_recipe(selected, executable)
             return (solar, purchased, executable, grid_prefill, recipe), (

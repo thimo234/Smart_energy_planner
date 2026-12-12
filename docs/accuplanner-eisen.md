@@ -76,9 +76,13 @@
   tussen goedgekeurde laadblokken bevat de kosten van reserveaanvulling wel.
   De planner toetst ook een laadduur op basis
   van de verwachte voorraad ná de uitvoerbare ontlading vóór het laadblok.
-  Die voorraad mag boven de reserve liggen en telt eerst mee in de toets op
-  rendabel gebruik en de maximale ongebruikte rest. Dit geldt ook voor
-  bijladen zonder voorafgaande ontlading. De planner toetst daarnaast
+  Van die voorraad telt alleen het vrij beschikbare deel eerst mee bij de
+  toets op rendabel gebruik en de maximale ongebruikte rest. Voorraad die
+  de planner boven de fysieke reserve moet laten staan om de eindvoorraad
+  van het plan zonder netinkoop te behouden, dekt niet óók de vraag voor
+  de nieuwe lading. Alleen het aanvullen van de fysieke reserve mag buiten
+  de winsttoets blijven. Dit geldt ook zonder voorafgaande ontlading.
+  De planner toetst daarnaast
   combinaties van verschillende niveaus van avondontlading en nachtinkoop.
   Die voorstellen hebben geen aparte grens op 90%: de gewone maximale
   acculading, reserve en winsttoets blijven gelden.
