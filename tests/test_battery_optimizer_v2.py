@@ -860,6 +860,148 @@ class OptimizerIntegrationTest(unittest.TestCase):
                 self.assertTrue(followup.planned_grid_charge_windows)
                 self.assertTrue(any(w['mode'] == 'ontladen' for w in followup.planned_battery_mode_windows))
 
+    def test_measured_refill_preserves_split_closing_stock(self):
+        from custom_components.smart_energy_planner.battery_margin import observed_stock
+        now = datetime.fromisoformat('2026-12-13T17:00:00+01:00')
+        actions = []
+        state = dict(at=now.isoformat(), energy=7.1, reserve=4., lots=[[.6, .4], [2.3, .266], [.1, .4], [.1, .4]],
+                     credit=0., actions=actions, provenance_version=1, unattributed_lots=[0, 2, 3])
+        stock = observed_stock(state, now, 7.1, 4., .02)
+        self.assertEqual(stock.refill_costs(4.8, .2), [.266])
+        self.assertIsNone(stock.refill_costs(4.8, .15))
+        for i in range(2):
+            actions.append(dict(mode='ontladen', power=1.15, sale_price=.37, refill_floor=4.8,
+                                closing_kwh=.2, start=(now + timedelta(hours=i)).isoformat(),
+                                end=(now + timedelta(hours=i+1)).isoformat()))
+        stock = observed_stock(state, now + timedelta(hours=2), 4.8, 4., .02)
+        self.assertEqual(stock.lots, [[.6, .4], [.1, .4], [.1, .4]])
+        self.assertEqual(stock.unattributed, [True, True, True])
+        self.assertAlmostEqual(stock.credit, 2.3 * (.37 - .266 - .02))
+
+    def test_measured_evening_discharge_creates_overnight_headroom(self):
+        now = datetime.fromisoformat('2026-12-13T14:00:00+01:00')
+
+        def rows(values, step, field):
+            return [dict(start=(now + i * step).isoformat(), end=(now + (i + 1) * step).isoformat(),
+                         price_known=True, **{field: value}) for i, value in enumerate(values)]
+
+        prices = [.30] * 34
+        prices[3:7], prices[14:16], prices[19:23] = [.379] * 4, [.25] * 2, [.434] * 4
+        demand = [0.] * 34
+        demand[3:7] = demand[19:23] = [1.] * 4
+        data = dict(
+            upcoming_energy_price_windows=rows([v for p in prices for v in [p] * 4], timedelta(minutes=15), 'price'),
+            upcoming_export_price_windows=rows([0.] * 136, timedelta(minutes=15), 'price'),
+            estimated_hourly_solar_forecast=[],
+            estimated_hourly_home_demand=rows(demand, timedelta(hours=1), 'estimated_kwh'))
+        for lots, unknown, minimum in (([[.6, .40], [2.3, .266], [.1, .40]], [0, 2], 6.7),
+                                       ([[.6, .40], [2.3, .266], [.1, .40]], [], 6.7),
+                                       ([[.6, .40], [2.3, .266], [.05, .40], [.05, .40]], [0, 2, 3], 6.7),
+                                       ([[3., .266]], [], 6.0),
+                                       ([[.6, .40], [2.3, .266], [.05, .40], [.05, .40]], [0, 2, 3], None)):
+            with self.subTest(minimum=minimum, unknown=unknown):
+                # Start mid-slot with less demand than measured stock. The
+                # effective refill ends before the nominal proposal. A refresh
+                # with unchanged, rounded SOC must not drop the entire pair.
+                start = now
+                if minimum is None:
+                    start += timedelta(hours=3, minutes=32)
+                    demand[3:7] = [1., .4, .67, .57]
+                    data['estimated_hourly_home_demand'] = rows(demand, timedelta(hours=1), 'estimated_kwh')
+                instance = coordinator()
+                instance._charge_session_started = False
+                instance._discharge_session_started = True
+                instance._battery_cycle_state_restored_recent = True
+                instance._battery_grid_charge_price = .357
+                instance._battery_margin_state = dict(at=start.isoformat(), energy=7., reserve=4.,
+                    credit=-.01428, lots=lots, actions=[], pending_actions=[], provenance_version=1,
+                    unattributed_lots=unknown)
+                instance._start_background_battery_search = Mock()
+
+                def refresh(at):
+                    _, slots, result = replay_full_plan(timestamp=at.isoformat(), fixture_data=data,
+                        soc=90., reserve=60., max_charge=2.5, profit=.02, isolated_cycles=True,
+                        snapshot_exports=True, instance=instance, optimizer_v2=True, live_battery_replan=True)
+                    instance.data = result
+                    return slots, result
+
+                for at in (start, start + timedelta(minutes=1)):
+                    slots, result = refresh(at)
+                    commands = [w for w in result.planned_battery_mode_windows if not w.get('standby')]
+                    self.assertEqual([w['mode'] for w in commands if w['mode'] != 'accu_uit'],
+                                     ['ontladen', 'laden_van_net'])
+                    trace = energy_trace(at, slots, commands, initial=9., max_charge=2.5)
+                    low = min(e for _, e, _ in trace)
+                    if minimum is None:
+                        self.assertTrue(6.88 < low < 6.92)
+                    else:
+                        self.assertAlmostEqual(low, minimum, places=2)
+                    self.assertGreater(trace[-1][1], 9.9)
+                    self.assertLessEqual(trace[-1][1], 10.005)
+                    self.assertTrue(any(w['mode'] == 'ontladen' and datetime.fromisoformat(w['start']).date() > now.date()
+                                        for w in result.estimated_battery_mode_windows))
+                    outlook = result.estimated_battery_mode_windows
+                    self.assertTrue(all(datetime.fromisoformat(x['end']) <= datetime.fromisoformat(y['start'])
+                                        for x, y in zip(outlook, outlook[1:])))
+                    forecast = energy_trace(at, slots, commands + outlook, initial=9., max_charge=2.5)
+                    if minimum is not None:
+                        self.assertAlmostEqual(min(e for _, e, _ in forecast), minimum, places=2)
+                    else:
+                        self.assertGreaterEqual(min(e for _, e, _ in forecast), 6.695)
+
+                worker, args = instance._start_background_battery_search.call_args.args
+                selected, _ = worker._select_battery_plan(**args, diagnostics=set(), background_search=True,
+                                                          stop_requested=lambda: False)
+                modes = [w['mode'] for w in selected[2] if not w.get('standby') and w['mode'] != 'accu_uit']
+                self.assertEqual(modes[:2], ['ontladen', 'laden_van_net'])
+
+    def test_retained_measured_refill_uses_current_profitable_outlook(self):
+        now = datetime.fromisoformat('2026-12-13T14:00:00+01:00')
+
+        def rows(values, step, field):
+            return [dict(start=(now + i * step).isoformat(), end=(now + (i + 1) * step).isoformat(),
+                         price_known=True, **{field: value}) for i, value in enumerate(values)]
+
+        prices = [.30] * 34
+        prices[3:7], prices[14:16], prices[19:23] = [.379] * 4, [.25] * 2, [.434] * 3 + [.34]
+        demand = [0.] * 34
+        demand[3:7] = demand[19:23] = [1.] * 4
+        instance = coordinator()
+        instance._charge_session_started = False
+        instance._discharge_session_started = True
+        instance._battery_cycle_state_restored_recent = True
+        instance._battery_grid_charge_price = .357
+        instance._battery_margin_state = dict(at=now.isoformat(), energy=7., reserve=4.,
+            credit=-.01428, lots=[[.6, .40], [2.3, .266], [.1, .40]], actions=[], pending_actions=[],
+            provenance_version=1, unattributed_lots=[0, 2])
+        instance._start_background_battery_search = Mock()
+        # Only the last refresh drops below the refill price plus the required margin.
+        for minute, price, end, energy in ((0, .34, '12:18', 6.7), (1, .34, '12:18', 6.7), (2, .26, '12:00', 7.0)):
+            with self.subTest(minute=minute):
+                at = now + timedelta(minutes=minute)
+                prices[22] = price
+                data = dict(
+                    upcoming_energy_price_windows=rows([p for p in prices for _ in range(4)], timedelta(minutes=15), 'price'),
+                    upcoming_export_price_windows=rows([0.] * 136, timedelta(minutes=15), 'price'),
+                    estimated_hourly_solar_forecast=[],
+                    estimated_hourly_home_demand=rows(demand, timedelta(hours=1), 'estimated_kwh'))
+                _, slots, result = replay_full_plan(timestamp=at.isoformat(), fixture_data=data,
+                    soc=90., reserve=60., max_charge=2.5, profit=.02, isolated_cycles=True,
+                    snapshot_exports=True, instance=instance, optimizer_v2=True, live_battery_replan=True)
+                instance.data = result
+                commands = result.planned_battery_mode_windows
+                active = [(w['mode'], w['start'], w['end']) for w in commands if w['mode'] != 'accu_uit']
+                if minute == 0:
+                    original = active
+                else:
+                    self.assertEqual(result.battery_planner_engine_reason, 'plan_retained')
+                    self.assertEqual(active, original)
+                outlook = result.estimated_battery_mode_windows
+                self.assertEqual([(w['start'], w['end']) for w in outlook if w['mode'] == 'ontladen'],
+                                 [('2026-12-14T09:00:00+01:00', f'2026-12-14T{end}:00+01:00')])
+                forecast = energy_trace(at, slots, commands + outlook, initial=9., max_charge=2.5)
+                self.assertAlmostEqual(forecast[-1][1], energy, places=2)
+
     def test_joint_overnight_search_can_refill_above_ninety_percent(self):
         now = datetime.fromisoformat('2026-12-02T20:00:00+01:00')
 

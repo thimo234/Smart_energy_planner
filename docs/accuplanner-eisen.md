@@ -84,6 +84,12 @@
   In beide gevallen moet het daaropvolgende prijs- en verbruiksprofiel
   de inkoop volgens de toepasselijke winst- en voorraadregels rechtvaardigen.
   De volgende ontlaadfase blijft een vooruitblik tot de nieuwe cyclus begint.
+- Vergelijk wachten met vandaag ontladen, 's nachts bijladen en morgen
+  opnieuw ontladen. Bereken de laadruimte na de uitvoerbare ontlading.
+  Een duurdere partij die pas morgen rendabel is mag blijven staan terwijl
+  een aantoonbaar gemeten, rendabele partij vandaag het huis voedt. Toets
+  ook kortere laadblokken als de volledige navulling niet past. De ingestelde
+  reserve (bijvoorbeeld 60%) is een ondergrens, geen verplicht doel.
 - Zonder gevonden uitvoerbare, rendabele volledige herlading blijft de ingestelde
   ontlaadreserve (60% in de huidige configuratie) gelden. Een aaneengesloten
   netlaadblok mag dan gedeeltelijk bijladen, ook als de gemeten SOC

@@ -86,6 +86,23 @@ class MarginStock:
             self.lots.append([amount-held, cost])
             self.unattributed.append(unattributed)
 
+    def _closing_count(self, closing):
+        """Match whole equal-price trailing lots without merging their provenance."""
+        if type(closing) not in (int, float) or not isfinite(closing) or closing < 0:
+            return None
+        if not closing:
+            return 0
+        total = 0.
+        for count, (quantity, price) in enumerate(reversed(self.lots), 1):
+            if price != self.lots[-1][1]:
+                break
+            total += quantity
+            if abs(total - closing) <= 1e-9:
+                return count
+            if total > closing:
+                break
+        return None
+
     def home_refill_floors(self, closing=0.):
         """Protect whole older lots; try the largest measured purchase first.
 
@@ -95,7 +112,10 @@ class MarginStock:
         floor = self.energy
         peak = None
         floors = []
-        for i in reversed(range(len(self.lots) - bool(closing))):
+        count = self._closing_count(closing)
+        if count is None:
+            return iter(())
+        for i in reversed(range(len(self.lots) - count)):
             quantity, cost = self.lots[i]
             unknown = self.unattributed[i] or cost is None
             if peak is not None and (unknown or cost > peak):
@@ -119,12 +139,10 @@ class MarginStock:
             return None
         if abs(sum(q for q, _ in self.lots) - (self.energy - self.reserve)) > 1e-6:
             return None
-        end = len(self.lots)
-        if closing:
-            if (not self.lots or type(closing) not in (int, float) or not isfinite(closing)
-                    or closing <= 0 or abs(self.lots[-1][0] - closing) > 1e-9):
-                return None
-            end -= 1
+        count = self._closing_count(closing)
+        if count is None:
+            return None
+        end = len(self.lots) - count
         offset = self.reserve + closing
         for index in range(end + 1):
             if abs(offset - floor) < 1e-9:
@@ -196,11 +214,12 @@ class MarginStock:
         # FIFO within the refill. If the measured draw exceeds it, account
         # for the excess against old stock rather than hiding a real loss.
         costs = self.refill_costs(refill_floor, closing) if refill_floor is not None else None
-        end = len(self.lots) - bool(closing)
+        count = (self._closing_count(closing) or 0) if costs else 0
+        end = len(self.lots) - count
         index = end - len(costs) if costs else 0
         remaining = amount
         while remaining > 1e-9 and self.lots:
-            if index >= len(self.lots) - bool(closing):
+            if index >= len(self.lots) - count:
                 index = 0
             quantity, cost = self.lots[index]
             used = min(quantity, remaining)
@@ -283,8 +302,8 @@ def observed_stock(previous, now, energy, reserve, minimum):
                     and isinstance(closing, (int, float)) and (floor, closing) not in protected):
                 costs = stock.refill_costs(floor, closing)
                 if costs:
-                    end = len(stock.lots) - bool(closing)
-                    protected[floor, closing] = stock.lots[:end-len(costs)] + stock.lots[end:]
+                    end = len(stock.lots) - (stock._closing_count(closing) or 0)
+                    protected[floor, closing] = (stock.lots[:end-len(costs)], stock.lots[end:])
 
     def remaining_bounds(floor, closing):
         if not isinstance(floor, (int, float)) or not isinstance(closing, (int, float)):
@@ -292,7 +311,9 @@ def observed_stock(previous, now, energy, reserve, minimum):
         lots = protected.get((floor, closing))
         if lots is None:
             return floor, closing
-        return previous['reserve'] + sum(q for q, _ in lots), lots[-1][0] if closing else 0.
+        prefix, tail = lots
+        trailing = sum(q for q, _ in tail)
+        return previous['reserve'] + sum(q for q, _ in prefix) + trailing, trailing
 
     for action, hours in elapsed:
         if action['mode'].startswith('laden'):
