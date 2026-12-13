@@ -699,6 +699,31 @@ class ExactPublishedSuffixTest(unittest.TestCase):
         self.assertIsNone(evaluate_battery_plan(slots, [window], released_home_kwh=3.99, **settings))
         self.assertIsNotNone(evaluate_battery_plan(slots, [window], released_home_kwh=4., **settings))
 
+    def test_measured_home_before_refill_does_not_subsidize_new_energy(self):
+        fixture = PlanContinuityTest()
+        fixture.setUp()
+        slots = fixture.slots
+        slots[0].update(demand_kwh=2., net_solar_kwh=-2., import_price=.18)
+        windows = [dict(fixture.plans[fixture.old][0], mode='ontladen'), *fixture.plans[fixture.new]]
+        settings = dict(now=slots[0]['start'], initial=3., capacity=3., max_charge=2.,
+                        max_discharge=2., minimum_profit=.02, fallback_reserve=1.,
+                        fixed_history=dict(basis=.20), released_home_kwh=2.)
+        self.assertIsNotNone(evaluate_battery_plan(slots, windows, **settings))
+        for price in (.01, .10):
+            with self.subTest(price=price):
+                slots[0]['import_price'] = price
+                self.assertIsNone(evaluate_battery_plan(slots, windows, **settings))
+        slots[0]['import_price'] = .18
+        slots[2]['import_price'] = .11  # Only one cent on the new purchase.
+        self.assertIsNone(evaluate_battery_plan(slots, windows, **settings))
+        settings['fixed_history'] = None
+        self.assertIsNone(evaluate_battery_plan(slots, windows, **settings))
+
+        # Even an unused balance cannot waive the price check after a refill.
+        settings.update(initial=5., capacity=5., released_home_kwh=4., fixed_history=dict(basis=.20))
+        slots[2]['import_price'] = .18
+        self.assertIsNone(evaluate_battery_plan(slots, windows, **settings))
+
     def test_measured_pv_outlet_cannot_waive_a_new_purchase_or_export(self):
         fixture = PlanContinuityTest()
         fixture.setUp()

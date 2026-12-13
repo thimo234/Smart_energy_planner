@@ -6097,9 +6097,13 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
         home_only_replan = discharge_only and cycle_floor >= no_charge_reserve_kwh - 1e-9
         old_window_kwh = min(self._released_window_kwh(now) if measured_start else 0.,
                              max(0., initial_usable_energy_kwh - no_charge_reserve_kwh))
+        # A future purchase does not invalidate a measured, expired window.
+        # Keep manual grants discharge-only and source admission strict.
+        released_kwh = old_window_kwh if free_to_replan else 0.
         if split_home and grant is not None:
             old_window_kwh = max(old_window_kwh, grant['quantity'])
-        released_kwh = old_window_kwh if discharge_only else 0.
+            if discharge_only:
+                released_kwh = old_window_kwh
         unmeasured_draw_kwh = (getattr(self, '_window_receipts', None) or {}).get('half_step', 0.)
         pv_receipt = getattr(self, '_partial_pv_stock', None) or {}
 
@@ -6149,29 +6153,31 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                                for key in ('net_solar_kwh', 'solar_kwh', 'demand_kwh') if key in slot}})
                 slots = split_slots
 
-        # A later expensive outlet can justify a refill, but cannot justify
-        # discharging existing stock merely to buy it back that night. Compare
-        # against the time-weighted purchase price in the first overnight
-        # charge phase; a single cheap quarter does not price the entire refill.
-        overnight_replacement = None
+        # A later peak cannot justify drawing only to buy back dearer energy.
+        # Compare with the time-weighted price of the first grid phase. Keep
+        # the overnight preview's full-fill permission separate from this test.
+        replacement_price = None
         overnight_grid_start = None
-        if getattr(self, '_isolated_cycle_preview', False) and first_charge_phase_start is not None:
-            local_start = first_charge_phase_start.astimezone(now.tzinfo) if now.tzinfo else first_charge_phase_start
+        if first_charge_phase_start is not None:
             first_grid = grid_charge_starts.get(first_charge_phase_start)
-            if local_start.hour < 6 and first_grid is not None:
-                overnight_grid_start = first_charge_phase_start
+            if first_grid is not None and getattr(self, '_isolated_cycle_preview', False):
+                local_start = first_charge_phase_start.astimezone(now.tzinfo) if now.tzinfo else first_charge_phase_start
+                if local_start.hour < 6:
+                    overnight_grid_start = first_charge_phase_start
+            if first_grid is not None and (released_kwh > 1e-9 or overnight_grid_start is not None):
+                grid_end = cast(datetime, first_grid['end'])
                 purchases = [(float(s['import_price']), (
-                    min(s['end'], first_grid['end']) - max(s['start'], overnight_grid_start)
+                    min(s['end'], grid_end) - max(s['start'], first_charge_phase_start)
                 ).total_seconds()) for s in slots
-                    if s['end'] > overnight_grid_start and s['start'] < first_grid['end']]
+                    if s['end'] > first_charge_phase_start and s['start'] < grid_end]
                 duration = sum(seconds for _, seconds in purchases)
                 if duration > 0:
-                    overnight_replacement = sum(price * seconds for price, seconds in purchases) / duration
+                    replacement_price = sum(price * seconds for price, seconds in purchases) / duration
 
         def home_eligible(slot):
-            if overnight_replacement is not None and slot['end'] <= overnight_grid_start:
-                spread = float(slot['import_price']) - overnight_replacement
-                if spread <= 1e-9 or spread + 1e-9 < battery_min_profit:
+            if replacement_price is not None and slot['end'] <= first_charge_phase_start:
+                spread = float(slot['import_price']) - replacement_price
+                if spread <= 1e-9 or (overnight_grid_start is not None and spread + 1e-9 < battery_min_profit):
                     return False
             if home_only_replan and slot.get('price_known', True) and float(slot['import_price']) <= 0:
                 return False
@@ -6402,6 +6408,7 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                     slots=slots,
                 )
                 opening_closing_kwh = 0.
+                released_kwh = 0.
                 last_charge_mode = charge_mode
                 dispatch_basis = charge_stock(
                     margin_stock, slots, max(now, slot_start), charge_end, charge_mode, max_charge_kw)
@@ -6445,6 +6452,7 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                     slots=slots,
                 )
                 opening_closing_kwh = 0.
+                released_kwh = 0.
                 last_charge_mode = charge_mode
                 dispatch_basis = charge_stock(
                     margin_stock, slots, max(now, slot_start), charge_end, charge_mode, max_charge_kw)

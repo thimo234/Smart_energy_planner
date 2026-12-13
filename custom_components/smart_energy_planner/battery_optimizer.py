@@ -743,12 +743,14 @@ def evaluate_battery_plan(slots, windows, *, now, initial, capacity, max_charge,
     standby_energy = 0.
     fixed_basis = fixed_history['basis'] if fixed_history is not None else None
     home_basis = fixed_history.get('home_basis') if fixed_history is not None else None
-    # Enforce isolation here as well as in candidate generation. A fresh
-    # charge anywhere in the evaluated commands disables this outlet.
+    # Only measured opening stock can qualify, never a later purchase.
+    # Check the first contiguous grid refill on actual kWh, also on replay.
+    released_price = float('inf')
+    replacement_end = None
+    replacement_cost = replacement_kwh = 0.
     unmeasured_draw_kwh = soc_uncertainty
     released_kwh = (min(released_home_kwh, max(0., initial - max(reserve, historical_reserve)))
-                    if released_home_kwh > 0. and not partial_solar
-                    and not any(w['mode'] in (GRID, SOLAR) for w in windows) else 0.)
+                    if released_home_kwh > 0. and not partial_solar else 0.)
     i = 0
     for window in windows:
         mode = window['mode']
@@ -792,6 +794,7 @@ def evaluate_battery_plan(slots, windows, *, now, initial, capacity, max_charge,
             if not isfinite(net):
                 return None
             if mode in (SOLAR, GRID):
+                released_kwh = 0.
                 if mode == SOLAR and (slot.get('solar_transition') or tariff_in < 0
                                       or (fixed_history is not None and nominal and net <= 0.)):
                     return reject('solar_charge_not_allowed')
@@ -803,6 +806,11 @@ def evaluate_battery_plan(slots, windows, *, now, initial, capacity, max_charge,
                 energy = min(max(0., capacity - stock), energy)
                 solar = energy * (solar_kw / power) if power else 0.
                 grid = energy - solar
+                if (mode == GRID and isfinite(released_price)
+                        and (replacement_end is None or begin == replacement_end)):
+                    replacement_cost += grid * tariff_in
+                    replacement_kwh += grid
+                    replacement_end = until
                 if prove_pv and not nominal:
                     # Replay the same initial household draw in cloud. Later
                     # discharge still needs the ordinary reserve unless full.
@@ -881,6 +889,8 @@ def evaluate_battery_plan(slots, windows, *, now, initial, capacity, max_charge,
                                  and released_kwh > 0. and max_discharge * hours <= min(released_kwh,
                                      max(0., stock - max(floor, reserve, historical_reserve)
                                          - standby_energy - unmeasured_draw_kwh)) + 1e-9)
+                if released_home:
+                    released_price = min(released_price, tariff_in)
                 if pv_left and not released_home:
                     # Even a fresh command using a different recipe/end must pay
                     # the measured PV stock's margin and respect its original floor.
@@ -997,6 +1007,8 @@ def evaluate_battery_plan(slots, windows, *, now, initial, capacity, max_charge,
             i += 1
         if cursor != end:
             return reject('missing_executable_tariff')
+    if replacement_kwh > 1e-9 and released_price <= replacement_cost / replacement_kwh + 1e-9:
+        return reject('released_home_replacement_price')
     if pv_check and (pv_bought <= EPSILON or pv_used <= 0.
                      or pv_used + EPSILON < pv_bought + historical_quantity):
         return reject('partial_solar_unused')
@@ -1103,8 +1115,6 @@ def optimize_battery_plan(*, candidates, simulate, settings, clock=monotonic,
         profit_outlook = policy.pop('profit_outlook', windows)
         if validated_outlook is not None:
             profit_outlook = validated_outlook
-        if policy.get('released_home_kwh') and any(w['mode'] in (GRID, SOLAR) for w in profit_outlook):
-            policy['released_home_kwh'] = 0.  # Even when cutoff hides the later purchase.
         check_reversal = policy.pop('check_solar_reversal', False)
         require_solar_completion = policy.pop('require_solar_completion', False)
         if published_checks is not None and resize_published_home is not None:

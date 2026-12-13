@@ -122,6 +122,52 @@ class WindowBoundsTest(unittest.TestCase):
                 self.plan(c, NOW, NOW, 81.1, window_soc_step=resolution)
                 self.assertAlmostEqual(c._released_window_kwh(NOW), expected)
 
+    def _released_refill(self, prices):
+        c = self.new()
+        self.earn(c, 7.4, 8.)
+        slots = bound.scenario(count=16, charging=True)
+        slots[0].update(demand_kwh=1., net_solar_kwh=-1.)
+        for slot, price in zip(slots, prices):
+            slot['import_price'] = price
+        build = c._build_plan
+
+        def replan(at, soc):
+            future = [slot for slot in slots if slot['end'] > at]
+            with patch.object(c, '_build_plan', side_effect=lambda **kw: build(
+                    **kw, window_sample_at=at, window_soc_step=1.)), patch.object(
+                    c, '_start_background_battery_search'):
+                c.data = bound.replay(c, future, soc=soc, now=at, live=True, profit=.02)
+            return [(w['mode'], datetime.fromisoformat(w['start']), datetime.fromisoformat(w['end']))
+                    for w in c.data.planned_battery_mode_windows if w['mode'] != 'accu_uit']
+
+        return c, replan
+
+    def test_released_home_does_not_displace_cheaper_immediate_fill(self):
+        _, replan = self._released_refill([.01, .21, .21, .21])
+        self.assertEqual(replan(NOW, 80.)[0], ('laden_van_net', NOW, NOW + timedelta(minutes=48)))
+
+    def test_expired_home_precedes_independent_refill(self):
+        c, replan = self._released_refill([.15, .15, .06, .06])
+        active = replan(NOW, 80.)
+        self.assertAlmostEqual(c._released_window_kwh(NOW), .5)
+        self.assertEqual(active[0], ('ontladen', NOW, NOW + timedelta(minutes=10)))
+        refill = NOW + timedelta(hours=2)
+        self.assertEqual(active[1], ('laden_van_net', refill, refill + timedelta(minutes=52)))
+        peak = NOW + timedelta(hours=4)
+        self.assertTrue(any(w['mode'] == 'ontladen' and datetime.fromisoformat(w['start']) == peak
+                            for w in c.data.estimated_battery_mode_windows))
+        # Rounded SOC can invalidate the exact old charge duration. Keep the
+        # running draw bounded and resize the refill once the draw finishes.
+        halfway = NOW + timedelta(minutes=5)
+        self.assertEqual(replan(halfway, 79.)[0], ('ontladen', halfway, active[0][2]))
+        resized = replan(active[0][2], 78.)
+        self.assertEqual(resized[0][:2], ('laden_van_net', refill))
+        self.assertGreater(resized[0][2], active[1][2])
+        # The next draw moves from outlook to execution when the refill starts.
+        charging = replan(refill, 78.)
+        self.assertEqual(charging[1][:2], ('ontladen', peak))
+        self.assertEqual(replan(charging[0][2], 100.)[0][:2], ('ontladen', peak))
+
     def test_independent_refill_stays_active_with_measured_leftover(self):
         c = self.new()
         self.earn(c, 7.4, 8.)

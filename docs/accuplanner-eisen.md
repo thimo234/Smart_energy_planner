@@ -228,8 +228,13 @@ geverifieerd is. Lees ook de open punten onderaan.
   een nieuw blok blijft gelden. Onafhankelijk rendabele ontlading valt niet onder
   deze duurbegrenzing.
 - Een onafhankelijk, opnieuw rendabel bevonden laadblok hoeft niet op uitputting
-  van die rest te wachten. Onderbreek een nog actief blok niet om afwisselend te
-  laden en te ontladen. Offline gecontroleerd met `test_battery_window_bounds`;
+  van die rest te wachten. Een toekomstige lading in de opdrachten of de
+  vooruitblik mag eerdere vrijgave voor huisverbruik niet wissen. Bij de start
+  van het laden vervalt de vrijstelling in die simulatie: de nieuwe inkoop moet
+  zelfstandig de winstdrempel halen. Gebruik de vrijstelling niet om stroom
+  daarna tegen een gelijk of hoger gemiddeld tarief terug te kopen in het
+  eerste netlaadblok. Onderbreek een nog actief blok niet om
+  afwisselend te laden en te ontladen. Offline gecontroleerd met `test_battery_window_bounds`;
   geen livecontrole in Home Assistant.
 
 ## Losse restlading en onafhankelijk bijladen
