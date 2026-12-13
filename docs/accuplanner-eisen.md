@@ -166,6 +166,10 @@ geverifieerd is. Lees ook de open punten onderaan.
 
 - Een nieuw laad- of ontlaadblok duurt minstens 30 minuten. Bij een
   herberekening telt de verstreken tijd van een lopend blok mee.
+  Een aantoonbaar nog lopende netlading mag ook bij een onvolledige
+  begintijd een korter rendabel restant afmaken. Zonder blokhistorie
+  moet een nog geldige netlaadopdracht dat onderbouwen. De wachttijd
+  na werkelijk uitschakelen blijft gelden.
 - Laden en ontladen mogen direct in elkaar overgaan, in beide richtingen.
   Schrap of verkort een geldig ontlaadblok niet vanwege een fictieve pauze
   na laden. Zodra de accu wel uit gaat, mag het volgende actieve blok pas
@@ -264,10 +268,12 @@ geverifieerd is. Lees ook de open punten onderaan.
   eindtijd, gebruik dan het moment van het nieuwe uit-commando en tel daar
   30 minuten rust vanaf. Bewaar eindtijd en rust over een herstart heen, zodat
   de planner aanwezige energie ook na een herstart kan toetsen op ontladen.
-- Bereken de eindtijd van een lopende, onbegrensde netlading boven 90% opnieuw
+- Bereken de eindtijd van een lopende, onbegrensde netlading vanaf 80% opnieuw
   bij een bruikbare SOC-stijging over een aaneengesloten laadinterval. Gebruik
   dan het waargenomen gemiddelde laadvermogen (nooit boven het ingestelde
-  maximum). Een eenmaal gestopt blok wordt niet achteraf als doorlopend gezien.
+  maximum). Combineer bij frequente herberekeningen aansluitende metingen
+  tot minstens vijf minuten; neem geen eerdere meting over na onderbreking.
+  Een eenmaal gestopt blok wordt niet achteraf als doorlopend gezien.
 - Vergelijk bij vrije ruimte boven de reserve ook volledig bijladen vanaf de
   gemeten accustand zonder eerst te ontladen. Vergelijk met wachten en kortere
   blokken op financieel resultaat bij behoud van de eindvoorraad. Het bereiken

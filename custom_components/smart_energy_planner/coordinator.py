@@ -1583,12 +1583,13 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
             self._reconcile_elapsed_battery_phase(previous_margin, now,
                 inputs["battery_soc_percent"])
         if (inputs["battery_soc_percent"] < 100.0 and self._has_grid_fill_latch()
-                and self._published_grid_fill_end(now) is None
-                and self._battery_block_context(now)[0] is None):
-            # Without timing evidence of continuous charging, a new command
-            # would be a restart. Validate this refresh against the idle pause
-            # before publishing it, not only against the next snapshot.
-            self._hold_battery_idle_until(instant(now) + MIN_BATTERY_PAUSE)
+                and self._published_grid_fill_end(now) is None):
+            running, available_at = self._battery_block_context(now)
+            # A restored snapshot may lack block timing but still have the
+            # published execution history. A latch alone never proves continuity.
+            if (running is None and available_at <= instant(now)
+                    and not self._recover_grid_fill_timing(now, previous_margin)):
+                self._hold_battery_idle_until(instant(now) + MIN_BATTERY_PAUSE)
         # Keep the economic look-ahead: later known tariffs are necessary to
         # assess a charge cycle's profitability. Only the first two cycles are
         # published as executable commands; the outlook is computed afterwards.
@@ -4054,7 +4055,9 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
 
     def _grid_fill_tail_rate(self, now, soc, energy, configured_kw):
         """Estimate the taper from two SOC readings during uninterrupted net charging."""
-        if not (90. < soc < 100. and self._has_grid_fill_latch()):
+        recent = getattr(self, '_grid_fill_rate_sample', None)
+        self._grid_fill_rate_sample = None
+        if not (80. <= soc < 100. and self._has_grid_fill_latch()):
             return configured_kw
         if getattr(self, '_bounded_grid_window', None) is not None:
             return configured_kw
@@ -4066,21 +4069,38 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
             return configured_kw
         cursor = instant(sample['at'])
         elapsed = tick - cursor
-        if not (timedelta(minutes=5) <= elapsed <= timedelta(minutes=30) and cursor >= running[1]):
+        if not (running[1] <= cursor <= tick and elapsed <= timedelta(minutes=30)):
             return configured_kw
-        measured_kw = (energy - float(sample['energy'])) * 3600 / elapsed.total_seconds()
-        if not 0. < measured_kw < configured_kw:
+        previous_energy = float(sample['energy'])
+        if energy < previous_energy:
             return configured_kw
+        start = cursor
         for action in sample.get('actions', ()):
             end = instant(action['end'])
             if end <= cursor:
                 continue
-            if instant(action['start']) > cursor or action['mode'] != 'laden_van_net':
+            if (instant(action['start']) > cursor or action['mode'] != 'laden_van_net'
+                    or not action.get('grid_kw', 0.) > 0.):
                 break
             cursor = end
             if cursor >= tick:
-                return measured_kw
-        return configured_kw
+                break
+        if cursor < tick:
+            return configured_kw
+        # Frequent refreshes replace the margin snapshot before it spans five
+        # minutes. Accumulate only contiguous, verified grid intervals instead.
+        rate = configured_kw
+        if (recent and running[1] <= recent[0] <= start and recent[3] == start
+                and recent[1] <= previous_energy and elapsed < timedelta(minutes=5)):
+            start, previous_energy, rate, _ = recent
+            elapsed = tick - start
+        if elapsed < timedelta(minutes=5):
+            self._grid_fill_rate_sample = (start, previous_energy, rate, tick)
+            return min(rate, configured_kw)
+        measured_kw = (energy - previous_energy) * 3600 / elapsed.total_seconds()
+        rate = measured_kw if 0. < measured_kw < configured_kw else configured_kw
+        self._grid_fill_rate_sample = (tick, energy, rate, tick)
+        return rate
 
     def _hold_battery_idle_until(self, until):
         timing = getattr(self, '_battery_block_timing', {})
@@ -4088,12 +4108,34 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
         self._battery_block_timing = {**timing, 'wait_until': (
             max(instant(previous), until) if previous else until).isoformat()}
 
+    def _recover_grid_fill_timing(self, now, previous):
+        state = getattr(self, '_battery_block_timing', {})
+        tick = instant(now)
+        if state.get('windows') or not previous or instant(previous['at']) >= tick:
+            return False
+        # Only the executable prefix, never pending actions or the outlook.
+        # Adjacent tariffs can split a single command exactly at this tick.
+        charging = [a for a in previous.get('actions', ()) if a['mode'] == 'laden_van_net'
+                    and a.get('grid_kw', 0.) > 0 and instant(a['start']) <= tick]
+        running, _ = battery_timing_context(charging, now)
+        if running is None or running[2] <= tick:
+            return False
+        self._battery_block_timing = {**state, 'windows': [dict(
+            start=running[1].isoformat(), end=running[2].isoformat(), mode='laden_van_net')]}
+        return True
+
     def _published_grid_fill_end(self, now):
         previous = getattr(self, '_battery_margin_state', None)
         saved_end = getattr(self, '_grid_fill_end', None)
         now = instant(now)
         if saved_end is not None and instant(saved_end) > now:
             saved_end = None
+        # An explicit cooldown takes precedence over stale charging actions.
+        # Do not restart the idle clock on each refresh of a restored latch.
+        if saved_end is None and not getattr(self, '_battery_block_timing', {}).get('windows'):
+            _, available_at = self._battery_block_context(now)
+            if now < available_at < now + MIN_BATTERY_PAUSE:
+                return available_at - MIN_BATTERY_PAUSE
         if not previous:
             return saved_end
         at = instant(previous['at'])
@@ -5327,8 +5369,12 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
             slot_charge_kwh = float(selected_grid_charge_by_start.get(slot_start, 0.0))
             if slot_charge_kwh > 0:
                 active_start = max(slot_start, now)
-                usable_hours = min((slot_end - active_start).total_seconds() / 3600, slot_charge_kwh / max_charge_kw)
-                if slot_start > now and slot_end in selected_grid_charge_by_start:
+                slot_hours = (slot_end - active_start).total_seconds() / 3600
+                # Compare at the selector's kWh precision. Converting a rounded
+                # full slice back to time can leave a gap at the tariff edge.
+                full_slice = slot_charge_kwh >= round(max_charge_kw * slot_hours, 6)
+                usable_hours = slot_hours if full_slice else slot_charge_kwh / max_charge_kw
+                if not full_slice and slot_start > now and slot_end in selected_grid_charge_by_start:
                     # Align future fragments with the next slot. In the live
                     # slot execute immediately; rounded SOC must not shift a
                     # running charge a fraction of a second into the future.
@@ -5338,7 +5384,7 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                 planned_grid_charge_windows.append(
                     {
                         "start": active_start.isoformat(),
-                        "end": (active_start + timedelta(hours=usable_hours)).isoformat(),
+                        "end": (slot_end if full_slice else active_start + timedelta(hours=usable_hours)).isoformat(),
                         "price": round(float(slot["import_price"]), 6),
                         "usable_hours": round(usable_hours, 3),
                         "charge_kwh": round(slot_charge_kwh, 6),
@@ -5696,7 +5742,9 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
 
     def _battery_block_context(self, now):
         state = getattr(self, '_battery_block_timing', {})
-        return battery_timing_context(state.get('windows', ()), now, state.get('wait_until'))
+        published = getattr(self, '_battery_margin_state', None) or {}
+        return battery_timing_context(state.get('windows', ()), now, state.get('wait_until'),
+                                      actions=published.get('actions', ()))
 
     def _simulate_bound_mode_windows(
         self,

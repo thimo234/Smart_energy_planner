@@ -28,6 +28,87 @@ class BatteryBlockTimingTest(unittest.TestCase):
         return [w for w in enforce_battery_block_timing(windows, now=self.now, context=context)
                 if w['mode'] != IDLE]
 
+    def test_replanned_grid_tail_allows_recent_start(self):
+        self.now = datetime.fromisoformat('2026-12-13T06:11:07+01:00')
+        tail = dict(mode=GRID, start=self.now.isoformat(), end='2026-12-13T06:37:20+01:00', price=.262)
+        home = dict(mode=HOME, start='2026-12-13T16:30:00+01:00', end='2026-12-13T17:02:56+01:00')
+        for start in ('04:15:00', '06:10:00'):
+            previous = [dict(tail, start=f'2026-12-13T{start}+01:00')]
+            with self.subTest(start=start):
+                context = battery_timing_context(previous, self.now)
+                kept = enforce_battery_block_timing([tail, home], now=self.now, context=context,
+                                                    completing_grid_fill=True)
+                self.assertEqual([w for w in kept if w['mode'] != IDLE], [tail, home])
+
+    def test_missing_timing_uses_only_unexpired_executable_grid_fill(self):
+        slots = scenario(charging=True)
+        c = coordinator()
+        c._charge_session_started = True
+        replay(c, slots, soc=20.)
+        del c._battery_block_timing
+        now = NOW + timedelta(hours=3, minutes=6)
+        result = replay(copy(c), slots, soc=91., now=now)
+        active = [w for w in result.planned_battery_mode_windows if w['mode'] != IDLE]
+        self.assertEqual([w['mode'] for w in active], [GRID, HOME])
+        self.assertEqual(datetime.fromisoformat(active[0]['start']), now)
+        self.assertEqual(datetime.fromisoformat(active[0]['end']), now+timedelta(minutes=21, seconds=36))
+
+        for evidence in ('idle', 'wait', 'future', 'zero_power'):
+            with self.subTest(evidence=evidence):
+                other = copy(c)
+                pause = timedelta(minutes=15 if evidence == 'wait' else 30)
+                if evidence == 'wait':
+                    other._battery_block_timing = {'wait_until': (now+pause).isoformat()}
+                else:
+                    actions = []
+                    published = next(a for a in c._battery_margin_state['actions']
+                                     if datetime.fromisoformat(a['start']) < now < datetime.fromisoformat(a['end']))
+                    if evidence == 'future':
+                        actions = [dict(published, start=(now+timedelta(minutes=1)).isoformat())]
+                    elif evidence == 'zero_power':
+                        actions = [dict(published, grid_kw=0.)]
+                    other._battery_margin_state = {**c._battery_margin_state, 'actions': actions}
+                result = replay(other, slots, soc=91., now=now)
+                first = result.planned_battery_mode_windows[0]
+                self.assertEqual(first['mode'], IDLE)
+                self.assertGreaterEqual(datetime.fromisoformat(first['end']), now+pause)
+                self.assertEqual(datetime.fromisoformat(other._battery_block_timing['wait_until']), now+pause)
+
+    def test_short_grid_tail_requires_running_grid_without_cooldown(self):
+        slots = scenario(charging=True)
+        c = coordinator()
+        c._charge_session_started = True
+        replay(c, slots, soc=20.)
+        now = NOW + timedelta(hours=3, minutes=6)
+        wait = now + timedelta(minutes=15)
+        for mode, grid_kw, cooldown in ((GRID, 2.5, False), (GRID, 2.5, True),
+                                        (SOLAR, 0., False), (GRID, 0., False)):
+            with self.subTest(mode=mode, grid_kw=grid_kw, cooldown=cooldown):
+                other = copy(c)
+                window = dict(start=(now-timedelta(minutes=1)).isoformat(),
+                              end=(now+timedelta(minutes=6)).isoformat(), mode=mode)
+                other._battery_block_timing = {'windows': [window],
+                                               **({'wait_until': wait.isoformat()} if cooldown else {})}
+                if not grid_kw:
+                    other._battery_margin_state = {**c._battery_margin_state, 'actions': [
+                        dict(window, solar_kw=2.5 if mode == SOLAR else 0., grid_kw=0., import_price=.1)]}
+                result = replay(other, slots, soc=91., now=now)
+                first = result.planned_battery_mode_windows[0]
+                if grid_kw and not cooldown:
+                    self.assertEqual(first['mode'], GRID)
+                    self.assertEqual(datetime.fromisoformat(first['start']), now)
+                    self.assertEqual(datetime.fromisoformat(first['end']), now+timedelta(minutes=21, seconds=36))
+                    continue
+                self.assertEqual(first['mode'], IDLE)
+                if cooldown:
+                    self.assertEqual(other._battery_block_timing['wait_until'], wait.isoformat())
+                    self.assertGreaterEqual(datetime.fromisoformat(first['end']), wait)
+                for command in result.planned_battery_mode_windows:
+                    if command['mode'] == GRID:
+                        start = datetime.fromisoformat(command['start'])
+                        self.assertGreaterEqual(datetime.fromisoformat(command['end']) - start,
+                                                timedelta(minutes=30))
+
     def test_short_commands_omitted_without_filling_a_gap(self):
         for mode in (GRID, SOLAR, HOME, EXPORT):
             with self.subTest(mode=mode):

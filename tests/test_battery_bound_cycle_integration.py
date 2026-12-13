@@ -1,4 +1,5 @@
 """Independent physical checks through the complete production coordinator."""
+from copy import copy
 from datetime import datetime, timedelta, timezone
 import json
 from types import SimpleNamespace
@@ -23,10 +24,10 @@ def scenario(count=16, demand_hours=12, charging=False, unknown_from=None):
     return rows
 
 
-def replay(c, slots, soc=100., reserve=70., now=NOW, max_charge=2.5, live=False):
+def replay(c, slots, soc=100., reserve=70., now=NOW, max_charge=2.5, live=False, profit=.10):
     with patch('test_battery_energy_accounting.feedback_slots', return_value=(now, slots)):
         return replay_full_plan('2026_09_19_morning', now.isoformat(), soc=soc,
-            reserve=reserve, profit=.10, max_charge=max_charge,
+            reserve=reserve, profit=profit, max_charge=max_charge,
             tax_deduction=.79, external_demand=[dict(start=s['start'].isoformat(),
                 end=s['end'].isoformat(), estimated_kwh=s['demand_kwh']) for s in slots],
             instance=c, isolated_cycles=True, live_battery_replan=live)[2]
@@ -171,6 +172,71 @@ class BoundCycleIntegrationTest(unittest.TestCase):
                 result = replay(c, slots, soc=100., reserve=70.)
                 trace = energy_trace(NOW, slots, result.planned_battery_mode_windows, initial=10.)
                 self.assertAlmostEqual(trace[-1][1], 10. - quantity/3, places=3)
+
+    def test_slow_grid_fill_before_ninety_percent_survives_refresh(self):
+        for step in (15, 60):
+            with self.subTest(step=step):
+                slots = [dict(start=NOW+timedelta(minutes=m), end=NOW+timedelta(minutes=m+step),
+                              hours=step/60, import_price=.262 if m < 120 else .80,
+                              export_price=.01, price_known=True, solar_kwh=0.,
+                              demand_kwh=step/60 if m >= 120 else 0.,
+                              net_solar_kwh=-step/60 if m >= 120 else 0.)
+                         for m in range(0, 11*60, step)]
+                c = self.new(charging=True)
+                c._battery_charge_source = 'laden_van_net'
+                window = dict(start=(NOW-timedelta(hours=1)).isoformat(),
+                              end=(NOW+timedelta(minutes=26, seconds=24)).isoformat(),
+                              mode='laden_van_net')
+                c._battery_block_timing = dict(windows=[window])
+                c._battery_margin_state = dict(
+                    at=(NOW-timedelta(minutes=15)).isoformat(), energy=6.65,
+                    reserve=0., credit=0., lots=[[6.65, .262]],
+                    actions=[dict(window, solar_kw=0., grid_kw=2.5, import_price=.262)])
+                # 10 kWh battery: 0.25 kWh gained per quarter, not 0.625.
+                for minutes, soc in ((0, 89.), (1, 89.1), (15, 91.5), (15, 91.5), (30, 94.)):
+                    tick = NOW + timedelta(minutes=minutes)
+                    # Check the one-minute refresh without changing the quarter-hour samples.
+                    result = replay(copy(c) if minutes == 1 else c, slots, soc=soc, now=tick,
+                                    reserve=60., profit=.02)
+                    active = [w for w in result.planned_battery_mode_windows if w['mode'] != 'accu_uit']
+                    self.assertEqual([w['mode'] for w in active], ['laden_van_net', 'ontladen'])
+                    self.assertEqual(datetime.fromisoformat(active[0]['start']), tick)
+                    end = datetime.fromisoformat(active[0]['end'])
+                    self.assertAlmostEqual((end-tick).total_seconds()/3600, (100-soc)/10, places=4)
+                    self.assertEqual(datetime.fromisoformat(active[1]['start']), NOW+timedelta(hours=2))
+                    self.assertEqual(datetime.fromisoformat(active[1]['end']), NOW+timedelta(hours=6))
+
+    def test_tail_rate_requires_continuous_grid_evidence(self):
+        def charging():
+            c = self.new(charging=True)
+            c._battery_charge_source = 'laden_van_net'
+            window = dict(start=(NOW-timedelta(hours=1)).isoformat(),
+                          end=(NOW+timedelta(hours=1)).isoformat(), mode='laden_van_net')
+            c._battery_block_timing = dict(windows=[window])
+            c._battery_margin_state = dict(at=(NOW-timedelta(minutes=15)).isoformat(),
+                                           energy=6.65, actions=[dict(window, grid_kw=2.5)])
+            return c
+
+        for key, value in (('mode', 'laden_van_zon'), ('grid_kw', 0.),
+                           ('start', (NOW-timedelta(minutes=10)).isoformat())):
+            with self.subTest(key=key):
+                c = charging()
+                c._battery_margin_state['actions'][0][key] = value
+                self.assertEqual(c._grid_fill_tail_rate(NOW, 89., 6.9, 2.5), 2.5)
+        for soc, energy in ((79., 6.9), (100., 6.9), (89., 6.65), (89., 6.6), (89., 7.4)):
+            self.assertEqual(charging()._grid_fill_tail_rate(NOW, soc, energy, 2.5), 2.5)
+        c = charging()
+        c._bounded_grid_window = {}
+        self.assertEqual(c._grid_fill_tail_rate(NOW, 89., 6.9, 2.5), 2.5)
+        c = charging()
+        self.assertAlmostEqual(c._grid_fill_tail_rate(NOW, 89., 6.9, 2.5), 1.)
+        for minute in range(1, 8):
+            tick = NOW + timedelta(minutes=minute)
+            c._battery_margin_state.update(at=(tick-timedelta(minutes=1)).isoformat(),
+                                           energy=6.9+(minute-1)/60)
+            self.assertAlmostEqual(c._grid_fill_tail_rate(tick, 89.+minute/6, 6.9+minute/60, 2.5), 1.)
+        c._battery_block_timing = {}
+        self.assertEqual(c._grid_fill_tail_rate(tick, 90., 7., 2.5), 2.5)
 
     def test_slow_grid_fill_is_extended_before_the_published_end(self):
         start = NOW - timedelta(hours=1)

@@ -78,7 +78,7 @@ def _battery_blocks(windows):
         yield block
 
 
-def battery_timing_context(previous, now, wait_until=None):
+def battery_timing_context(previous, now, wait_until=None, *, actions=None):
     """Recover the active block at the boundary, or a real idle cooldown."""
     now = instant(now)
     wait_until = instant(wait_until) if wait_until else now
@@ -88,7 +88,16 @@ def battery_timing_context(previous, now, wait_until=None):
         if start >= now:
             break
         if end >= now:
-            return (battery_direction(block[0]['mode']), start, end), wait_until
+            if wait_until > now:
+                return None, wait_until
+            # Solar and grid share a physical block, but only a live grid
+            # command can justify completing a short grid fill.
+            grid_active = any(w['mode'] == GRID and instant(w['start']) <= now < instant(w['end'])
+                              for w in block)
+            if grid_active and actions is not None:
+                grid_active = any(a['mode'] == GRID and a.get('grid_kw', 0.) > 0.
+                                  and instant(a['start']) <= now < instant(a['end']) for a in actions)
+            return (battery_direction(block[0]['mode']), start, end, grid_active), wait_until
         last_end = end
     if last_end is not None:
         wait_until = max(wait_until, last_end + MIN_BATTERY_PAUSE)
@@ -105,12 +114,14 @@ def enforce_battery_block_timing(windows, *, now, context, completing_grid_fill=
         start, end = max(current, instant(block[0]['start'])), instant(block[-1]['end'])
         continuing = (running is not None and start == current
                       and running[0] == battery_direction(block[0]['mode']))
+        finishing_grid = (continuing and completing_grid_fill and block[0]['mode'] == GRID
+                          and running[3])
         elapsed = timedelta()
         if running is not None and continuing:
             # A validated continuation may need more time than the old SOC
             # forecast allowed. Other short tails retain the original cap.
             if (running[2] > current and end - start < MIN_BATTERY_BLOCK
-                    and not (completing_grid_fill and block[0]['mode'] == GRID)):
+                    and not finishing_grid):
                 end = min(end, running[2])
             elapsed = current - running[1]
         else:
@@ -119,7 +130,8 @@ def enforce_battery_block_timing(windows, *, now, context, completing_grid_fill=
             if last_active_end is not None and start > last_active_end:
                 start = max(start, last_active_end + MIN_BATTERY_PAUSE)
             start = max(start, available_at)
-        if end <= start or end - start + elapsed < MIN_BATTERY_BLOCK:
+        # A replan can retain the active order but lose its original start.
+        if end <= start or (not finishing_grid and end - start + elapsed < MIN_BATTERY_BLOCK):
             continue
         for window in block:
             begin = max(start, instant(window['start']))
