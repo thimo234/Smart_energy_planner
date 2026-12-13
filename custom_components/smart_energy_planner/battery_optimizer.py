@@ -1192,17 +1192,31 @@ def optimize_battery_plan(*, candidates, simulate, settings, clock=monotonic,
         objective = .5 * (normal.cost + cloudy.cost) + normal.switches * _SWITCH_COST
         return normal, objective, cloudy, (normal, cloudy)
 
+    def comparable_cost(new, old):
+        gap = old.end - new.end
+        if gap <= EPSILON:
+            return new.cost
+        # A full refill may leave less of the *new purchase* unused. Do not
+        # fund an improvement by consuming more opening stock or PV instead.
+        if (not new.completed_grid_fill
+                or new.retained_initial_kwh < old.retained_initial_kwh - EPSILON
+                or gap > old.unspent_grid_kwh - new.unspent_grid_kwh + EPSILON):
+            return float('inf')
+        replacement = max((s['import_price'] for s in settings['slots']
+                           if s.get('price_known', True) and isfinite(s['import_price'])), default=0.)
+        return new.cost + gap * max(0., replacement)
+
     def strictly_better(trial, previous):
-        # Compare actual executable commands only, not differing forecast-only
-        # tails. Do not book a saving earned by draining more stored energy.
+        # Compare actual executable commands only, not differing forecast-only tails.
         clear, cloud = trial[3]
         old_clear, old_cloud = previous[3]
-        return (cloud is not None and old_cloud is not None
-                and clear.end >= old_clear.end - EPSILON
-                and cloud.end >= old_cloud.end - EPSILON
-                and clear.cost <= old_clear.cost + 1e-9
-                and cloud.cost <= old_cloud.cost + 1e-9
-                and .5 * (clear.cost + cloud.cost) + clear.switches * _SWITCH_COST
+        if cloud is None or old_cloud is None:
+            return False
+        clear_cost = comparable_cost(clear, old_clear)
+        cloud_cost = comparable_cost(cloud, old_cloud)
+        return (clear_cost <= old_clear.cost + 1e-9
+                and cloud_cost <= old_cloud.cost + 1e-9
+                and .5 * (clear_cost + cloud_cost) + clear.switches * _SWITCH_COST
                     < .5 * (old_clear.cost + old_cloud.cost) + old_clear.switches * _SWITCH_COST - .01)
 
     def replay(get_candidate, *, needs_baseline=True):
@@ -1276,6 +1290,10 @@ def optimize_battery_plan(*, candidates, simulate, settings, clock=monotonic,
                         and key == published_key[:len(key)]):
                     published, published_score, retained_key = candidate, score, key
                     mark('published_discharge_prefix_revalidated')
+    # Keep a validated user choice even if a proposal arrives after the vote.
+    if (published is not None and retained_key == published_key and current is None
+            and (held or approved) and command_key(published_plan, settings['now']) in (held, approved)):
+        return published, 'plan_retained'
     if not background_search:
         candidate, score, key = replay(replay_proposal)
         if (score is not None and not (rejected_published and key == published_key)

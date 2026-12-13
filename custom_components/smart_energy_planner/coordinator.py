@@ -1635,6 +1635,9 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
         result.planned_battery_mode_windows = executable_windows(result.planned_battery_mode_windows, cutoff)
         if cycle_requested:
             self._battery_held_plan = result.planned_battery_mode_windows
+        elif (retained_exact and getattr(self, '_battery_held_plan', None)
+              and command_key(self._battery_held_plan, now) == command_key(result.planned_battery_mode_windows, now)):
+            self._battery_held_plan = result.planned_battery_mode_windows
         elif result.battery_planner_engine_reason != 'manual_plan_selected':
             self._battery_held_plan = None
         result.planned_battery_mode_schedule = [w for w in result.planned_battery_mode_schedule
@@ -3228,7 +3231,7 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
             if bounded_done:
                 yield 'finish_partial_grid_fill', None
                 return
-            if bounded_active:
+            if bounded_active and bounded is not None:
                 yield 'finish_partial_grid_fill', None
                 # An interim SOC already includes part of the purchase. Keep
                 # the opening stock protected, not the new SOC as a whole.
@@ -3253,13 +3256,21 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                     cursor = min(end, limit)
                     if cursor > bounded[1]:
                         ends.append(cursor)
-                for end in (bounded[1], *reversed(ends)):
+                # Rounded SOC can leave less headroom than the old end assumes.
+                full_at = tick + timedelta(hours=(capacity - initial) / plan['max_charge_kw'])
+                excess = (bounded[1] - full_at).total_seconds() * plan['max_charge_kw'] / 3600
+                rounded = 0. < excess <= capacity * .01 + 1e-9
+                for end in (full_at if rounded else bounded[1], *reversed(ends)):
                     if recipe is not None and end != recipe[2]:
                         continue
                     window = bounded[0], end
                     key = ('bounded_grid_continuation', *window)
                     if bounded_prefill is not None:
                         yield 'bounded_grid_continuation', window, (*key, floor or reserve, bounded_prefill)
+                        # If rounding leaves an unpriced tail, protect all
+                        # measured energy and sell only the remaining buy.
+                        if rounded and initial > (floor or reserve) + 1e-9:
+                            yield 'bounded_grid_continuation', window, (*key, initial, bounded_prefill)
                     else:
                         if floor is not None:
                             yield 'bounded_grid_continuation', window, (*key, floor)
@@ -3369,6 +3380,10 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                         yield 'partial_overnight_refill', block, ('partial_overnight_refill', start, end)
                         if (floor := matching_floor('reserve_only')) is not None:
                             yield 'partial_overnight_refill', block, ('partial_overnight_refill', start, end, floor)
+                # A future automatic block is a comparison plan, not an active
+                # charge limit. Try the measured fill before the wider search.
+                if recipe is None and bounded_pending and background_search:
+                    yield from measured_topup(matching_floor('reserve_only') or reserve)
                 compare_topup = recipe is None and initial > reserve + .005 and not bounded_pending
                 if compare_topup:
                     floor = matching_floor('reserve_only')
@@ -3530,7 +3545,7 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                 recipe = (*recipe[:2], max(instant(now), recipe[2]))
             return next((variant for variant in candidates(recipe) if recipe_of(variant) == recipe), None)
 
-        def replay_recipe(recipe):
+        def replay_recipe(recipe, *, proposal=False):
             if recipe is None:
                 return None
             if recipe[0] == 'partial_solar':
@@ -3548,8 +3563,20 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                     return next((v for v in candidates(recipe) if len(v) == 3
                                  and v[0] == 'bounded_grid_continuation' and len(v[2]) == len(recipe)),
                                 ('bounded_grid_continuation', bounded) if bounded == (start, end) else None)
-                if recipe[0] == 'partial_overnight_refill' and start >= instant(now) and not continuing:
+                if recipe[0] == 'partial_overnight_refill' and not continuing:
                     if bounded_pending and bounded != (start, end):
+                        # Rebuild the proposed fill with the current headroom,
+                        # prices and no-buy floor. Never relax a running block.
+                        tick = instant(now)
+                        if not proposal or end <= tick:
+                            return None
+                        if start < tick:
+                            # The worker may have selected an immediate start.
+                            # No energy has been bought while awaiting publication.
+                            recipe = (recipe[0], tick, tick + (end - start), *recipe[3:])
+                        floor = matching_floor('reserve_only') or reserve
+                        return next((v for v in measured_topup(floor) if v[2] == recipe), None)
+                    if start < instant(now):
                         return None
                     amount = (end - start).total_seconds() / 3600 * plan['max_charge_kw']
                     blocks = self._contiguous_grid_extension(plan['slots'], start, amount, plan['max_charge_kw'])
@@ -3968,7 +3995,7 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                 replay_published=(lambda: replay_recipe(incumbent_recipe)) if incumbent_recipe else None,
                 replay_baseline='finish_partial_grid_fill' if bounded_active else 'reserve_only',
                 repair_active_bounded_fill=bounded_active,
-                replay_proposal=(lambda: replay_recipe(background_proposal)) if background_proposal else None,
+                replay_proposal=(lambda: replay_recipe(background_proposal, proposal=True)) if background_proposal else None,
                 background_search=background_search, stop_requested=stop_requested)
             if selected is None:
                 if diagnostics:

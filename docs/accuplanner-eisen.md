@@ -52,6 +52,22 @@
   zijn; de besparing moet na schakelkosten de bestaande keuzedrempel overschrijden.
   Laadverplichtingen en een opnieuw geldig bevonden handkeuze blijven gelden.
   De lagere prognose is geen garantie bij live weer.
+- Bij een al gepubliceerd, nog niet gestart automatisch laadblok vergelijkt
+  de achtergrondzoeker ook volledig bijladen vanaf de gemeten voorraad,
+  zonder voorafgaand ontladen. Bij publicatie wordt het voorstel opnieuw
+  getoetst aan de actuele laadruimte, tijden en tarieven. Een geldige
+  handkeuze of goedkeuring en een lopende laadverplichting blijven gelden.
+  Uitzondering op de vergelijking van eindvoorraden tussen laadplannen:
+  als de volledige lading minder ongebruikte nieuwe netinkoop overlaat, mag
+  alleen dat verschil worden verrekend, tegen de hoogste bekende
+  inkoopprijs (minimaal nul). De behouden beginvoorraad mag niet afnemen.
+  Na verrekening gelden de kosten- en besparingseisen in beide zonprognoses.
+  De vergelijking met wachten zonder netinkoop verandert niet.
+  Als door afronding tijdens het laden maximaal 1% van de bruikbare
+  capaciteit minder past, kort de planner het blok in. Is de kostprijs
+  van de gemeten voorraad onbekend, dan mag hij bij deze correctie
+  die voorraad apart beschermen en alleen de
+  resterende inkoop tegen de ongewijzigde winsteis inplannen.
 - V2 kan huisontlading op de lopende dag combineren met één aaneengesloten
   netlaadblok in de volgende nacht. De laadduur volgt uit de resterende voorraad
   na de uitvoerbare ontlaadcommando's. Netladen wordt pas toegelaten als het

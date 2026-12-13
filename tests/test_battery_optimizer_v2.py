@@ -740,6 +740,103 @@ class OptimizerIntegrationTest(unittest.TestCase):
                         self.assertAlmostEqual(chosen.end, short.end)
                         self.assertLess(chosen.cost, short.cost)
 
+    def test_pending_short_grid_fill_can_be_improved_and_republished(self):
+        now = datetime.fromisoformat('2026-12-12T20:00:00+01:00')
+
+        def series(step, values, field):
+            return [dict(start=(now + i * step).isoformat(), end=(now + (i + 1) * step).isoformat(),
+                         price_known=True, **{field: value}) for i, value in enumerate(values)]
+
+        for choice in ('auto', 'immediate', 'manual', 'approved', 'expensive'):
+            with self.subTest(choice=choice):
+                tariffs = [.40] * 112
+                tariffs[33:39] = [.25] * 3 + [.39 if choice == 'expensive' else .27] * 3
+                if choice == 'immediate':
+                    tariffs[:6] = [.22] * 6
+                data = dict(
+                    upcoming_energy_price_windows=series(timedelta(minutes=15), tariffs, 'price'),
+                    upcoming_export_price_windows=series(timedelta(minutes=15), [0.] * 112, 'price'),
+                    estimated_hourly_home_demand=series(timedelta(hours=1),
+                        [0.] * 21 + [1.1] * 3 + [0.] * 4, 'estimated_kwh'),
+                    estimated_hourly_solar_forecast=[],
+                )
+                instance = coordinator()
+                instance._charge_session_started = False
+                instance._discharge_session_started = True
+                instance._battery_cycle_discharge_floor_kwh = 4.
+                instance._battery_grid_charge_price = .55
+                jobs = []
+                instance._start_background_battery_search = lambda *args: jobs.append(args)
+                start = now + timedelta(hours=8, minutes=15)
+                end = start + timedelta(minutes=45)
+                home = now + timedelta(hours=21)
+                windows = [dict(mode=mode, start=a.isoformat(), end=b.isoformat()) for mode, a, b in (
+                    ('accu_uit', now, start), ('laden_van_net', start, end), ('accu_uit', end, home),
+                    ('ontladen', home, home + timedelta(minutes=90)),
+                    ('accu_uit', home + timedelta(minutes=90), now + timedelta(hours=28)))]
+                instance.data = SimpleNamespace(planned_battery_mode_windows=windows)
+                instance._bounded_grid_window = (start, end)
+                instance._published_battery_recipe = ('partial_overnight_refill', start, end, 4.6)
+                if choice == 'manual':
+                    instance._battery_held_plan = windows
+                if choice == 'approved':
+                    instance._battery_plan_feedback = [dict(vote='approved', plan=vars(instance.data))]
+
+                at = now
+
+                def refresh():
+                    _, _, plan = replay_full_plan(timestamp=at.isoformat(), fixture_data=data,
+                        soc=66., reserve=60., max_charge=2.5, profit=.02, isolated_cycles=True,
+                        snapshot_exports=True, instance=instance, live_battery_replan=True)
+                    instance.data = plan
+                    return plan
+
+                first = refresh()
+                self.assertEqual(first.battery_planner_engine_reason, 'plan_retained')
+                worker, args = jobs.pop()
+                proposal, reason = worker._select_battery_plan(**args, diagnostics=set(), background_search=True)
+                if choice not in ('auto', 'immediate'):
+                    self.assertEqual(reason, 'plan_retained')
+                    if choice == 'manual':
+                        self.assertTrue(instance._battery_held_plan)
+                    instance._background_battery_proposal = ('partial_overnight_refill', start,
+                        start + timedelta(hours=3.4 / 2.5), 4.6, 4.6)
+                    self.assertEqual(refresh().planned_grid_charge_windows[0]['end'], end.isoformat())
+                    continue
+                self.assertEqual(reason, 'plan_improved')
+                instance._background_battery_proposal = proposal[4]
+                at += timedelta(seconds=30)
+                if choice == 'immediate':
+                    self.assertEqual(proposal[4][1], now)
+                    start = at
+                improved = refresh()
+                self.assertEqual(improved.battery_planner_engine_reason, 'plan_improved')
+                full_end = start + timedelta(hours=3.4 / 2.5)
+                self.assertEqual(instance._bounded_grid_window, (start, full_end))
+                # The next refresh sees an immediate start as a running block.
+                at += timedelta(seconds=30)
+                for plan in (improved, refresh()):
+                    grid, = [w for w in plan.planned_battery_mode_windows if w['mode'] == 'laden_van_net']
+                    self.assertEqual(grid['end'], full_end.isoformat())
+                    self.assertTrue(any(w['mode'] == 'ontladen' for w in plan.planned_battery_mode_windows))
+
+                # Rounded SOC puts the previous endpoint just above capacity.
+                # Shorten the executable plan instead of dropping the fill.
+                now_active = start + timedelta(minutes=35)
+                _, _, active = replay_full_plan(timestamp=now_active.isoformat(), fixture_data=data,
+                    soc=81., reserve=60., max_charge=2.5, profit=.02, isolated_cycles=True,
+                    snapshot_exports=True, instance=instance, live_battery_replan=True)
+                grid, = [w for w in active.planned_battery_mode_windows if w['mode'] == 'laden_van_net']
+                self.assertEqual(grid['start'], now_active.isoformat())
+                self.assertEqual(grid['end'], (now_active + timedelta(hours=1.9 / 2.5)).isoformat())
+                self.assertTrue(any(w['mode'] == 'ontladen' for w in active.planned_battery_mode_windows))
+                instance.data = active
+                _, _, followup = replay_full_plan(timestamp=(now_active + timedelta(seconds=30)).isoformat(),
+                    fixture_data=data, soc=81., reserve=60., max_charge=2.5, profit=.02, isolated_cycles=True,
+                    snapshot_exports=True, instance=instance, live_battery_replan=True)
+                self.assertTrue(followup.planned_grid_charge_windows)
+                self.assertTrue(any(w['mode'] == 'ontladen' for w in followup.planned_battery_mode_windows))
+
     def test_joint_overnight_search_can_refill_above_ninety_percent(self):
         now = datetime.fromisoformat('2026-12-02T20:00:00+01:00')
 
