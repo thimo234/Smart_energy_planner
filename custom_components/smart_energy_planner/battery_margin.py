@@ -86,7 +86,7 @@ class MarginStock:
             self.lots.append([amount-held, cost])
             self.unattributed.append(unattributed)
 
-    def home_refill_floors(self):
+    def home_refill_floors(self, closing=0.):
         """Protect whole older lots; try the largest measured purchase first.
 
         Dropping a lot only adds a new price opportunity when it lowers the
@@ -95,7 +95,7 @@ class MarginStock:
         floor = self.energy
         peak = None
         floors = []
-        for i in reversed(range(len(self.lots))):
+        for i in reversed(range(len(self.lots) - bool(closing))):
             quantity, cost = self.lots[i]
             unknown = self.unattributed[i] or cost is None
             if peak is not None and (unknown or cost > peak):
@@ -104,23 +104,38 @@ class MarginStock:
                 break
             peak = cost if peak is None else max(cost, peak)
             floor -= quantity
+        else:
+            if closing and peak is not None:
+                floors.append(floor)
         return reversed(floors)
 
-    def refill_costs(self, floor):
-        """Only a whole protected prefix can be excluded for household use."""
+    def refill_costs(self, floor, closing=0.):
+        """Prove a contiguous purchase between whole protected lots."""
         if floor <= self.reserve + 1e-9:
             return None
-        # A priced suffix proves a refill only if the ledger covers measured SOC.
         if abs(sum(q for q, _ in self.lots) - (self.energy - self.reserve)) > 1e-6:
             return None
-        offset = self.reserve
-        for index, (quantity, _) in enumerate(self.lots, 1):
-            offset += quantity
+        end = len(self.lots)
+        if closing:
+            if (not self.lots or type(closing) not in (int, float) or not isfinite(closing)
+                    or closing <= 0 or abs(self.lots[-1][0] - closing) > 1e-9):
+                return None
+            end -= 1
+        offset = self.reserve + closing
+        for index in range(end + 1):
             if abs(offset - floor) < 1e-9:
-                if any(self.unattributed[index:]):
+                if any(self.unattributed[index:end]):
                     return None
-                costs = [cost for _, cost in self.lots[index:]]
-                return costs if None not in costs else None
+                costs = [cost for _, cost in self.lots[index:end]]
+                if None in costs:
+                    return None
+                if closing and costs:
+                    price = self.lots[-1][1]
+                    if price is None or not isfinite(price) or price <= max(costs):
+                        return None
+                return costs
+            if index < end:
+                offset += self.lots[index][0]
         return None
 
     def available(self, price, minimum, future=(), requested=None):
@@ -173,14 +188,15 @@ class MarginStock:
             amount += quantity
         return min(amount, limit)
 
-    def discharge(self, amount, price, minimum, refill_floor=None):
+    def discharge(self, amount, price, minimum, refill_floor=None, closing=0.):
         # FIFO within the refill. If the measured draw exceeds it, account
         # for the excess against old stock rather than hiding a real loss.
-        costs = self.refill_costs(refill_floor) if refill_floor is not None else None
-        index = len(self.lots) - len(costs) if costs else 0
+        costs = self.refill_costs(refill_floor, closing) if refill_floor is not None else None
+        end = len(self.lots) - bool(closing)
+        index = end - len(costs) if costs else 0
         remaining = amount
         while remaining > 1e-9 and self.lots:
-            if index >= len(self.lots):
+            if index >= len(self.lots) - bool(closing):
                 index = 0
             quantity, cost = self.lots[index]
             used = min(quantity, remaining)
@@ -254,19 +270,25 @@ def observed_stock(previous, now, energy, reserve, minimum):
     # Resolve each boundary before replay. A different command may spend part
     # of its protected prefix. The lot quantities shrink in place, even when
     # the exhausted lot is subsequently removed from stock.lots.
-    protected: dict[float, list] = {}
+    protected = {}
     if delta < 0:
         for action, _ in elapsed:
             floor = action.get('refill_floor')
-            if action['mode'] == 'ontladen' and isinstance(floor, (int, float)) and floor not in protected:
-                costs = stock.refill_costs(floor)
+            closing = action.get('closing_kwh', 0.)
+            if (action['mode'] == 'ontladen' and isinstance(floor, (int, float))
+                    and isinstance(closing, (int, float)) and (floor, closing) not in protected):
+                costs = stock.refill_costs(floor, closing)
                 if costs:
-                    protected[floor] = stock.lots[:-len(costs)]
+                    end = len(stock.lots) - bool(closing)
+                    protected[floor, closing] = stock.lots[:end-len(costs)] + stock.lots[end:]
 
-    def remaining_floor(floor):
-        if floor not in protected:
-            return floor
-        return previous['reserve'] + sum(q for q, _ in protected[floor])
+    def remaining_bounds(floor, closing):
+        if not isinstance(floor, (int, float)) or not isinstance(closing, (int, float)):
+            return None, 0.
+        lots = protected.get((floor, closing))
+        if lots is None:
+            return floor, closing
+        return previous['reserve'] + sum(q for q, _ in lots), lots[-1][0] if closing else 0.
 
     for action, hours in elapsed:
         if action['mode'].startswith('laden'):
@@ -274,7 +296,8 @@ def observed_stock(previous, now, energy, reserve, minimum):
             stock.charge(action['grid_kw'] * hours * charge_scale, action['import_price'])
         elif action['mode'].startswith('ontladen'):
             stock.discharge(action['power'] * hours * discharge_scale,
-                            action['sale_price'], minimum, remaining_floor(action.get('refill_floor')))
+                            action['sale_price'], minimum, *remaining_bounds(
+                                action.get('refill_floor'), action.get('closing_kwh', 0.)))
     if stock.reserve > reserve:
         # Full-cycle accounting exposes stock previously hidden by the reserve.
         # Retain purchased FIFO lots and realized debt; a policy migration is
@@ -303,10 +326,10 @@ def observed_stock(previous, now, energy, reserve, minimum):
             # This extra draw is not evidence of a sale at any tariff.
             credit = stock.credit
             for boundary in sorted(protected, reverse=True):
-                floor = remaining_floor(boundary)
+                floor, closing = remaining_bounds(*boundary)
                 amount = stock.energy - max(energy, floor)
                 if amount > 1e-9:
-                    stock.discharge(amount, 0., minimum, floor)
+                    stock.discharge(amount, 0., minimum, floor, closing)
             stock.discharge(stock.energy - energy, 0., minimum)
             stock.credit = credit
     stock.energy = energy
@@ -366,7 +389,7 @@ def charge_stock(stock, slots, start, end, mode, max_charge):
     return ceiling
 
 
-def execution_actions(windows, slots, max_charge, max_discharge, *, refill_floor=None):
+def execution_actions(windows, slots, max_charge, max_discharge, *, refill_floor=None, closing_kwh=0.):
     actions = []
     for window in windows:
         # Standby does not establish a sale or a completed discharge phase.
@@ -390,4 +413,6 @@ def execution_actions(windows, slots, max_charge, max_discharge, *, refill_floor
                 import_price=slot['import_price'], export_price=slot['export_price']))
             if mode == 'ontladen' and refill_floor is not None:
                 actions[-1]['refill_floor'] = refill_floor
+                if closing_kwh:
+                    actions[-1]['closing_kwh'] = closing_kwh
     return sorted(actions, key=lambda a: a['start'])

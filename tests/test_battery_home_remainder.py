@@ -413,6 +413,59 @@ class HomeRemainderTest(unittest.TestCase):
                 self.assertGreaterEqual(min(e for _, e, _ in trace), 6.1 - 1e-8)
             return [(w['mode'], w['start'][11:19], w['end'][11:19]) for w in windows if w['mode'] != 'accu_uit']
         return refresh
+
+    def test_idle_restart_protects_closing_lot_during_replay_and_settlement(self):
+        for unknown in ([0, 4], []):
+            with self.subTest(unknown=unknown):
+                self.setUp()
+                c = self.h.c
+                lots = [[.6, .40], [.7, .256], [.8, .26], [.8, .266], [.1, .40]]
+                refresh = self.idle_restart(lots=lots, unknown=unknown)
+                c._battery_margin_state['energy'] = 7.
+                for minutes, soc, start in ((0, 90., '16:30:00'), (5, 90., '16:35:00'), (30, 82., '17:00:00')):
+                    windows = refresh(minutes, soc=soc, demand=1.6, price=.30)
+                    self.assertEqual(windows, [('ontladen', start, '17:56:15')])
+                    state = json.loads(json.dumps(c._battery_margin_state))
+                    self.assertEqual(state['lots'][0], lots[0])
+                    self.assertEqual(state['lots'][-1], lots[-1])
+                    if minutes == 30:
+                        self.assertAlmostEqual(state['credit'], -.01428 + .7 * .024 + .1 * .02)
+                    c._battery_margin_state = state
+                self.assertFalse(refresh(87, soc=67., demand=1.6, price=.30))
+                state = c._battery_margin_state
+                self.assertEqual(state['lots'], [lots[0], lots[-1]])
+                self.assertEqual(state['unattributed_lots'], [0, 1] if unknown else [])
+
+    def test_idle_restart_closing_lot_does_not_waive_profit_or_provenance(self):
+        for price, legacy in ((.27, False), (.30, True)):
+            with self.subTest(price=price, legacy=legacy):
+                self.setUp()
+                refresh = self.idle_restart(lots=[[.6, .40], [2.3, .266], [.1, .40]],
+                                            unknown=[0, 2], legacy=legacy)
+                self.h.c._battery_margin_state['energy'] = 7.
+                self.assertFalse(refresh(soc=90., demand=1.6, price=price))
+
+    def test_idle_restart_all_proven_stock_keeps_full_profitable_discharge(self):
+        refresh = self.idle_restart(lots=[[2., .266], [1., .40]], unknown=[], reserve=61.)
+        self.h.c._battery_margin_state['energy'] = 7.1
+        for minutes, start in ((0, '16:30:00'), (5, '16:35:00')):
+            self.assertEqual(refresh(minutes, soc=91., demand=1.6, price=.45),
+                             [('ontladen', start, '18:22:30')])
+
+    def test_idle_restart_expensive_last_purchase_needs_proof_even_at_high_price(self):
+        for unknown, end in (([0], '18:00:00'), ([0, 4], '17:56:15')):
+            with self.subTest(unknown=unknown):
+                self.setUp()
+                refresh = self.idle_restart(lots=[[.6, .40], [.7, .256], [.8, .26], [.8, .266], [.1, .40]],
+                                            unknown=unknown)
+                self.h.c._battery_margin_state['energy'] = 7.
+                self.assertEqual(refresh(soc=90., demand=1.6, price=.45), [('ontladen', '16:30:00', end)])
+
+    def test_idle_restart_does_not_shorten_a_profitable_measured_refill(self):
+        refresh = self.idle_restart(lots=[[.7, .40], [.7, .256], [.8, .26], [.8, .266]])
+        self.h.c._battery_margin_state['energy'] = 7.
+        self.assertEqual(refresh(soc=90., demand=1.6, price=.30), [('ontladen', '16:30:00', '17:56:15')])
+
     def test_idle_restart_nonlive_refresh_cannot_spend_lost_ledger(self):
         refresh = self.idle_restart()
         self.assertTrue(refresh())
