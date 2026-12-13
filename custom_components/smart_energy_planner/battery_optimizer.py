@@ -37,6 +37,7 @@ class BatteryScore:
     reserve_grid_cost: float = 0.
     partial_solar_basis: float | None = None  # Foregone export; never a historical grid cost.
     peak_home_tariff: float = 0.
+    measured_cost: float | None = None  # FIFO cost of metered household discharge only.
 
 
 @dataclass(slots=True)
@@ -1004,10 +1005,25 @@ def evaluate_battery_plan(slots, windows, *, now, initial, capacity, max_charge,
     if any(batch.value + 1e-9 < batch.used * (batch.cost / batch.bought + minimum_profit)
            for batch in batches):
         return reject('grid_minimum_profit')
+    # Use the same FIFO order as MarginStock.discharge, without touching the
+    # ledger or changing the grid bill. Never value an unproven remainder.
+    measured_cost = None
+    refill = (fixed_history or {}).get('refill_lots')
+    if refill and initial > stock + 1e-9 and all(w['mode'] in (HOME, IDLE) for w in windows):
+        remaining = initial - stock
+        purchase = 0.
+        for quantity, price in refill:
+            used = min(remaining, quantity)
+            purchase += used * price
+            remaining -= used
+            if remaining <= 1e-9:
+                measured_cost = purchase
+                break
     unspent_grid = sum(quantity for quantity, batch in inventory if batch is not None)
     return BatteryScore(cost, peak, stock, switches, incomplete_grid_fill or grid_fill,
                         completed_solar_fill, topup_completed, unspent_grid, sum(batch.used for batch in batches),
-                        retained_initial, completed_grid_fill, reserve_grid_cost, pv_peak_basis, peak_home_tariff)
+                        retained_initial, completed_grid_fill, reserve_grid_cost, pv_peak_basis, peak_home_tariff,
+                        measured_cost)
 
 
 def optimize_battery_plan(*, candidates, simulate, settings, clock=monotonic,
@@ -1218,10 +1234,29 @@ def optimize_battery_plan(*, candidates, simulate, settings, clock=monotonic,
                            if s.get('price_known', True) and isfinite(s['import_price'])), default=0.)
         return new.cost + gap * max(0., replacement)
 
-    def strictly_better(trial, previous):
+    def strictly_better(trial, previous, *, fresh_preference=None):
         # Compare actual executable commands only, not differing forecast-only tails.
         clear, cloud = trial[3]
         old_clear, old_cloud = previous[3]
+        if all(s is not None and s.measured_cost is not None for s in (clear, cloud, old_clear, old_cloud)):
+            # Both draw from proven purchases. Price the consumed quantities
+            # instead of requiring equal end stock or treating them as free.
+            deltas = [new.cost + new.measured_cost - old.cost - old.measured_cost
+                      for new, old in ((clear, old_clear), (cloud, old_cloud))]
+            extra_switches = clear.switches - old_clear.switches
+            return (max(deltas) <= 1e-9
+                    and .5 * sum(deltas) + extra_switches * _SWITCH_COST < -.01 - 1e-9)
+        if fresh_preference is not None:
+            # Required charge targets have already been checked by assess().
+            # A transient stock peak is not a saving on the executable bill.
+            nominal, value, cloudy, _ = trial
+            return (nominal.cost <= previous[0].cost + 1e-9
+                    and cloudy.cost <= previous[2].cost + 1e-9
+                    and nominal.end >= previous[0].end - EPSILON
+                    and cloudy.end >= previous[2].end - EPSILON
+                    and (value < previous[1] - .01 or (fresh_preference > incumbent_preference
+                        and nominal.peak >= previous[0].peak - EPSILON
+                        and value <= previous[1] + 1e-9)))
         if cloud is None or old_cloud is None:
             return False
         clear_cost = comparable_cost(clear, old_clear)
@@ -1410,16 +1445,7 @@ def optimize_battery_plan(*, candidates, simulate, settings, clock=monotonic,
             elif candidate[0] == 'reserve_only':
                 reserve_only = candidate
                 reserve_has_commands = any(w['mode'] != IDLE for w in windows)
-            elif (incumbent is None or (
-                        # Required charge targets have already been checked by assess().
-                        # A transient stock peak is not a saving on the executable bill.
-                        nominal.cost <= incumbent[0].cost + 1e-9
-                        and cloudy.cost <= incumbent[2].cost + 1e-9
-                        and nominal.end >= incumbent[0].end - EPSILON
-                        and cloudy.end >= incumbent[2].end - EPSILON
-                        and (value < incumbent[1] - .01 or (preference > incumbent_preference
-                            and nominal.peak >= incumbent[0].peak - EPSILON
-                            and value <= incumbent[1] + 1e-9)))):
+            elif incumbent is None or strictly_better(trial, incumbent, fresh_preference=preference):
                 best, incumbent = candidate, trial
                 best_has_commands = any(w['mode'] != IDLE for w in windows)
                 incumbent_preference = preference

@@ -398,7 +398,8 @@ class HomeRemainderTest(unittest.TestCase):
             def rows(value, key):
                 return [dict(start=(start + timedelta(minutes=15*i)).isoformat(),
                              end=(start + timedelta(minutes=15*(i+1))).isoformat(),
-                             price_known=True, **{key: value}) for i in range(10)]
+                             price_known=True, **{key: value[i] if isinstance(value, list) else value})
+                        for i in range(10)]
 
             data = dict(upcoming_energy_price_windows=rows(price, 'price'),
                         upcoming_export_price_windows=rows(.01, 'price'),
@@ -413,6 +414,30 @@ class HomeRemainderTest(unittest.TestCase):
                 self.assertGreaterEqual(min(e for _, e, _ in trace), 6.1 - 1e-8)
             return [(w['mode'], w['start'][11:19], w['end'][11:19]) for w in windows if w['mode'] != 'accu_uit']
         return refresh
+
+    def test_measured_home_values_larger_purchase_on_restart_and_replan(self):
+        for published in (False, True):
+            with self.subTest(published=published):
+                self.setUp()
+                c = self.h.c
+                refresh = self.idle_restart(lots=[[.1, .40], [.5, .348], [2.3, .266], [.1, .40]],
+                                            unknown=[0, 3])
+                c._battery_margin_state['energy'] = 7.
+                workers = []
+                c._start_background_battery_search = lambda *args: workers.append(args)
+                if published:
+                    short = refresh(soc=90., demand=1., price=[.27]*6 + [.38]*4)
+                    self.assertEqual(short, [('ontladen', '18:00:00', '19:00:00')])
+                prices = [.35]*6 + [.38]*4
+                result = refresh(soc=90., demand=1., price=prices)
+                if published:
+                    worker, args = workers[-1]
+                    selected, reason = worker._select_battery_plan(**args, diagnostics=set(),
+                        background_search=True, stop_requested=lambda: False)
+                    self.assertEqual(reason, 'plan_improved')
+                    c._background_battery_proposal = selected[4]
+                    result = refresh(soc=90., demand=1., price=prices)
+                self.assertEqual(result, [('ontladen', '16:30:00', '18:48:00')])
 
     def test_idle_restart_protects_closing_lot_during_replay_and_settlement(self):
         for unknown in ([0, 4], []):

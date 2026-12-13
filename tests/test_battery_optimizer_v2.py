@@ -548,6 +548,29 @@ class OptimizerScoreTest(unittest.TestCase):
             topup_target=(self.slots[1]['start'], self.slots[1]['end'], 1.))
         self.assertEqual(result[0], options[1])
 
+    def test_measured_home_counts_used_lots_and_switches_in_both_orders(self):
+        short, long = ('measured_home', 1), ('measured_home', 2)
+        for demand, tariff, improves in ((1., .36, True), (.25, .28, False)):
+            self.slots = [self.slot(0, solar=0, demand=1., tariff=.38),
+                          self.slot(1, solar=0, demand=1., tariff=.21),
+                          self.slot(2, solar=0, demand=demand, tariff=tariff)]
+            first = self.window(0, 'ontladen')
+            windows = {short: [first], long: [first, self.window(2, 'ontladen')]}
+            history = dict(basis=.26, home_basis=.26, refill_lots=((1., .25), (1., .26)))
+            for order in ((short, long), (long, short)):
+                with self.subTest(order=order, tariff=tariff):
+                    kwargs = dict(candidates=order, simulate=windows.__getitem__, clock=lambda: 0.,
+                        candidate_settings=lambda _: dict(fixed_history=history, discharge_floor=5.),
+                        settings=dict(slots=self.slots, now=self.now, initial=7., capacity=8.,
+                                      max_charge=2., max_discharge=2., fallback_reserve=5., minimum_profit=.02))
+                    # A marginal saving cannot pay for two more switches,
+                    # but the shorter plan cannot worsen either energy bill.
+                    winner = long if improves else order[0]
+                    self.assertEqual(optimize_battery_plan(**kwargs)[0], winner)
+                    other = short if winner == long else long
+                    self.assertEqual(optimize_battery_plan(**kwargs, held_plan=windows[other]),
+                                     (other, 'manual_plan_selected'))
+
     def test_dispatch_cost_beats_transient_peak_in_either_candidate_order(self):
         early, late = ('early', None), ('late', None)
         for first, last, expected in ((.65, .30, early), (.30, .65, late)):

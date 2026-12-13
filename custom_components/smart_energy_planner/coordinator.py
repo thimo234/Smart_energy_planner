@@ -3327,7 +3327,12 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
             # even a losing extra trial can crowd out a refill.
             saved = getattr(self, '_battery_plan_for_revalidation', None)
             previous = published_plan or (saved[0] if saved else ())
-            if ((recipe is not None or not command_key(previous, now))
+            # A published measured discharge has no refill to crowd out. Let
+            # the worker compare other proven slices of the same metered stock.
+            compare_measured = (background_search and incumbent_recipe
+                and incumbent_recipe[0] == 'measured_home'
+                and not any(battery_direction(w['mode']) == 'charge' for w in previous))
+            if ((recipe is not None or compare_measured or not command_key(previous, now))
                     and not bounded_pending and not keep_full_boundary and initial > reserve + .005
                     and not getattr(self, '_battery_require_profitable_cycle', False)
                     and (recipe is None or recipe[0] == 'measured_home')):
@@ -3935,10 +3940,12 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                 if ((held or fixed_recipe[0] == 'measured_home') and adjusted_floor(variant)
                         and held < fallback_reserve <= initial + 1e-9
                         and not getattr(self, '_battery_require_profitable_cycle', False)):
-                    refill = stock.refill_costs(fallback_reserve, _closing_kwh(fixed_recipe))
+                    refill = stock.refill_lots(fallback_reserve, _closing_kwh(fixed_recipe))
                     if refill:
-                        history['home_basis'] = max(refill)
-                    elif (refill == [] and fixed_kind == 'partial_overnight_refill'
+                        history['home_basis'] = max(price for _, price in refill)
+                        if fixed_recipe[0] == 'measured_home':
+                            history['refill_lots'] = refill
+                    elif (refill == () and fixed_kind == 'partial_overnight_refill'
                           and abs(initial - fallback_reserve) <= 1e-9):
                         # No purchase measured yet. Only a simulated import above
                         # this protected floor may start a new household basis.
@@ -3955,8 +3962,9 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                 floor = adjusted_floor(variant)
                 stock = observed_stock(getattr(self, '_battery_margin_state', None), now,
                     initial, reserve, plan['battery_min_profit'])
-                basis = max(stock.refill_costs(floor, _closing_kwh(recipe_of(variant))))
-                return dict(fixed_history=dict(basis=basis, home_basis=basis),
+                refill = stock.refill_lots(floor, _closing_kwh(recipe_of(variant)))
+                basis = max(price for _, price in refill)
+                return dict(fixed_history=dict(basis=basis, home_basis=basis, refill_lots=refill),
                             allow_refill_backed_discharge=False, committed_full=False,
                             fallback_reserve=floor, discharge_floor=floor)
             pv_reserve_cost = None

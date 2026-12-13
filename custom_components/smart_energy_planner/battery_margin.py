@@ -110,6 +110,10 @@ class MarginStock:
         return reversed(floors)
 
     def refill_costs(self, floor, closing=0.):
+        lots = self.refill_lots(floor, closing)
+        return None if lots is None else [cost for _, cost in lots]
+
+    def refill_lots(self, floor, closing=0.):
         """Prove a contiguous purchase between whole protected lots."""
         if floor <= self.reserve + 1e-9:
             return None
@@ -133,7 +137,7 @@ class MarginStock:
                     price = self.lots[-1][1]
                     if price is None or not isfinite(price) or price <= max(costs):
                         return None
-                return costs
+                return tuple((q, price) for q, price in self.lots[index:end])
             if index < end:
                 offset += self.lots[index][0]
         return None

@@ -52,6 +52,15 @@
   zijn; de besparing moet na schakelkosten de bestaande keuzedrempel overschrijden.
   Laadverplichtingen en een opnieuw geldig bevonden handkeuze blijven gelden.
   De lagere prognose is geen garantie bij live weer.
+- Uitzondering voor twee zuivere huisontladingen uit aantoonbaar gemeten
+  netinkoop: minder eindvoorraad mag als de besparing dat rechtvaardigt.
+  De planner telt per zonprognose de FIFO-inkoopwaarde van het werkelijk
+  gesimuleerde verbruik bij de netkosten. Geen van beide uitkomsten mag
+  verslechteren. Gemiddeld moet na € 0,01 per extra schakeling meer dan
+  € 0,01 voordeel overblijven. Bij onvoldoende verschil blijft de bestaande
+  keuze staan. Dit geldt ook voor herbeoordeling door de achtergrondzoeker.
+  De ingestelde winstmarge, reserve, beschermde begin- en eindpartijen en
+  handkeuze blijven gelden. Lokaal getoetst; live werking nog te bevestigen.
 - Bij een al gepubliceerd, nog niet gestart automatisch laadblok vergelijkt
   de achtergrondzoeker ook volledig bijladen vanaf de gemeten voorraad,
   zonder voorafgaand ontladen. Bij publicatie wordt het voorstel opnieuw
