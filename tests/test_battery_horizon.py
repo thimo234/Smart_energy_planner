@@ -1,10 +1,10 @@
 """Automatic command publication, not just the forecast or the winning score."""
 import unittest
 from datetime import datetime, timedelta
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 from test_battery_energy_accounting import coordinator, replay_full_plan
 now = datetime.fromisoformat('2026-12-13T21:00:00+01:00')
-def scenario(prices, demand, lots, unknown, minute=0, live=True, inst=None):
+def scenario(prices, demand, lots, unknown, minute=0, live=True, inst=None, soc=91.):
     start = now + timedelta(minutes=minute)
     def rows(values, step, field):
         return [dict(start=(now + i * step).isoformat(), end=(now + (i + 1) * step).isoformat(),
@@ -20,12 +20,12 @@ def scenario(prices, demand, lots, unknown, minute=0, live=True, inst=None):
         inst._discharge_session_started = True
         inst._battery_cycle_state_restored_recent = True
         inst._battery_grid_charge_price = .357
-        inst._battery_margin_state = dict(at=start.isoformat(), energy=7.1, reserve=4.,
+        inst._battery_margin_state = dict(at=start.isoformat(), energy=round(soc / 10 - 2, 9), reserve=4.,
             credit=0., lots=lots, actions=[], pending_actions=[], provenance_version=1,
             unattributed_lots=unknown)
         inst._start_background_battery_search = Mock()
     _, slots, result = replay_full_plan(timestamp=start.isoformat(), fixture_data=data,
-        soc=91., reserve=60., max_charge=2.5, profit=.02, isolated_cycles=True,
+        soc=soc, reserve=60., max_charge=2.5, profit=.02, isolated_cycles=True,
         snapshot_exports=True, instance=inst, live_battery_replan=live)
     inst.data = result
     return inst, slots, result
@@ -34,6 +34,44 @@ def scenario(prices, demand, lots, unknown, minute=0, live=True, inst=None):
 class HorizonTests(unittest.TestCase):
     prices = [.35]*3 + [.31]*2 + [.21]*2 + [.3]*5 + [.434]*4 + [.33]*11
     demand = [1.]*3 + [0.]*9 + [1.]*4 + [0.]*11
+
+    def test_refill_requires_net_saving_in_both_forecasts(self):
+        namespace = coordinator()._build_plan_for_horizon.__globals__
+        optimizer = namespace['optimize_battery_plan'].__globals__
+        score = optimizer['BatteryScore']
+        def pair(a, b, cost=None):
+            def forecast(bill):
+                return score(bill, 0., 4., 0, False, False, refill_cost=cost)
+            return forecast(a), (a + b) / 2 + (cost or 0.), forecast(b)
+        wins = optimizer['_beats_priced_refill']
+        ordinary = pair(-.10, -.10)
+        self.assertFalse(wins(pair(-.35, -.19, .10), ordinary))
+        self.assertFalse(wins(pair(-.21, -.21, .10), ordinary))
+        self.assertTrue(wins(pair(-.22, -.22, .10), ordinary))
+        self.assertTrue(wins(ordinary, pair(-.18, -.18, .10)))
+
+    def test_partial_refill_prices_proven_opening_stock(self):
+        prices = [.32]*3 + [.29]*2 + [.21]*2 + [.3]*5 + [.37]*4 + [.33]*11
+        demand = [1.]*3 + [0.]*9 + [1.]*4 + [0.]*11
+        lots = [[.1, .4], [.75, .266], [.15, .26], [.2, .4]]
+        # Keep the real foreground candidate limit, independent of CPU load.
+        namespace = coordinator()._build_plan_for_horizon.__globals__
+        optimize = namespace['optimize_battery_plan']
+        def deterministic(**kwargs):
+            return optimize(**{**kwargs, 'clock': lambda: 0.})
+        with patch.dict(namespace, optimize_battery_plan=deterministic):
+            for live in (False, True):
+                with self.subTest(live=live):
+                    _, _, result = scenario(prices, demand, lots, [0, 3], soc=72., live=live)
+                    active = [w for w in result.planned_battery_mode_windows if w['mode'] != 'accu_uit']
+                    self.assertEqual([w['mode'] for w in active[:2]], ['ontladen', 'laden_van_net'])
+                    self.assertEqual(active[0]['start'][11:16], '21:00')
+                    self.assertEqual(active[0]['end'][11:16], '21:54')
+                    self.assertEqual(active[1]['start'][11:16], '02:00')
+                    self.assertTrue(any(w['mode'] == 'ontladen' and w['start'][11:16] == '09:00'
+                                        for w in active + list(result.estimated_battery_mode_windows)))
+            _, _, unknown = scenario(prices, demand, lots, [0, 1, 2, 3], soc=72.)
+            self.assertNotEqual(unknown.planned_battery_mode_windows[0]['mode'], 'ontladen')
 
     def test_accounted_opening_outweighs_stale_session_price(self):
         _, _, result = scenario(self.prices, self.demand, [[3.1, .266]], [], 37)

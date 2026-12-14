@@ -6,6 +6,7 @@ from bisect import bisect_right
 from datetime import date, datetime, timedelta
 from copy import copy
 from dataclasses import replace
+from itertools import islice, zip_longest
 from math import isfinite
 import asyncio
 import logging
@@ -3337,14 +3338,20 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                     and not getattr(self, '_battery_require_profitable_cycle', False)):
                 yield from sorted(measured_bands(paired=True), key=lambda row: row[2])[:2]
 
-        def measured_refills():
+        def refills_for_band(held, closing, basis):
             # A cheap band can be consumed before the refill even if
             # the lots surrounding it cannot earn their margin yet.
-            for held, closing, basis in refill_bands():
-                for block, _ in self._joint_overnight_grid_refills(plan, held, measured_basis=basis):
-                    yield 'partial_overnight_refill', block, (
-                        'partial_overnight_refill', instant(block['start']), instant(block['end']),
-                        held, held, closing)
+            for block, _ in self._joint_overnight_grid_refills(plan, held, measured_basis=basis):
+                yield 'partial_overnight_refill', block, (
+                    'partial_overnight_refill', instant(block['start']), instant(block['end']),
+                    held, held, closing)
+
+        def measured_refills():
+            # Try both draw depths before spending the bounded search on
+            # different charging times for the same depth.
+            bands = [refills_for_band(*band) for band in sorted(refill_bands())]
+            for choices in zip_longest(*bands):
+                yield from (choice for choice in choices if choice is not None)
 
         def candidates(recipe=None):
             if bounded_done:
@@ -3525,6 +3532,7 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                 # Preserve the cheapest existing matched-stock proposal under
                 # the deadline before spending it on the broader joint search.
                 first_partial = next(partial, None) if recipe is None and not bounded_pending else None
+                measured = measured_refills() if compare_topup else iter(())
                 prioritized_partial_keys = set()
                 if first_partial is not None:
                     tried_matching_stock = True
@@ -3532,6 +3540,9 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                                  instant(first_partial['end']))
                     if floor is not None:
                         yield 'partial_overnight_refill', first_partial, (*first_key, floor)
+                        # Try one block per measured depth before more variants
+                        # at the same matched-stock floor.
+                        yield from islice(measured, 2)
                         remaining_partial = list(partial)
                         for block in remaining_partial:
                             key = ('partial_overnight_refill', instant(block['start']), instant(block['end']))
@@ -3540,7 +3551,7 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                         partial = iter(remaining_partial)
                 if compare_topup:
                     terminal_floor = floor or reserve
-                    yield from measured_refills()
+                    yield from measured
                     for block, prefill_floor in self._joint_overnight_grid_refills(plan, terminal_floor):
                         yield 'partial_overnight_refill', block, (
                             'partial_overnight_refill', instant(block['start']), instant(block['end']),
@@ -4026,6 +4037,17 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                          if cost is not None)
             acquired_pv = dict(acquired_pv, grid_basis=max(costs, default=None))
 
+        def opening_lots(stock, floor, recipe):
+            if not _measured_refill(recipe):
+                return None
+            closing = _closing_kwh(recipe)
+            if (not closing and abs(floor - stock.reserve) < 1e-9
+                    and not any(stock.unattributed)
+                    and all(price is not None for _, price in stock.lots)
+                    and abs(sum(q for q, _ in stock.lots) - (initial - floor)) < 1e-6):
+                return tuple(stock.lots)
+            return stock.refill_lots(floor, closing)
+
         def scoring_policy(variant):
             need_full_solar = released_solar_fill and not (active_partial and variant[0] == 'partial_solar')
             if variant is fixed_variant or variant is discharge_prefix_variant:
@@ -4062,6 +4084,7 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                         # this protected floor may start a new household basis.
                         history['pending_refill'] = True
                 return {'fixed_history': history,
+                        'opening_lots': opening_lots(stock, fallback_reserve, fixed_recipe),
                         **({'discharge_floor': fallback_reserve, 'committed_full': False}
                            if independent_discharge else {}),
                         'require_solar_completion': need_full_solar,
@@ -4102,7 +4125,12 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                     history = dict(basis=max(refill), home_basis=max(refill))
             # The protected lots are not available to cover tomorrow's
             # demand. Score the actual refill against that demand first.
-            policy = {'protect_opening_stock': True} if _measured_refill(recipe_of(variant)) else {}
+            policy = {}
+            if _measured_refill(recipe_of(variant)):
+                stock = observed_stock(getattr(self, '_battery_margin_state', None), now,
+                    initial, held, plan['battery_min_profit'])
+                policy = dict(protect_opening_stock=True,
+                              opening_lots=opening_lots(stock, fallback_reserve, recipe_of(variant)))
             return {**policy, 'pv_reserve_cost': pv_reserve_cost, 'fixed_history': history,
                     'check_solar_reversal': bool(try_partial_solar and initial > reserve + .005
                         and getattr(self, '_discharge_session_started', False)),

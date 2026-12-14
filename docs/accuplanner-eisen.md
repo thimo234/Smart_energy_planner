@@ -121,6 +121,14 @@ de winsteis bij onbekende voorraad, teruglevering of nieuw ingekochte energie.
   de variant goedkoper zijn dan wachten zonder netinkoop en minstens dezelfde
   eindvoorraad behouden, ook met 25% minder zon. Het werkelijke vergelijkingsbedrag
   tussen goedgekeurde laadblokken bevat de kosten van reserveaanvulling wel.
+  Uitzondering bij een gedeeltelijke nachtlading na huisverbruik van
+  aantoonbaar ingekochte energie: eindigen onder de voorraad bij wachten mag als de volledige
+  verbruikte beginvoorraad tegen FIFO-inkoopprijs wordt meegerekend. Ongebruikte
+  netinkoop compenseert geen verbruikte beginvoorraad. Alleen huisontlading
+  en netladen komen hiervoor in aanmerking. Beide zonprognoses moeten goedkoper
+  zijn dan wachten en niet duurder dan het concurrerende plan. De gemiddelde
+  besparing na schakelkosten moet meer dan één cent bedragen. De fysieke
+  reserve, marge per kWh en bescherming van onbekende voorraad blijven gelden.
   De planner toetst ook een laadduur op basis
   van de verwachte voorraad ná de uitvoerbare ontlading vóór het laadblok.
   Van die voorraad telt alleen het vrij beschikbare deel eerst mee bij de

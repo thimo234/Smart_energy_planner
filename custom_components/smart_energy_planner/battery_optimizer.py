@@ -1,7 +1,7 @@
 """Bounded optimizer over policy-validated battery command schedules."""
 
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from math import isfinite
 from statistics import median
@@ -38,6 +38,8 @@ class BatteryScore:
     partial_solar_basis: float | None = None  # Foregone export; never a historical grid cost.
     peak_home_tariff: float = 0.
     measured_cost: float | None = None  # FIFO cost of metered household discharge only.
+    opening_used_kwh: float = 0.
+    refill_cost: float | None = None  # Opening stock consumed by a priced refill.
 
 
 @dataclass(slots=True)
@@ -713,6 +715,7 @@ def evaluate_battery_plan(slots, windows, *, now, initial, capacity, max_charge,
     # Only the physical reserve (held_floor) can exempt new grid purchases.
     opening_floor = reserve if protect_opening_stock else held_floor
     retained_initial = min(initial, max(0., opening_floor)) if check_margin else 0.
+    opening_left = initial - retained_initial
     inventory = deque([(initial - retained_initial, None)]) if check_margin else deque()
     batches = []
     # For a partial PV trial prove that the *commands* sell the new lot after
@@ -996,6 +999,8 @@ def evaluate_battery_plan(slots, windows, *, now, initial, capacity, max_charge,
                             batch.value += used * unit_value
                         if quantity - used > 1e-9:
                             inventory.appendleft((quantity - used, batch))
+                    # Opening energy precedes all new purchases and solar gains.
+                    opening_left = max(0., opening_left - energy)
                     retained_initial = max(0., retained_initial - remaining)
                 if home > 1e-9:
                     peak_home_tariff = max(peak_home_tariff, tariff_in)
@@ -1022,20 +1027,34 @@ def evaluate_battery_plan(slots, windows, *, now, initial, capacity, max_charge,
     measured_cost = None
     refill = (fixed_history or {}).get('refill_lots')
     if refill and initial > stock + 1e-9 and all(w['mode'] in (HOME, IDLE) for w in windows):
-        remaining = initial - stock
-        purchase = 0.
-        for quantity, price in refill:
-            used = min(remaining, quantity)
-            purchase += used * price
-            remaining -= used
-            if remaining <= 1e-9:
-                measured_cost = purchase
-                break
+        measured_cost = _fifo_cost(refill, initial - stock)
     unspent_grid = sum(quantity for quantity, batch in inventory if batch is not None)
     return BatteryScore(cost, peak, stock, switches, incomplete_grid_fill or grid_fill,
                         completed_solar_fill, topup_completed, unspent_grid, sum(batch.used for batch in batches),
                         retained_initial, completed_grid_fill, reserve_grid_cost, pv_peak_basis, peak_home_tariff,
-                        measured_cost)
+                        measured_cost, initial - opening_left - retained_initial)
+
+
+def _beats_priced_refill(trial, previous):
+    # The objective already includes switching and the mean opening cost.
+    def bill(score):
+        return score.cost + (score.refill_cost or 0.)
+    return (trial[1] < previous[1] - .01 - 1e-9
+            and all(bill(trial[i]) <= bill(previous[i]) + 1e-9 for i in (0, 2)))
+
+
+def _fifo_cost(lots, quantity):
+    """Value only a fully evidenced FIFO prefix; never mutate the ledger."""
+    purchase = 0.
+    for available, price in lots:
+        if price is None or not isfinite(price):
+            return None
+        used = min(quantity, available)
+        purchase += used * price
+        quantity -= used
+        if quantity <= 1e-9:
+            return purchase
+    return None
 
 
 def optimize_battery_plan(*, candidates, simulate, settings, clock=monotonic,
@@ -1112,6 +1131,7 @@ def optimize_battery_plan(*, candidates, simulate, settings, clock=monotonic,
             policy['physical_reserve'] = settings.get('fallback_reserve')
             policy['discharge_floor'] = policy.get('fallback_reserve') or 0.
             policy['allow_refill_backed_discharge'] = False
+        opening_lots = policy.pop('opening_lots', None)
         profit_outlook = policy.pop('profit_outlook', windows)
         if validated_outlook is not None:
             profit_outlook = validated_outlook
@@ -1193,7 +1213,31 @@ def optimize_battery_plan(*, candidates, simulate, settings, clock=monotonic,
                     and (policy.get('fixed_history') or {}).get('home_basis') is not None
                     and all(w['mode'] in (GRID, HOME, IDLE) for w in profit_outlook))
 
+                if reserve_outlook is None:
+                    mark('partial_grid_no_equivalent_savings')
+                    return None
+                normal, cloudy = profit, cloudy_outlook
+                # The forecast may finish below waiting only for an evidenced
+                # home draw before the refill. Never credit unused imports as
+                # restored opening stock. Keep executable bills unmodified.
+                if (partial and opening_lots and first_active == HOME
+                        and all(w['mode'] in (HOME, GRID, IDLE) for w in profit_outlook)
+                        and any(s.end < w.end - EPSILON
+                                for s, w in zip((normal, cloudy), reserve_outlook))):
+                    priced = []
+                    for score, wait in zip((normal, cloudy), reserve_outlook):
+                        used = score.opening_used_kwh
+                        cost = _fifo_cost(opening_lots, max(0., used))
+                        if (cost is None or wait.end > policy['initial'] + 1e-9
+                                or score.end < held_reserve - 1e-9):
+                            mark('partial_grid_no_equivalent_savings')
+                            return None
+                        priced.append(replace(score, refill_cost=cost))
+                    normal, cloudy = priced
+
                 def saves(trial, waiting):
+                    if trial.refill_cost is not None:
+                        return trial.cost + trial.refill_cost < waiting.cost - 1e-9
                     cost = trial.cost - trial.reserve_grid_cost
                     gap = waiting.end - trial.end
                     if gap > EPSILON:
@@ -1206,12 +1250,16 @@ def optimize_battery_plan(*, candidates, simulate, settings, clock=monotonic,
                         cost += gap * trial.peak_home_tariff
                     return cost < waiting.cost - 1e-9
 
-                if (reserve_outlook is None or not saves(profit, reserve_outlook[0])
-                        or not saves(cloudy_outlook, reserve_outlook[1])):
+                if not saves(normal, reserve_outlook[0]) or not saves(cloudy, reserve_outlook[1]):
                     mark('partial_grid_no_equivalent_savings')
                     return None
-                normal, cloudy = profit, cloudy_outlook
                 objective = .5 * (normal.cost + cloudy.cost) + normal.switches * _SWITCH_COST
+                if normal.refill_cost is not None:
+                    objective += .5 * (normal.refill_cost + cloudy.refill_cost)
+                    waiting = .5 * sum(w.cost for w in reserve_outlook) + reserve_outlook[0].switches * _SWITCH_COST
+                    if objective >= waiting - .01 - 1e-9:
+                        mark('partial_grid_no_equivalent_savings')
+                        return None
                 execution_cloud = evaluate_battery_plan(windows=windows, solar_factor=.75,
                     solar_factors=cloudy_solar_factors, **policy) if partial or published_key else cloudy
                 if published_key and execution_cloud is None:
@@ -1245,6 +1293,9 @@ def optimize_battery_plan(*, candidates, simulate, settings, clock=monotonic,
         return new.cost + gap * max(0., replacement)
 
     def strictly_better(trial, previous, *, fresh_preference=None):
+        if ((trial[0].refill_cost is not None or previous[0].refill_cost is not None)
+                and not _beats_priced_refill(trial, previous)):
+            return False
         # Compare actual executable commands only, not differing forecast-only tails.
         clear, cloud = trial[3]
         old_clear, old_cloud = previous[3]
@@ -1368,6 +1419,7 @@ def optimize_battery_plan(*, candidates, simulate, settings, clock=monotonic,
         return rejected_published and command_key(
             windows or (), settings['now'], include_standby=True) == published_key
 
+    priced_partials = []
     best = incumbent = reserve_only = preferred_topup = preferred_partial = None
     validated = {}
     candidate_keys = {}
@@ -1442,6 +1494,8 @@ def optimize_battery_plan(*, candidates, simulate, settings, clock=monotonic,
             if (candidate[0] == 'night_topup' and nominal.night_topup_completed
                   and (preferred_topup is None or value < preferred_topup[0])):
                 preferred_topup = value, candidate
+            elif candidate[0] == 'partial_overnight_refill' and nominal.refill_cost is not None:
+                priced_partials.append((trial, candidate))
             elif candidate[0] == 'partial_overnight_refill':
                 # Equal forecast bills can hide different costs in the commands
                 # actually published. Don't let round-off or generator order
@@ -1472,6 +1526,12 @@ def optimize_battery_plan(*, candidates, simulate, settings, clock=monotonic,
         # A first plan may still use an already validated winner; never run
         # additional simulations after the background deadline.
         active_home_discharge_end = deadline_fallback = None
+    if priced_partials and not complete_refill_found:
+        previous = preferred_partial[0] if preferred_partial else incumbent
+        for trial, candidate in sorted(priced_partials, key=lambda pair: pair[0][1]):
+            if previous is None or _beats_priced_refill(trial, previous):
+                preferred_partial = trial, candidate
+                break
     if complete_refill_found:
         validated = {key: candidate for key, candidate in validated.items()
                      if candidate[0] != 'partial_overnight_refill'}
