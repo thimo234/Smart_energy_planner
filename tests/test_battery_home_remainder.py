@@ -415,6 +415,39 @@ class HomeRemainderTest(unittest.TestCase):
             return [(w['mode'], w['start'][11:19], w['end'][11:19]) for w in windows if w['mode'] != 'accu_uit']
         return refresh
 
+    def test_measured_home_compares_continuous_draw_across_short_price_peaks(self):
+        for published in (False, True):
+            with self.subTest(published=published):
+                self.setUp()
+                c = self.h.c
+                refresh = self.idle_restart(lots=[[.1, .40], [.5, .348], [2.3, .266], [.1, .40], [.1, .40]],
+                                            unknown=[0, 3, 4])
+                c._battery_margin_state.update(energy=7.1, unproven_home=True)
+                workers = []
+                c._start_background_battery_search = lambda *args: workers.append(args)
+                if published:
+                    split = refresh(soc=91., demand=1.8, price=[.30] + [.423]*2 + [.30]*4 + [.423]*3)
+                    self.assertEqual(split, [('ontladen', '16:45:00', '17:15:00'),
+                                             ('ontladen', '18:15:00', '19:00:00')])
+                # An isolated expensive quarter cannot run alone. Keeping the
+                # inverter on across the profitable dip uses all 2.8 metered kWh.
+                prices = [.30] + [.423]*2 + [.40, .40, .42, .40] + [.423]*3
+                result = refresh(soc=91., demand=1.8, price=prices)
+                if published:
+                    worker, args = workers[-1]
+                    selected, reason = worker._select_battery_plan(**args, diagnostics=set(),
+                        background_search=True, stop_requested=lambda: False)
+                    self.assertEqual(reason, 'plan_improved')
+                    c._background_battery_proposal = selected[4]
+                    result = refresh(minutes=1, soc=91., demand=1.8, price=prices)
+                self.assertEqual(len(result), 1)
+                mode, start, end = result[0]
+                self.assertEqual(mode, 'ontladen')
+                self.assertGreaterEqual(start, '16:45:00')
+                self.assertEqual(datetime.fromisoformat('2026-12-12T' + end) -
+                                 datetime.fromisoformat('2026-12-12T' + start), timedelta(minutes=93, seconds=20))
+                self.assertEqual(refresh(minutes=2, soc=91., demand=1.8, price=prices), result)
+
     def test_measured_home_values_larger_purchase_on_restart_and_replan(self):
         for published in (False, True):
             with self.subTest(published=published):

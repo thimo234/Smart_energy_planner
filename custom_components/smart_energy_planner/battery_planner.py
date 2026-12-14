@@ -608,6 +608,33 @@ def order_discharge_price_bands(slots: list[dict[str, Any]]) -> list[dict[str, A
     return ordered
 
 
+def continuous_home_draw(slots, budget, max_discharge_kw):
+    """Best uninterrupted use of a fixed metered purchase, before timing checks.
+
+    Compare only runs spending the same stock, so gross avoided imports rank
+    them equally to net savings. The optimizer still checks the full commands.
+    """
+    best, best_value = {}, 0.
+    for first, slot in enumerate(slots):
+        cursor = slot['start']
+        remaining, value, draw = budget, 0., {}
+        for i in range(first, len(slots)):
+            row = slots[i]
+            amount = min(remaining, max_discharge_kw * row['hours'], -row['net_solar_kwh'])
+            if (row['start'] != cursor or amount <= 0. or not row.get('price_known', True)
+                    or row['import_price'] <= 0.):
+                break
+            draw[cursor] = round(amount, 6)
+            value += amount * row['import_price']
+            cursor = row['end']
+            remaining -= amount
+            if remaining <= 1e-9:
+                if value > best_value + 1e-9:
+                    best, best_value = draw, value
+                break
+    return best
+
+
 def plan_segment_discharge_kwh(
     *,
     slots: list[dict[str, Any]],

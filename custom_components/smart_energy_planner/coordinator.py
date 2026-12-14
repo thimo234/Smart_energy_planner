@@ -55,6 +55,7 @@ from .battery_planner import (
     merge_planned_windows,
     merge_windows,
     normalize_full_battery_charge_mode,
+    continuous_home_draw,
     plan_segment_discharge_kwh,
     reserve_without_charge_opportunity,
     summarize_battery_cycles,
@@ -169,7 +170,13 @@ def _measured_refill(recipe):
                 and isfinite(recipe[5]) and recipe[5] >= 0.)
 
 
+def _continuous_home(recipe):
+    return bool(recipe and recipe[0] == 'measured_home' and len(recipe) in (3, 4) and recipe[-1] == 'continuous')
+
+
 def _closing_kwh(recipe):
+    if _continuous_home(recipe):
+        recipe = recipe[:-1]
     if _measured_refill(recipe):
         return recipe[5]
     if (recipe and recipe[0] == 'measured_home' and len(recipe) == 3
@@ -180,6 +187,8 @@ def _closing_kwh(recipe):
 
 def _refill_floor(recipe):
     if recipe and recipe[0] == 'measured_home':
+        if _continuous_home(recipe):
+            recipe = recipe[:-1]
         if (len(recipe) == 2 or _closing_kwh(recipe)) and type(recipe[1]) in (int, float) and isfinite(recipe[1]):
             return recipe[1]
         return None
@@ -2426,7 +2435,7 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                 grid_prefill=selected[3],
                 bounded_grid_fill=bounded_grid_fill or guarded_wait,
                 bounded_discharge_floor=battery_energy_available_kwh if guarded_wait else refill_floor,
-                closing_kwh=closing_kwh,
+                closing_kwh=closing_kwh, continuous_home=_continuous_home(selected[4]),
                 prefill_discharge_floor=selected[4][4] if bounded_grid_fill and len(selected[4]) == 5 else None,
             )
             if selected[4][0] == 'active_home_replay':
@@ -3436,8 +3445,9 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                     and (recipe is None or recipe[0] == 'measured_home')):
                 for floor, closing, _ in measured_bands():
                     key = ('measured_home', floor, closing) if closing else ('measured_home', floor)
-                    if recipe is None or key == recipe:
-                        yield 'measured_home', None, key
+                    for choice in (key, (*key, 'continuous')):
+                        if recipe is None or choice == recipe:
+                            yield 'measured_home', None, choice
             if recipe is None and not solar_fallback and not bounded_pending and not keep_full_boundary:
                 running, _ = self._battery_block_context(now)
                 if released_solar_fill and running and running[0] == 'charge':
@@ -3825,7 +3835,8 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
             windows = trial._build_mode_windows_from_hourly_plan(
                 **plan, planned_solar_charge_windows=solar, planned_grid_charge_windows=purchased,
                 bounded_grid_fill=bounded_fill, bounded_discharge_floor=bounded_floor,
-                prefill_discharge_floor=prefill_floor, closing_kwh=_closing_kwh(recipe))[0]
+                prefill_discharge_floor=prefill_floor, closing_kwh=_closing_kwh(recipe),
+                continuous_home=_continuous_home(recipe))[0]
             if kind == 'measured_home' and (not any(w['mode'] == 'ontladen' and not w.get('standby') for w in windows)
                     or any(w['mode'] not in ('accu_uit', 'ontladen') for w in windows)):
                 return None
@@ -5839,6 +5850,7 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
         bounded_discharge_floor: float | None = None,
         prefill_discharge_floor: float | None = None,
         closing_kwh: float = 0.,
+        continuous_home: bool = False,
         measured_start: bool = True,
     ) -> tuple[list[dict[str, str | float]], str]:
         # Only remaining demand belongs to the current decision. Allocating a
@@ -6566,9 +6578,13 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                 eligible = [{**s, 'net_solar_kwh': -max(0., min(-s['net_solar_kwh'],
                              max_discharge_kw * s['hours']) - released_plan.get(s['start'], 0.))}
                             for s in eligible if home_profitable(s)]
-            planned_discharge_kwh = plan_segment_discharge_kwh(
-                slots=eligible, available_energy_kwh=discharge_budget_kwh - sum(released_plan.values()),
-                max_discharge_kw=max_discharge_kw, commitment=commitment)
+            uninterrupted = continuous_home and commitment is None and released_kwh <= 1e-9
+            if uninterrupted:
+                planned_discharge_kwh = continuous_home_draw(eligible, discharge_budget_kwh, max_discharge_kw)
+            else:
+                planned_discharge_kwh = plan_segment_discharge_kwh(
+                    slots=eligible, available_energy_kwh=discharge_budget_kwh - sum(released_plan.values()),
+                    max_discharge_kw=max_discharge_kw, commitment=commitment)
             for start, amount in released_plan.items():
                 planned_discharge_kwh[start] = planned_discharge_kwh.get(start, 0.) + amount
             total_segment_battery_demand_kwh = sum(
@@ -6638,6 +6654,10 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                     max_discharge_kw=max_discharge_kw,
                 )
                 has_export_surplus = False
+            elif uninterrupted:
+                # This candidate competes with the normal export/price allocation.
+                forced_export_kwh = {}
+                has_export_surplus = False
             elif (reserve_fallback or sunk_stock_before_refill) and self._cycle_export_enabled:
                 # One shared budget ranks avoidable imports and actual export
                 # revenue together. Cheaper early home demand must not consume
@@ -6672,7 +6692,7 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                 and not any(s['end'] > w['start'] and s['start'] < w['end']
                             for w in charge_windows)]
             # A waived slot may not absorb the strict allocation next to it.
-            if commitment is None and not (released_plan and split_home):
+            if not uninterrupted and commitment is None and not (released_plan and split_home):
                 planned_discharge_kwh = bundle_slot_allocations(
                     home_bundle_candidates, planned_discharge_kwh,
                 )
