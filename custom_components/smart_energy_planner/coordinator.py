@@ -3067,12 +3067,28 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
             return
         stock = observed_stock(previous, now, energy, reserve, minimum)
         floor = _refill_floor(recipe)
-        if not guarded and floor is not None and reserve < floor:
+        if recipe and recipe[0] == 'measured_home' and floor is not None and reserve < floor:
             # Reaching the saved floor proves no purchase. A lost ledger
             # creates a single unpriced lot ending exactly at today's SOC.
-            costs = stock.refill_costs(floor, _closing_kwh(recipe))
-            if costs or (costs == [] and all(cost is not None for _, cost in stock.lots)):
+            closing = _closing_kwh(recipe)
+            costs = stock.refill_costs(floor, closing)
+            if not guarded and (costs or (costs == [] and all(cost is not None for _, cost in stock.lots))):
                 return
+            lost_proof = costs is None
+        else:
+            # An idle replan can replace measured_home and lose its boundaries.
+            # The guard still applies to stock held before the new observation.
+            floor, closing = reserve, 0.
+            lost_proof = guarded
+        if (lost_proof and previous and energy > previous['energy'] + 1e-6
+                and stock.unattributed and stock.unattributed[-1]):
+            # Do not recreate the purchase by treating a new unexplained gain
+            # as a protected tail. Leave later metered purchases intact.
+            offset = stock.reserve
+            for i, (quantity, _) in enumerate(stock.lots):
+                if floor - closing - 1e-9 <= offset < previous['energy'] - closing - 1e-9:
+                    stock.unattributed[i] = True
+                offset += quantity
         # No plan, recipe or retained grid price may turn a missing purchase
         # into free opening stock. Save the observation, not a rejected trial.
         self._battery_margin_state = dict(at=now.isoformat(), energy=energy, reserve=reserve,
@@ -3284,7 +3300,7 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                     and abs(sum(q for q, _ in stock.lots) - (initial - reserve)) < 1e-6):
                 yield reserve, 0., max(price for _, price in stock.lots)
             closings = [0.]
-            if not unproven_home and len(stock.lots) > 1:
+            if len(stock.lots) > 1 and (not unproven_home or stock.unattributed[-1]):
                 quantity, price = stock.lots[-1]
                 # A purchase that is profitable only tomorrow can stay held
                 # during a paired refill. Do not shorten a standalone draw.
@@ -3292,9 +3308,12 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                         slot.get('price_known', True) and float(slot['net_solar_kwh']) < -1e-9
                         and float(slot['import_price']) + 1e-9 >= price + plan['battery_min_profit']
                         for slot in plan['slots'])):
-                    if paired:
-                        for q, cost in reversed(stock.lots[:-1]):
-                            if cost != price:
+                    if paired or stock.unattributed[-1]:
+                        # One adjustment may span several observations. Keep
+                        # all of it out of the measured household purchase.
+                        for i in range(len(stock.lots) - 2, -1, -1):
+                            q, cost = stock.lots[i]
+                            if cost != price or (not paired and not stock.unattributed[i]):
                                 break
                             quantity += q
                     closings.insert(0, quantity)
@@ -3926,7 +3945,7 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
             if fixed_recipe[0] == 'measured_home':
                 # A saved duration is not proof of a purchase. Reject stale or
                 # unrecognised inventory rather than falling back to FIFO.
-                if (not refill_tail or continuing or keep_full_boundary or (unproven_home and _closing_kwh(fixed_recipe))
+                if (not refill_tail or continuing or keep_full_boundary
                         or not observed_stock(getattr(self, '_battery_margin_state', None), now,
                             initial, reserve, plan['battery_min_profit']).refill_costs(saved_floor, _closing_kwh(fixed_recipe))
                         or getattr(self, '_battery_require_profitable_cycle', False)

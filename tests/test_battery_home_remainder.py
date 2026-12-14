@@ -439,6 +439,58 @@ class HomeRemainderTest(unittest.TestCase):
                     result = refresh(soc=90., demand=1., price=prices)
                 self.assertEqual(result, [('ontladen', '16:30:00', '18:48:00')])
 
+    def test_guarded_measured_home_keeps_split_unknown_tail_through_settlement(self):
+        lots = [[.6, .40], [.7, .256], [.8, .26], [.8, .266], [.1, .40], [.1, .40]]
+        refresh = self.idle_restart(lots=lots, unknown=[0, 4, 5])
+        c = self.h.c
+        c._battery_margin_state.update(energy=7.1, unproven_home=True)
+        for minutes, soc, start in ((0, 91., '16:30:00'), (5, 91., '16:35:00'), (30, 83., '17:00:00')):
+            self.assertEqual(refresh(minutes, soc=soc, demand=1.6, price=.30),
+                             [('ontladen', start, '17:56:15')])
+            self.assertNotIn('published_plan_not_revalidated', c.data.battery_plan_rejection_reasons)
+            c._battery_margin_state = json.loads(json.dumps(c._battery_margin_state))
+        self.assertFalse(refresh(87, soc=68., demand=1.6, price=.30))
+        state = c._battery_margin_state
+        self.assertEqual(state['lots'], [lots[0], *lots[-2:]])
+        self.assertEqual(state['unattributed_lots'], [0, 1, 2])
+        self.assertTrue(state['unproven_home'])
+
+    def test_guarded_measured_home_rechecks_proof_and_price(self):
+        lots = [[.6, .40], [.7, .256], [.8, .26], [.8, .266], [.1, .40]]
+        refresh = self.idle_restart(lots=lots, unknown=[0, 4])
+        c = self.h.c
+        c._battery_margin_state['energy'] = 7.
+        self.assertTrue(refresh(soc=90., demand=1.6, price=.30))
+        c._battery_margin_state['unproven_home'] = True
+        self.assertEqual(refresh(5, soc=90., demand=1.6, price=.30),
+                         [('ontladen', '16:35:00', '17:56:15')])
+        self.assertNotIn('published_plan_not_revalidated', c.data.battery_plan_rejection_reasons)
+        self.assertFalse(refresh(10, soc=90., demand=1.6, price=.27))
+        c._battery_margin_state['unattributed_lots'] = list(range(len(lots)))
+        self.assertFalse(refresh(15, soc=90., demand=1.6, price=.30))
+
+    def test_guarded_measured_home_does_not_move_floor_after_unexplained_gain(self):
+        refresh = self.idle_restart(lots=[[.6, .40], [2.3, .266], [.1, .40]], unknown=[0, 2])
+        c = self.h.c
+        c._battery_margin_state.update(energy=7., unproven_home=True)
+        self.assertTrue(refresh(soc=90., demand=1.6, price=.30))
+        self.assertFalse(refresh(5, soc=91., demand=1.6, price=.30))
+        c._battery_margin_state = json.loads(json.dumps(c._battery_margin_state))
+        self.assertFalse(refresh(10, soc=91., demand=1.6, price=.30))
+
+    def test_guarded_idle_replan_cannot_restore_proof_after_unexplained_gain(self):
+        refresh = self.idle_restart(lots=[[.7, .40], [2.3, .266]], unknown=[0])
+        c = self.h.c
+        c._battery_margin_state.update(energy=7., unproven_home=True)
+        for minutes, soc, price in ((0, 90., .30), (5, 90., .27), (10, 91., .30), (15, 91., .30)):
+            with self.subTest(minutes=minutes):
+                windows = refresh(minutes, soc=soc, demand=1.6, price=price)
+                c._battery_margin_state = json.loads(json.dumps(c._battery_margin_state))
+                if minutes == 0:
+                    self.assertTrue(windows)
+                else:
+                    self.assertFalse(windows)
+
     def test_idle_restart_protects_closing_lot_during_replay_and_settlement(self):
         for unknown in ([0, 4], []):
             with self.subTest(unknown=unknown):
