@@ -116,6 +116,7 @@ from .const import (
 )
 from .price_models import PlannerWindow
 from .planner_result import PlannerResult
+from .battery_horizon import optimize_refills
 from .battery_optimizer import (
     MIN_BATTERY_PAUSE,
     battery_direction, battery_timing_context, command_key, enforce_battery_block_timing,
@@ -4340,103 +4341,10 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
         return sorted(options, key=lambda w: (w['price'], instant(w['start'])))[:2]
 
     def _joint_overnight_grid_refills(self, plan, terminal_floor, *, measured_basis=None):
-        """Rank paired stock budgets and contiguous fills over known tariffs.
-
-        This is a proposal search. The normal executable and cloudy replays,
-        rather than these optimistic household estimates, authorize purchases.
-        """
-        now, slots = plan['now'], plan['slots']
-        future = [s for s in slots if instant(s['end']) > instant(now)]
-        initial = plan['initial_usable_energy_kwh']
-        power = plan['max_charge_kw']
-        # Generic full refills have their own trials; a measured opening
-        # band can also create exactly enough room to reach full capacity.
-        ceiling = plan['usable_capacity_kwh'] - (.006 if measured_basis is None else 0.)
-        reserve = plan['no_charge_reserve_kwh']
-        margin = plan['battery_min_profit']
-        outlets = []
-        for s in future:
-            demand = min(plan['max_discharge_kw'] * float(s['hours']), -float(s['net_solar_kwh']))
-            if demand <= 0. or not s.get('price_known', True):
-                continue
-            outlets.append((float(s['import_price']), demand, instant(s['start']), instant(s['end'])))
-        outlets.sort(reverse=True)
-        if len(outlets) < 2 or power <= 0:
-            return []
-
-        def value(outlets, amount):
-            euros = 0.
-            for price, demand, *_ in outlets:
-                used = min(amount, demand)
-                euros += used * price
-                amount -= used
-                if amount <= 1e-9:
-                    break
-            return euros
-
-        last_outlet = max(row[2] for row in outlets)
-        minimum_gap = timedelta(minutes=30)
-        outlet_cache = {}
-        ranked = {}
-        for i, first in enumerate(future):
-            start = instant(first['start'])
-            if start < instant(now) or start + 2 * minimum_gap > last_outlet:
-                continue
-            earlier = [o for o in outlets if o[3] <= start
-                       and (measured_basis is None or o[0] + 1e-9 >= measured_basis + margin)]
-            stock = min(initial - reserve, sum(o[1] for o in earlier))
-            if stock <= .005:
-                continue
-            if measured_basis is not None:
-                # Even a partial evening draw can make a refill worthwhile.
-                # Leave the unspent part in stock for the later demand.
-                draw = min(initial - terminal_floor, stock)
-                if draw <= .005:
-                    continue
-                choices = [(initial - draw, value(earlier, draw))]
-            else:
-                choices = [(initial - stock * f, value(earlier, stock * f))
-                           for f in (1., .875, .75, .625, .5, .375, .25)]
-            cursor, cost, highest = start, 0., -float('inf')
-            for s in future[i:]:
-                if instant(s['start']) != cursor or not s.get('price_known', True):
-                    break
-                end = instant(s['end'])
-                if end + minimum_gap > last_outlet:
-                    break
-                price = float(s['import_price'])
-                highest = max(highest, price)
-                hours = (end - cursor).total_seconds() / 3600.
-                cache_key = end, highest
-                if cache_key not in outlet_cache:
-                    available = [o for o in outlets if o[2] >= end + minimum_gap
-                                 and o[0] + 1e-9 >= highest + margin]
-                    outlet_cache[cache_key] = available, sum(o[1] for o in available)
-                available, demand = outlet_cache[cache_key]
-                if demand < power * .5:
-                    break
-                for remaining, savings in choices:
-                    amount = min((end - start).total_seconds() / 3600. * power,
-                                 ceiling - remaining, demand - max(0., remaining - terminal_floor))
-                    if amount < power * .5 or remaining + amount < terminal_floor:
-                        continue
-                    partial_cost = cost + (amount - (cursor - start).total_seconds() / 3600. * power) * price
-                    if amount <= (cursor - start).total_seconds() / 3600. * power + 1e-9:
-                        continue
-                    score = savings + value(available, remaining + amount - terminal_floor) - partial_cost
-                    key = round(remaining, 6), round(amount, 6)
-                    if key not in ranked or score > ranked[key][0]:
-                        ranked[key] = score, first['start'], amount, remaining
-                cost += hours * power * price
-                cursor = end
-                if (end - start).total_seconds() / 3600. * power >= ceiling - initial + stock:
-                    break
+        """Materialize economic stock decisions using the real PV/grid mix."""
         result = []
-        # Short gaps removed by command timing can leave less headroom
-        # than the ideal draw. Also replay smaller measured refills.
-        limit = 4 if measured_basis is not None else 2
-        for _, start, amount, remaining in sorted(ranked.values(), reverse=True)[:limit]:
-            block = self._contiguous_grid_extension(future, start, amount, power)
+        for start, amount, remaining in optimize_refills(plan, terminal_floor, measured_basis):
+            block = self._contiguous_grid_extension(plan['slots'], start, amount, plan['max_charge_kw'])
             if block:
                 result.append((block[0], remaining))
         return result
@@ -6107,7 +6015,24 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
         unmeasured_draw_kwh = (getattr(self, '_window_receipts', None) or {}).get('half_step', 0.)
         pv_receipt = getattr(self, '_partial_pv_stock', None) or {}
 
+        # A remembered price for the previous session is not an extra lot.
+        # Only the fully reconciled opening can replace it for household use;
+        # never grant this to exports, unidentified stock or future purchases.
+        proven_opening = (bounded_grid_fill and bounded_discharge_floor is not None
+            and abs(bounded_discharge_floor - no_charge_reserve_kwh) < 1e-9
+            and not getattr(self, '_battery_require_profitable_cycle', False)
+            and not (getattr(self, '_battery_margin_state', None) or {}).get('unproven_home')
+            and bool(margin_stock.lots) and not any(margin_stock.unattributed)
+            and all(price is not None for _, price in margin_stock.lots)
+            and abs(sum(q for q, _ in margin_stock.lots)
+                    - (initial_usable_energy_kwh - no_charge_reserve_kwh)) < 1e-6)
+
         def home_profitable(slot):
+            if (proven_opening and first_charge_phase_start is not None
+                    and instant(slot['end']) <= instant(first_charge_phase_start) and margin_stock.lots):
+                return (slot.get('price_known', True) and float(slot['import_price']) > 0
+                        and float(slot['import_price']) + 1e-9 >=
+                        max(price for _, price in margin_stock.lots) + battery_min_profit)
             # Value only the separately metered purchase. Keep all FIFO lots
             # intact for realized profit, export and full-cycle accounting.
             costs = margin_stock.refill_costs(cycle_floor, opening_closing_kwh) if matched_refill else None
@@ -7089,7 +7014,7 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                         elapsed_hours = sum(
                             (min(end, now) - start).total_seconds() / 3600
                             for start, end, price in tail_tariffs
-                            if start < now and home_profitable({"import_price": price})
+                            if start < now and home_profitable({"import_price": price, "end": min(end, now)})
                         )
                         elapsed_budget = min(headroom, elapsed_hours * max_discharge_kw)
                         standby_authorized_kwh += elapsed_budget

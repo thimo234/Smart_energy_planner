@@ -33,6 +33,22 @@
 
 ## Accuplanner v2
 
+De automatische zoekstap voor huisontlading → aaneengesloten netlading →
+huisontlading gebruikt `battery_horizon.optimize_refills`. Voor mogelijke
+laadvensters bepaalt hij de hoeveelheid bij de knikpunten van de cumulatieve
+vraag voor en na het venster, de beschikbare voorraad en de laadruimte. Geen
+vaste percentages of vast avonduur. Dit is een begrensde zoekmethode: de
+voorselectie waardeert huishoudelijk gebruik zonder alle schakelbeperkingen.
+Alleen de bestaande simulatie van opdrachten en vooruitblik mag een voorstel
+goedkeuren. De afzonderlijke routes voor onder meer zon, volledig laden,
+handmatige doelen en actieve sessies blijven bestaan. Geen garantie op een
+wereldwijd optimum of een tweede al uitgegeven cyclus.
+
+Bij een volledig herleidbare beginvoorraad boven de fysieke reserve telt vóór
+die netlading de hoogste geboekte kostprijs plus marge voor huisverbruik,
+niet daarbovenop ook een oude sessieprijs. Dit verleent geen vrijstelling van
+de winsteis bij onbekende voorraad, teruglevering of nieuw ingekochte energie.
+
 - Alle accuconfiguraties gebruiken v2, zowel met uur- als kwartierprijzen. De
   voormalige moduskeuzes zijn verwijderd. Bestaande opties en opgeslagen
   accustatus hoeven niet te worden gewist of gemigreerd.
