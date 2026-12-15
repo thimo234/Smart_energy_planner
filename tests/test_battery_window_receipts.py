@@ -153,7 +153,75 @@ class WindowReceiptTest(unittest.TestCase):
         c._observe_window_energy(hour(5), 5.5, 3., 'battery', step_kwh=.1)
         self.assertAlmostEqual(c._released_window_kwh(hour(5)), .8)
 
-    def test_idle_publication_without_measurement_cancels_receipts_on_disk(self):
+    def test_idle_without_soc_preserves_only_unused_credit_after_reload(self):
+        c = coordinator()
+        c.hass = SimpleNamespace(data={})
+        c.config_entry = SimpleNamespace(entry_id='battery')
+        c._observe_window_energy(hour(0), 4., 3., 'battery', step_kwh=.1)
+        c._publish_window_commands(hour(0), [window(0, 1, 'laden_van_net'), window(2, 3, 'ontladen')])
+        c._observe_window_energy(hour(1), 5.5, 3., 'battery', step_kwh=.1)
+        c._observe_window_energy(hour(3), 5.5, 3., 'battery', step_kwh=.1)
+        self.assertAlmostEqual(c._released_window_kwh(hour(3)), 1.4)
+        c._publish_window_commands(hour(3), [window(3, 4, 'ontladen')], max_draw=3.)
+        c._store_battery_cycle_state_snapshot(hour(3))
+        c._async_refresh_plan = AsyncMock(return_value=SimpleNamespace(status='waiting_for_battery_soc'))
+        c._async_persist_runtime_state = AsyncMock()
+        with patch.object(module.dt_util, 'now', return_value=hour(3.2)):
+            asyncio.run(c._async_update_data())
+        c._async_persist_runtime_state.assert_awaited_once()
+        self.restore(c, hour(3.3))
+        self.assertEqual(c._released_window_kwh(hour(3.3)), 0.)
+        c._observe_window_energy(hour(3.3), 5.5, 3., 'battery', step_kwh=.1)
+        self.assertAlmostEqual(c._released_window_kwh(hour(3.3)), .8)
+
+    def test_continuous_charge_across_gap_keeps_balance_and_high_water_mark(self):
+        for resumed, expected in ((5., .9), (4.5, .4), (5.4, .9)):
+            with self.subTest(resumed=resumed):
+                c = coordinator()
+                c.hass = SimpleNamespace(data={})
+                c.config_entry = SimpleNamespace(entry_id='battery')
+                c._observe_window_energy(hour(0), 4., 3., 'battery', step_kwh=.1)
+                plan = [window(0, 2, 'laden_van_net'), window(2, 3, 'ontladen')]
+                c._publish_window_commands(hour(0), plan)
+                c._observe_window_energy(hour(.5), 5., 3., 'battery', step_kwh=.1)
+                c._observe_window_energy(hour(.6), None, 3., 'battery')
+                c._publish_window_commands(hour(.6), plan)
+                c._store_battery_cycle_state_snapshot(hour(.6))
+                self.restore(c, hour(.7))
+                c._observe_window_energy(hour(1), resumed, 3., 'battery', step_kwh=.1)
+                self.assertAlmostEqual(sum(lot[3] for lot in c._window_receipts['lots']), expected)
+                c._observe_window_energy(hour(2), max(5., resumed), 3., 'battery', step_kwh=.1)
+                c._observe_window_energy(hour(3), max(5., resumed), 3., 'battery', step_kwh=.1)
+                self.assertAlmostEqual(c._released_window_kwh(hour(3)), expected)
+
+    def test_waiting_publication_retires_temporary_reserve_even_without_report(self):
+        c = coordinator()
+        settings = {'battery_no_charge_min_soc_percent': 70., 'battery_capacity_kwh': 10.}
+        c.config_entry = SimpleNamespace(entry_id='battery', data=settings, options={})
+        c._observe_window_energy(hour(0), 7., 3., 'battery', step_kwh=.1)
+        c._publish_window_commands(hour(0), [window(0, 1, 'laden_van_net'), window(2, 3, 'ontladen')])
+        c._observe_window_energy(hour(1), 8., 3., 'battery', step_kwh=.1)
+        self.assertAlmostEqual(c._window_receipts['lots'][0][3], .9)
+        settings['battery_no_charge_min_soc_percent'] = 82.
+        c._hold_window_commands(c._window_receipts, hour(2))
+        settings['battery_no_charge_min_soc_percent'] = 70.
+        c._observe_window_energy(hour(3), 8., 3., 'battery', step_kwh=.1)
+        self.assertEqual(c._released_window_kwh(hour(3)), 0.)
+
+    def test_refill_during_gap_cannot_recreate_old_stock_or_inherit_expiry(self):
+        c = coordinator()
+        c._observe_window_energy(hour(0), 4., 3., 'battery', step_kwh=.1)
+        c._publish_window_commands(hour(0), [window(0, 1, 'laden_van_net'), window(2, 3, 'ontladen')])
+        c._observe_window_energy(hour(1), 5., 3., 'battery', step_kwh=.1)
+        c._observe_window_energy(hour(3), 5., 3., 'battery')
+        c._publish_window_commands(hour(3), [window(3, 4, 'laden_van_net'), window(5, 6, 'ontladen')])
+        c._observe_window_energy(hour(3.5), 5., 3., 'battery', step_kwh=.1)
+        c._observe_window_energy(hour(4), 6., 3., 'battery', step_kwh=.1)
+        self.assertEqual(c._released_window_kwh(hour(4)), 0.)
+        c._observe_window_energy(hour(6), 6., 3., 'battery', step_kwh=.1)
+        self.assertAlmostEqual(c._released_window_kwh(hour(6)), .9)
+
+    def test_idle_publication_without_measurement_withdraws_unmeasured_charge_on_disk(self):
         c = coordinator()
         c.hass = SimpleNamespace(data={})
         c.config_entry = SimpleNamespace(entry_id='battery')

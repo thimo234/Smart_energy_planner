@@ -42,10 +42,16 @@ def recent_sample(sample_at, now, max_age):
 def restore(state, now, max_age):
     """Reject malformed or impossible persisted receipts, independently of cycle state."""
     try:
-        if state['version'] != 2 or not state['half_step'] > 0:
-            return None  # Older snapshots inferred precision and booked forecast power.
+        held = 'held_at' in state
+        if state['version'] != (3 if held else 2):
+            return None  # Old readers must not authorize held stock either.
         at = _time(state['at'])
-        if not at <= _time(now) <= at + max_age:
+        checked = _time(state.get('held_at', state['at']))
+        if not at <= checked <= _time(now) <= checked + max_age:
+            return None
+        if not state['half_step'] and not (held and not state['lots'] and not state['redemptions']):
+            return None
+        if held and 'pending' in state and state['pending'][3] != 0.:
             return None
         if not (state['meter'] and _number(state['energy']) and
                 _number(state['kw']) and state['kw'] > 0.):
@@ -95,19 +101,54 @@ def cap_lots(lots, free):
     return kept
 
 
-def observe(previous, now, energy, kw, meter, step, reserve):
-    """Settle the previous publication before replacing it, using absolute SOC kWh."""
-    if not (_number(energy) and _number(kw) and kw > 0 and meter and _number(step) and step > 0 and _number(reserve)):
+def hold(state, now, reserve=None):
+    """Keep the last measured bounds separate from a refresh without evidence."""
+    if not state:
         return None
     try:
         tick = _time(now)
     except (ValueError, OverflowError):
         return None
+    if tick < _time(state.get('held_at', state['at'])):
+        return None
+    floor = max(state['reserve'], reserve or 0.)
+    kept = cap_lots(state['lots'], state['energy'] - state['half_step'] - floor)
+    held = dict(state, version=3, held_at=tick.isoformat(), reserve=floor, lots=kept)
+    if 'pending' in state:
+        # Keep the high-water mark, not unused charging headroom.
+        held['pending'] = [*state['pending'][:3], 0.]
+        held['anchor'] = max(state['anchor'], floor)
+    return held
+
+
+def observe(previous, now, energy, kw, meter, step, reserve, *, published_at=None):
+    """Settle the previous publication before replacing it, using absolute SOC kWh."""
+    if not (_number(kw) and kw > 0 and meter and _number(reserve)):
+        return None
+    if previous and previous['meter'] != meter:
+        previous = None
+    try:
+        refresh = _time(published_at if published_at is not None else now)
+        tick = _time(now) if now is not None else None
+    except (ValueError, OverflowError):
+        return None
+    interrupted = previous and 'held_at' in previous
+    if (not tick or tick > refresh or not _number(energy) or not _number(step) or not step
+            or interrupted and (tick <= _time(previous['at']) or tick < _time(previous['held_at']))):
+        if not previous or not previous['half_step']:
+            # Commands only: carry their origin, never an estimated baseline.
+            previous = dict(at=refresh.isoformat(), energy=0., kw=kw, meter=meter,
+                            half_step=0., reserve=reserve, draw_from=0., lots=[],
+                            charges=(previous or {}).get('charges', []), redemptions=[])
+        return hold(previous, refresh, reserve)
     half = step / 2.
     low, high = max(0., energy-half), energy+half
     state = dict(version=2, at=tick.isoformat(), energy=energy, kw=kw, meter=meter, half_step=half, reserve=reserve,
                  draw_from=high, charges=[], lots=[], redemptions=[])
-    if not previous or previous['meter'] != meter:
+    if not previous:
+        return state
+    if not previous['half_step']:
+        state['charges'] = previous['charges']
         return state
     left = _time(previous['at'])
     if left > tick:
@@ -130,7 +171,7 @@ def observe(previous, now, energy, kw, meter, step, reserve):
     elapsed = [(c, max(left, _time(c['start'])), min(tick, _time(c['end'])))
                for c in previous['charges'] if left < _time(c['end']) and _time(c['start']) < tick]
     limit = min(kw, previous['kw']) * (tick-left).total_seconds() / 3600
-    sole = (len(elapsed) == 1 and elapsed[0][1:] == (left, tick))
+    sole = len(elapsed) == 1 and elapsed[0][1:] == (left, tick)
     lots = {tuple(lot[:3]): lot[3] for lot in previous['lots']}
     # A net delta spanning charge and other activity can conceal consumption
     # of earlier receipts. Debit the largest compatible draw; never assign an
@@ -159,6 +200,10 @@ def observe(previous, now, energy, kw, meter, step, reserve):
         if continuing:
             limit += pending[3]
         anchor = max(anchor, previous['reserve'], reserve)
+        if interrupted:
+            # Never grant new stock or carry power headroom across a gap.
+            anchor = max(anchor, high)
+            limit = 0.
         gain = max(0., low-anchor)
         if gain <= limit + 1e-9:
             lots[key] = lots.get(key, 0.) + min(gain, limit)
@@ -239,7 +284,7 @@ def publish(state, now, windows, actions=(), max_draw=0.):
 
 def released(state, now):
     """Expiry needs a measurement at/after the end, not just a forecast clock."""
-    if not state:
+    if not state or 'held_at' in state:
         return 0.
     measured, now = _time(state['at']), _time(now)
     if any(max(measured, _time(start)) < min(now, _time(end)) for start, end, _ in state['redemptions']):

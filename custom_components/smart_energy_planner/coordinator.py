@@ -396,11 +396,11 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
         if result.status in ('waiting_for_battery_soc', 'waiting_for_demand_forecast',
                              'planner_runtime_error'):
             # Early idle publications bypass the normal measured-SOC save.
-            # Never reconcile a future reading across this unobserved interruption.
+            # Withdraw future commands, retaining elapsed debits and proven lots.
             updates = {}
             if previous_receipts or getattr(self, '_window_receipts', None):
-                self._window_receipts = None
-                updates['window_receipts'] = None
+                self._hold_window_commands(previous_receipts, dt_util.now())
+                updates['window_receipts'] = self._window_receipts
             if previous:
                 receipt = observed_partial_pv(previous, dt_util.now(), None)
                 if receipt != previous:
@@ -1553,7 +1553,7 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
 
         current = getattr(getattr(self, 'data', None), 'planned_battery_mode_windows', ())
         if inputs["battery_soc_percent"] is None:
-            self._window_receipts = None
+            self._hold_window_commands(getattr(self, '_window_receipts', None), dt_util.now())
             self._invalidate_battery_replan()
             if live and current:
                 self._log_changed_battery_commands(current, (), dt_util.now(), 'waiting_for_battery_soc')
@@ -1599,7 +1599,8 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
         recent = window_receipts.recent_sample(sample_at, now, _BATTERY_CYCLE_STATE_MAX_RESTORE_AGE) if step else None
         self._observe_window_energy(recent, capacity * inputs['battery_soc_percent'] / 100.,
             float(self._config.get(CONF_BATTERY_MAX_CHARGE_KW, DEFAULT_BATTERY_MAX_CHARGE_KW)),
-            [self._config_entity_id(CONF_BATTERY_SOC_SENSOR), capacity], step_kwh=capacity*step/100. if step else None)
+            [self._config_entity_id(CONF_BATTERY_SOC_SENSOR), capacity],
+            step_kwh=capacity*step/100. if step else None, published_at=now)
         tomorrow = now.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
         horizon_end = tomorrow + timedelta(days=1)
         # A published fill can start between refreshes. Preserve that commanded
@@ -2915,14 +2916,21 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
 
         return best_block
 
-    def _observe_window_energy(self, now, energy, kw, meter, *, step_kwh=None):
+    def _hold_window_commands(self, previous, now):
+        self._window_receipts = window_receipts.hold(previous, now, self._window_reserve_kwh())
+        self._publish_window_commands(now, [])
+
+    def _window_reserve_kwh(self):
         config = self._config if hasattr(getattr(self, 'config_entry', None), 'data') else {}
         capacity = float(config.get(CONF_BATTERY_CAPACITY_KWH, DEFAULT_BATTERY_CAPACITY_KWH))
         minimum = float(config.get(CONF_BATTERY_MIN_SOC_PERCENT, DEFAULT_BATTERY_MIN_SOC_PERCENT))
         reserve = float(config.get(CONF_BATTERY_NO_CHARGE_MIN_SOC_PERCENT, minimum))
-        reserve_kwh = capacity * max(minimum, min(100., reserve)) / 100.
+        return capacity * max(minimum, min(100., reserve)) / 100.
+
+    def _observe_window_energy(self, now, energy, kw, meter, *, step_kwh=None, published_at=None):
         self._window_receipts = window_receipts.observe(
-            getattr(self, '_window_receipts', None), now, energy, kw, meter, step_kwh, reserve_kwh)
+            getattr(self, '_window_receipts', None), now, energy, kw, meter, step_kwh, self._window_reserve_kwh(),
+            published_at=published_at)
 
     def _publish_window_commands(self, now, windows, actions=(), max_draw=DEFAULT_BATTERY_MAX_DISCHARGE_KW):
         self._window_receipts = window_receipts.publish(

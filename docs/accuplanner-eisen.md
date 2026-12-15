@@ -233,7 +233,15 @@ geverifieerd is. Lees ook de open punten onderaan.
   (`step` in procentpunten). Decimalen en weergaveprecisie zijn geen meetstap:
   80,5→81,5% op 10 kWh met een opgegeven stap van 0,5 procentpunt bewijst
   slechts 0,05 kWh. Ontbreekt de stap of een betrouwbaar tijdstip, dan geen
-  vrijgave. Herstelde sensorwaarden en oude ontvangstbewijzen zonder deze
+  vrijgave. Bewaar bij meetuitval de oorspronkelijke koppeling en het eerder
+  bewezen saldo apart van de laatste publicatietijd, ook bij een korte herstart.
+  Hervat pas met een nieuw betrouwbaar rapport. Boek wel verbruik maar geen
+  nieuwe winstvrijstelling over het meetgat. Bij één doorlopend laadcommando
+  blijft eerder bewezen voorraad behouden, verminderd met gemeten afname en
+  begrensd door de hoogste reserve tijdens de onderbreking. Het eerder bereikte
+  laadniveau blijft meetellen, ongebruikte laadruimte niet. Zonder betrouwbare beginmeting
+  begint de opbouw pas bij de eerste geldige meting binnen hetzelfde laadblok.
+  Herstelde sensorwaarden en oude ontvangstbewijzen zonder deze
   garanties tellen niet mee. Een opdracht of prognose is geen meetbewijs.
 - Het aanvullen van de geldende reserve levert geen vrij te geven kWh op. Breng
   verbruik en een verhoging van de reserve in mindering. Latere ongebonden lading

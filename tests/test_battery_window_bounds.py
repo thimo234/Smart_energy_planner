@@ -39,12 +39,13 @@ class WindowBoundsTest(unittest.TestCase):
         inputs.setdefault("window_soc_step", 1.)
         slots = inputs.pop("slots", None) or bound.scenario(count=6)
         tariff = inputs.pop('tariff', .15)
+        settings = inputs.pop('settings', {})
         for row in slots:
             row['import_price'] = tariff  # no ordinary profitable discharge or refill
         build = c._build_plan
         with patch.object(c, '_build_plan', side_effect=lambda **kw: build(**kw, window_sample_at=sample, **inputs)), \
              patch.object(c, '_start_background_battery_search'):
-            c.data = bound.replay(c, slots, soc=soc, now=now, live=True)
+            c.data = bound.replay(c, slots, soc=soc, now=now, live=True, **settings)
         return [(max(now, datetime.fromisoformat(w['start'])), datetime.fromisoformat(w['end']))
                 for w in c.data.planned_battery_mode_windows if w['mode'] == 'ontladen' and not w.get('standby')]
 
@@ -56,6 +57,42 @@ class WindowBoundsTest(unittest.TestCase):
         c._publish_window_commands(start, [command(start, end, 'laden_van_net'), command(end, NOW, 'ontladen')])
         c._observe_window_energy(end, end_energy, 2.5, [None, 10.], **kwargs)
         self.adjacent(c)
+
+    def test_interruption_preserves_only_proven_stock_until_fresh_expiry_report(self):
+        for step, age in ((None, 0), (1., 31)):
+            with self.subTest(step=step, age=age):
+                c = self.new()
+                c.config_entry.data['battery_no_charge_min_soc_percent'] = 60.
+                self.earn(c, 6.2, 8.5)
+                before = NOW - timedelta(minutes=30)
+                settings = dict(reserve=60., profit=.02)
+                self.assertEqual(self.plan(c, before, before-timedelta(minutes=age), 85.,
+                                           window_soc_step=step, settings=settings), [])
+                c = self.restart(c, NOW)
+                self.assertEqual(self.plan(c, NOW, NOW-timedelta(minutes=1), 85., settings=settings), [])
+                self.assertAlmostEqual(c._released_window_kwh(NOW), 0.)
+                home = self.plan(c, NOW, NOW, 85., settings=settings)
+                self.assertAlmostEqual(c._released_window_kwh(NOW), 2.2)
+                self.assertTrue(home)
+                self.assertEqual(home[0][0], NOW)
+                self.assertLessEqual(home[-1][1], NOW + timedelta(minutes=44))
+
+    def test_missing_precision_at_start_does_not_move_original_outlet(self):
+        c = self.new()
+        start = NOW - timedelta(hours=4)
+        mid = start + timedelta(minutes=15)
+        end = start + timedelta(hours=1)
+        c._observe_window_energy(start, 7., 2.5, 'soc')
+        c._publish_window_commands(start, [command(start, end, 'laden_van_net'),
+                                           command(end, NOW, 'ontladen')])
+        c._store_battery_cycle_state_snapshot(start)
+        c = self.restart(c, mid)
+        c._observe_window_energy(mid, 7.5, 2.5, 'soc', step_kwh=.1)
+        c._publish_window_commands(mid, [command(mid, end, 'laden_van_net')])
+        c._observe_window_energy(end, 8.5, 2.5, 'soc', step_kwh=.1)
+        c._publish_window_commands(end, [])
+        c._observe_window_energy(NOW, 8.5, 2.5, 'soc', step_kwh=.1)
+        self.assertAlmostEqual(c._released_window_kwh(NOW), .9)
 
     def test_cached_expiry_sample_cannot_extend_published_home(self):
         for restart in (False, True):
