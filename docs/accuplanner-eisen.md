@@ -1,5 +1,43 @@
 # Eisen aan de accuplanner
 
+## Geldende afspraken en voorrang — 15 december 2026
+
+Dit is het eisenbestand, geen verklaring over de geïnstalleerde versie. Een
+nieuw expliciet besluit van de gebruiker gaat voor. Werk dan óók de eerdere
+passages en acceptatievoorbeelden bij en vermeld afwijkingen in code en tests.
+Historische paragrafen, werkstatus en oude testuitslagen zijn geen eisen.
+
+- **Tijd:** geen minimumduur voor een actief blok. De wachttijd van 30 minuten
+  geldt alleen na werkelijk uitschakelen. Zie ‘Actieve blokken en echte stops’.
+- **Prijs:** de ingestelde minimumwinst voor nieuwe energie (bijvoorbeeld
+  2 ct/kWh, gelijkheid voldoet) is iets anders dan de prijsband voor bundelen,
+  de voorkeur voor eerder huisverbruik of de drempel om van plan te wisselen.
+- **Restlading:** automatisch alleen het bewezen restant van de gekoppelde
+  lading na het oorspronkelijke huisvenster vrijstellen. Geen algemene vrijgave
+  bij een hoge SOC, een lege planning of het einde van het laden.
+- **Bijladen:** eerst leegmaken is geen voorwaarde. Toets de nieuwe energie
+  afzonderlijk in de werkelijke vrije ruimte. Onderscheid een rendabele
+  deellading van de volledige aanvulling die de extra reserve kan vrijgeven.
+- **Plankeuze:** vergelijk vandaag ontladen, vannacht bijladen en morgen weer
+  ontladen met bewaren tot morgen, over dezelfde horizon. Kies de betere
+  geldige reeks volgens de v2-regels voor kosten, eindvoorraad en schakelen.
+  Vergelijk uitvoerbare opdrachten, niet alleen de vooruitblik. Benut zo nodig
+  de ruimte tot de ingestelde reserve (bijvoorbeeld 60%); dat percentage is
+  geen verplicht einddoel ongeacht prijs, vraag, vermogen of voorraadbewijs.
+
+### Bekende verschillen bij controle van bf1e36f (geen live controle)
+
+- `battery_optimizer.py` gebruikt `MIN_BATTERY_BLOCK` nog voor actieve duur,
+  ook bij het zoeken naar kandidaten. Dat is niet `MIN_BATTERY_PAUSE`.
+  `test_battery_block_timing` en `test_battery_home_remainder` bevatten nog
+  verwachtingen die een kort nieuw blok afwijzen.
+- `battery_planner.py` gebruikt `PRICE_CONTINUITY_BAND` van 0,015 voor twee
+  verschillende beslissingen. Controleer bij aanpassing ook de verwachtingen
+  in `test_battery_approved_bundling`. Alleen de bundelgrens verandert.
+- Een kort blok toelaten levert op zichzelf geen bewijs van vrijgegeven kWh.
+  Toets het voorraadbewijs en de duur apart voordat een lege planning aan één
+  van beide wordt toegeschreven.
+
 ## Handmatige feedback op een planning
 
 - Per accuplanner zijn er twee knoppen voor planfeedback: `Planning goedkeuren` en `Volgend plan`.
@@ -59,13 +97,14 @@ de winsteis bij onbekende voorraad, teruglevering of nieuw ingekochte energie.
 - Gedeeltelijk netladen wordt over de hele horizon met bekende tarieven
   gezocht, zonder onderscheid tussen dag en nacht. De reserve-, winst- en
   uitvoeringsvoorwaarden hieronder gelden op elk tijdstip.
-  Een alternatief zonneblok moet volledig kunnen
-  vullen. Vergelijk kandidaten op de gepubliceerde opdrachten, kosten en
+  Ook een zelfstandig rendabel gedeeltelijk zonneblok mag meedoen.
+  Vergelijk kandidaten op de gepubliceerde opdrachten, kosten en
   eindvoorraad bij de gewone én 25% lagere zonneprognose, geplande piek-SOC
   en schakelgedrag. Zonder verplicht laaddoel is een hogere tussentijdse SOC
   geen reden om een goedkoper uitvoerbaar plan af te wijzen. Bij automatische
   selectie mogen kosten en eindvoorraad in geen van beide zonprognoses slechter
-  zijn; de besparing moet na schakelkosten de bestaande keuzedrempel overschrijden.
+  zijn, behalve bij de hieronder begrensde voorraadverrekeningen. De besparing
+  moet na schakelkosten de toepasselijke keuzedrempel overschrijden.
   Laadverplichtingen en een opnieuw geldig bevonden handkeuze blijven gelden.
   De lagere prognose is geen garantie bij live weer.
 - Uitzondering voor twee zuivere huisontladingen uit aantoonbaar gemeten
@@ -106,9 +145,10 @@ de winsteis bij onbekende voorraad, teruglevering of nieuw ingekochte energie.
   een aantoonbaar gemeten, rendabele partij vandaag het huis voedt. Toets
   ook kortere laadblokken als de volledige navulling niet past. De ingestelde
   reserve (bijvoorbeeld 60%) is een ondergrens, geen verplicht doel.
-- Zonder gevonden uitvoerbare, rendabele volledige herlading blijft de ingestelde
-  ontlaadreserve (60% in de huidige configuratie) gelden. Een aaneengesloten
-  netlaadblok mag dan gedeeltelijk bijladen, ook als de gemeten SOC
+- Zonder uitvoerbare, rendabele volledige herlading geldt in beginsel de
+  ingestelde ontlaadreserve (nu 60%). Respecteer een al toegekende volledige
+  ontlaadcyclus en de specifieke uitzonderingen voor huisverbruik (zie § 4).
+  Een aaneengesloten netlaadblok mag gedeeltelijk bijladen, ook als de gemeten SOC
   onder de reserve ligt. Alleen het netdeel dat de reserve daadwerkelijk aanvult
   is vrijgesteld van de winsttoets. Boven de reserve mag maximaal 0,5 kWh
   netinkoop ongebruikt overblijven, zowel in de normale prognose als met 25%
@@ -149,9 +189,9 @@ de winsteis bij onbekende voorraad, teruglevering of nieuw ingekochte energie.
   Een gepland blok wordt bij iedere verversing opnieuw getoetst. Verstreken
   tijd telt niet mee en bestaande geldige opdrachten worden niet overgeslagen.
   Zo nodig probeert de planner minder vroeg te
-  ontladen om de extra voorraad van het wachtplan te behouden; die extra
-  voorraad krijgt geen geldwaarde in de vergelijking. Deelinkoop geeft de
-  reserve niet vrij. Bij herberekening wordt de
+  ontladen om de extra voorraad van het wachtplan te behouden. Buiten de
+  expliciete FIFO-uitzonderingen krijgt extra voorraad geen geldwaarde in de
+  vergelijking. Deelinkoop geeft de reserve niet vrij. Bij herberekening wordt de
   resterende inkoop opnieuw getoetst; een afgekeurd restant wordt niet uitgevoerd.
 - Voor nachtelijk netladen gevolgd door zonneladen probeert v2 eerst een kort,
   aaneengesloten netlaadblok dat alleen het verwachte tekort aanvult. Het plan
@@ -186,8 +226,8 @@ de winsteis bij onbekende voorraad, teruglevering of nieuw ingekochte energie.
   opdrachten niet meer kan genereren. Toets de oorspronkelijke eindtijden en
   modi opnieuw met actuele SOC, vermogen, tarieven, reserve en blokpauzes.
   Een achtergrondvoorstel mag een geldig restant alleen vervangen als de
-  uitvoerbare opdrachten aantoonbaar voordeel opleveren zonder verslechtering
-  of extra voorraadverbruik in het nominale of het bewolkte scenario.
+  uitvoerbare opdrachten in beide zonprognoses aan dezelfde v2-vergelijking
+  voldoen, inclusief de begrensde uitzonderingen voor verbruikte beginvoorraad.
   Niet-gepubliceerde prognoseblokken tellen niet mee bij die vergelijking.
   Zonneladen vereist opnieuw bewijs van rendabiliteit uit de bronvariant;
   alleen voldoende zonneoverschot is geen bewijs. Een voltooiingsuitzondering
@@ -196,34 +236,33 @@ de winsteis bij onbekende voorraad, teruglevering of nieuw ingekochte energie.
   herbeoordeling worden voorgesteld; anders blijft het geldige plan staan.
   Bij ontbrekende SOC of verbruiksprognose vervalt de achtergrondzoekslag.
 
-Dit is de blijvende afsprakenlijst voor werkzaamheden aan de accuplanner.
-De eisen hieronder komen uit het gesprek met de gebruiker. Ze beschrijven het
-gewenste gedrag; ze zijn geen verklaring dat alles al geïmplementeerd of live
-geverifieerd is. Lees ook de open punten onderaan.
+## Actieve blokken en echte stops
 
-## Minimumduur van laad-, ontlaad- en uitblokken
-
-- Een nieuw laad- of ontlaadblok duurt minstens 30 minuten. Bij een
-  herberekening telt de verstreken tijd van een lopend blok mee.
-  Een aantoonbaar nog lopende netlading mag ook bij een onvolledige
-  begintijd een korter rendabel restant afmaken. Zonder blokhistorie
-  moet een nog geldige netlaadopdracht dat onderbouwen. De wachttijd
-  na werkelijk uitschakelen blijft gelden.
-- Laden en ontladen mogen direct in elkaar overgaan, in beide richtingen.
-  Schrap of verkort een geldig ontlaadblok niet vanwege een fictieve pauze
-  na laden. Zodra de accu wel uit gaat, mag het volgende actieve blok pas
-  na minstens 30 minuten uit starten. Het resterende blok moet nog steeds
-  lang genoeg zijn en voldoen aan de bestaande energie- en winstregels.
-- Offline afgedekt in `test_battery_block_timing`, inclusief herberekening op
-  de overgang en een lopende laadcyclus met uur- en kwartierprijzen.
+- Besluit 13 december: geen minimale actieve blokduur voor laden of ontladen,
+  ook niet voor een nieuw blok, een ingekort restant of een voortzetting.
+  Weer korte blokken niet indirect via een minimumaantal tariefvakken, een
+  uit tijd berekende kWh-grens, de zoekruimte, validatie of publicatie.
+  De opdracht moet wel positieve, fysiek uitvoerbare energie hebben en aan
+  de toepasselijke prijs-, reserve-, voorraad- en vermogensregels voldoen.
+- Laden en ontladen mogen direct op elkaar aansluiten, in beide richtingen.
+  Een tariefgrens, herberekening of aansluitende wissel is geen stop. Na een
+  echte overgang naar uit moet de accu minstens 30 minuten uit blijven.
+  Meet vanaf de werkelijke stop, niet opnieuw vanaf elke herberekening.
+- Acceptatie bij uur- én kwartierprijzen: een verder geldig nieuw blok van
+  1,2 kWh bij 3 kW van 14:45 tot 15:09 blijft staan (24 minuten). Test ook
+  een kort restant, beide directe wissels en een echte stop: na 29 minuten
+  nog niet starten, na 30 wel als de overige eisen kloppen. Controleer de
+  gepubliceerde opdrachten op de grens, bij de volgende verversing en na
+  herstart. Een wissel is geen reden om tussen richtingen te gaan pendelen.
 
 ## Restlading na het oorspronkelijke venster voor huisontlading
 
-- Vervalt de normale winsttoets voor huisontlading, dan uitsluitend **na het einde**
-  van het oorspronkelijke, bij de lading horende huisvenster (bijvoorbeeld de
-  volledige drie uur). Een kortere herplanning vervroegt dat moment niet. Geef
-  waar uitvoerbaar de voorkeur aan aansluitende huisontlading. Deze uitzondering
-  geldt niet voor export, nieuwe inkoop of vrijgave van de reserve.
+- Automatische vrijgave begint pas bij het einde van het oorspronkelijke,
+  aan deze lading gekoppelde huisvenster. Bij laden tot 05:00 en een venster
+  17:00–20:00 dus vanaf 20:00, ook als de planner het later inkort of schrapt.
+  Geef bij een bekend positief tarief liefst aansluitend aan het huis af.
+  Alleen voor het bewezen restant vervalt de winsttoets; geen vrijstelling
+  voor export, nieuwe inkoop of vrijgave van de reserve.
 - Alleen het aantoonbaar resterende deel van de gemeten lading komt vrij. Neem
   bij aanvang de bovengrens van de SOC-meting, bij latere metingen de ondergrens,
   in kWh volgens capaciteit en meetstap. Bij een accu van 10 kWh en hele procenten
@@ -256,9 +295,9 @@ geverifieerd is. Lees ook de open punten onderaan.
   ook na herplanning of herstart. Bij 0,5 kWh en 3 kW is dat in totaal tien minuten,
   ook als de verwachte huislast 1 kW is. De strategiesensor publiceert de overgang
   naar uit op de venstergrens, zonder op de volgende herberekening te wachten.
-  Een korte verlenging mag aansluiten op een lopend blok; de minimumduur voor
-  een nieuw blok blijft gelden. Onafhankelijk rendabele ontlading valt niet onder
-  deze duurbegrenzing.
+  Een korte verlenging en een kort nieuw blok zijn beide toegestaan. De grens
+  op basis van het vrijgegeven saldo geldt niet voor zelfstandig rendabele
+  ontlading uit andere daarvoor beschikbare energie.
 - Een onafhankelijk, opnieuw rendabel bevonden laadblok hoeft niet op uitputting
   van die rest te wachten. Een toekomstige lading in de opdrachten of de
   vooruitblik mag eerdere vrijgave voor huisverbruik niet wissen. Bij de start
@@ -289,8 +328,9 @@ geverifieerd is. Lees ook de open punten onderaan.
   huisverbruik uit de nieuwe inkoop aan de eigen prijs plus minimumwinst, ook
   bij herplanning tijdens het laden. Voorbeeld: bij € 0,32 inkoop en € 0,02
   minimumwinst voldoet € 0,35 voor het huis, ook met 0,1 kWh van € 0,40 eronder.
-- Herhaal de controle vóór de start met dezelfde invoer en daarna iedere vijf
-  minuten tot na het laden. Boek geplande inkoop niet als gemeten voorraad.
+- Regressieproef: herhaal de controle vóór de start met dezelfde invoer en
+  daarna elke vijf minuten tot na het laden. Dit is geen voorgeschreven
+  verversingsinterval. Boek geplande inkoop niet als gemeten voorraad.
   Toets bij doorladen alleen de meeropbrengst van de resterende inkoop, zonder
   de opbrengst van een al geladen restje mee te tellen. Pas bij afgeronde
   metingen zo nodig de latere huisontlading aan de beschikbare energie aan.
@@ -299,8 +339,8 @@ geverifieerd is. Lees ook de open punten onderaan.
   Past het enige resterende huisblok van deze bijlading niet meer boven de
   beschermde voorraad, toets dan hetzelfde blok tot het berekende moment
   van uitputting. Behoud begintijd, oude voorraad, inkoopbasis en reserve.
-  Controleer opnieuw de minimale blokduur (inclusief reeds uitgevoerde tijd),
-  tarieven en winst. Dit is geen vrijstelling voor export, stand-by of een
+  Controleer opnieuw tarieven, winst en eventuele rust na een echte stop,
+  zonder minimale actieve duur. Dit is geen vrijstelling voor export, stand-by of een
   reeks blokken die van een nieuwe lading afhangen.
 - Offline gecontroleerd met `test_battery_home_remainder` en
   `test_household_flows`. Nog niet live gecontroleerd in Home Assistant.
@@ -345,7 +385,7 @@ geverifieerd is. Lees ook de open punten onderaan.
 ## Huisontlading tussen reserve en minimum vóór een volledige zonnelaadfase
 
 - Tussen de ingestelde hogere reserve (nu 60%) en het fysieke planningsminimum
-  (nu 20%) mag ontlading voor het huis zonder de extra minimumwinst (nu €0,10/kWh).
+  (nu 20%) mag ontlading voor het huis zonder de ingestelde extra minimumwinst.
   Bij bekende inkoopkosten moet de vermeden netprijs minstens die kosten dekken.
   Boven de hogere reserve, voor netexport en voor nieuwe netinkoop geldt deze
   uitzondering niet.
@@ -406,7 +446,7 @@ geverifieerd is. Lees ook de open punten onderaan.
 De gebruiker staat een nieuwe **uitsluitend zonne-laadfase** toe terwijl de
 ontlaadfase nog niet klaar is en de gemeten bruikbare energie boven de bestaande
 vastgelegde reserve ligt. Dit vervangt alleen het eerdere absolute verbod op
-zonneherladen in deze situatie; netladen krijgt geen uitzondering.
+zonneherladen in deze situatie. Voor netladen gelden de eigen v2-voorwaarden.
 
 - De begrensde optimizer moet een rendabele uitsluitend-zonkandidaat vroeg
   toetsen, ook in een ontlaadcyclus vlak boven reserve. Een latere time-out
@@ -453,7 +493,7 @@ zonneherladen in deze situatie; netladen krijgt geen uitzondering.
   begrensd door voorspeld overschot, vensterduur en laadvermogen. Vol worden is
   geen voorwaarde voor zelfstandig rendabele NIEUWE zonne-energie. Deze actuele
   afspraak vervangt oudere eisen en regressies die volledig zonneladen eisten;
-  vroeg of gedeeltelijk netladen krijgt nadrukkelijk geen uitzondering.
+  gedeeltelijk netladen moet afzonderlijk aan de v2-voorwaarden voldoen.
 - Nieuwe zonne-energie moet zelfstandig de minimumwinst boven de gemiste
   terugleveropbrengst halen. Latere rendabele huisvraag en toegestane export
   worden eerst aan bestaande vrij inzetbare voorraad toegerekend: dezelfde
@@ -545,24 +585,24 @@ ongewijzigd; een winstblokkade is geen reden om boekingen te wissen.
 Alleen een **al toegekende volledige ontlaadcyclus** mag onder de hogere reserve
 verlieslatend naar de normale minimum-SOC exporteren. Een reservecyclus wordt
 daardoor geen volledige cyclus. Richting, grens en herstel na herstart blijven
-behouden. Nieuwe netlading blijft aan minimumwinst en uitvoerbare volledige
-afronding gebonden.
+behouden. Voor nieuwe netlading gelden minimumwinst en de uitvoerbaarheidstoets
+van de gekozen v2-variant. Een deelinkoop verleent geen volledige cyclus.
 
 Bundelen verandert de werkelijke energieverdeling en opdrachten, niet alleen
-de grafiek. Compacteer blokken in dezelfde modus binnen een aaneengesloten
-reeks uitvoerbare slots met een bekende prijs die over de hele groep **strikt
-minder dan EUR 0,015/kWh** (1,5 cent) verschilt, ook als het oorspronkelijke idle-gat 15
-minuten of langer is. Vergelijk niet alleen opeenvolgende prijzen: 0,400 / 0,409
-/ 0,418 vormt niet één prijsband. Los daarvan mag de bestaande korte-gatenregel
-een uitvoerbaar idle-gat van strikt minder dan 15 minuten sluiten. Precies 1,5
-cent verschilt te veel voor prijsbundeling, ongeacht de korte-gatenregel.
+de grafiek. Bundel dezelfde modus over aaneengesloten geschikte slots als de
+hoogste min de laagste prijs over de **hele groep maximaal € 0,020/kWh** is,
+inclusief tussenliggende slots. € 0,400 en € 0,420 passen dus wel; € 0,400 /
+€ 0,411 / € 0,422 niet als één groep. Dit geldt ook bij een gepland gat van
+15 minuten of langer. Los daarvan mag een uitvoerbaar gepland gat van strikt
+minder dan 15 minuten worden gesloten. Geen van beide regels maakt een reeds
+ingegane wachttijd na werkelijk uitschakelen ongedaan.
 
 Herdistributie behoudt het energiebudget en respecteert laad-/ontlaadvermogen,
 SOC-grenzen, huishoudvraag, bron, bekende prijzen, exporttoestemming en
 winsttoetsen. Onbekende of onrendabele tussenliggende uren, tegengestelde
-laadrichting, onvoldoende energie om het gat uit te voeren, of een niet
-uitvoerbare volledige nieuwe laadcyclus zijn harde grenzen: dan blijft het gat
-terecht bestaan. Er wordt geen energie toegevoegd om continuïteit te tekenen.
+laadrichting, onvoldoende energie of een conflict met de toepasselijke
+v2-voorwaarden zijn harde grenzen. Laat dan het gat staan. Voeg geen energie
+toe om continuïteit te tekenen.
 
 Ook bij een al lopende netlaadcyclus (met of zonder exportplanning) wordt de
 marge na herverdeling opnieuw getoetst. Daalt die onder de ingestelde grens,
@@ -584,33 +624,30 @@ toelaten. Omzettingsverlies/slijtage worden nog niet apart gemodelleerd.
 
 ## Aanvullend rangschikkings- en cyclusbeleid
 
-Bij herplanning zonder vervangend laadblok of lopende laadfase mag bestaande
-gemeten voorraad boven de hogere reserve naar huishoudelijk gebruik op de
-duurste resterende bekende uren. Bij een positief tarief gelden noch de
-historische aanschafprijs als ondergrens, noch de minimumwinst. Dit geeft geen
-toestemming voor nieuwe netlading, export of ontladen onder die reserve.
-Export houdt de bovenstaande acquisitiewinstbescherming. Zonder nieuw rendabel
-laadblok ontlaadt de planner tot de
-configureerbare hogere reserve (momenteel 60%), niet onmiddellijk op goedkope uren.
+Zonder vervangend laadblok blijft de normale winsttoets voor gemeten voorraad
+gelden. Een positief tarief of een ontbrekend vervolgplan is geen vrijstelling.
+Volg voor automatische en handmatige vrijgave uitsluitend ‘Restlading na het
+oorspronkelijke venster voor huisontlading’. Gebruik geschikte uren boven de
+geldende reserve; verplicht geen afname om een bepaald percentage te bereiken.
 Vergelijk vermeden netinkoop en toegestane teruglevering binnen één energiebudget;
 onbekende terugleverprijzen zijn geen toestemming voor export.
 
-Nieuwe laadblokken en export boven reserve moeten de minimumwinst aantoonbaar halen.
-Bereiken van de reserve maakt een nieuwe laadfase mogelijk, maar bewijst niet dat
-laden al is begonnen of eerder financieel is toegelaten. Een daadwerkelijk begonnen
-laadfase behoudt haar veilige richting tot vol; een toekomstige opdracht alleen is
-geen waargenomen uitvoering. Historische kosten, echte verliezen en broninformatie
+Toets nieuw laden en export boven de reserve aan de toepasselijke winstregels.
+Het bereiken van de reserve is geen voorwaarde voor bijladen en bewijst geen
+uitvoering. Bescherm de richting van een werkelijk begonnen, nog geldige
+laadopdracht tot haar doel; een toekomstige opdracht is geen waarneming.
+Historische kosten, echte verliezen en broninformatie
 blijven bewaard en worden niet gereset om ontladen mogelijk te maken.
 
 De opgeslagen hogere reserve is een terugvalgrens, geen onveranderlijke keuze.
 Bij een aantoonbaar haalbaar en rendabel **volledig nieuw laadblok** later in de
 horizon (ook morgen) mag een lopende gedeeltelijke ontlading alsnog tot de normale
 minimum-SOC gaan, vóór dat laadblok. De resterende voorraad gaat naar de duurste
-bekende uitvoerbare uren; voor huishoudelijk gebruik onafhankelijk van historische
-kosten of margeschuld, voor export met bovenstaande reserve-/winstgrens.
-Zonder zo'n laadblok blijft de ingestelde reserve gelden; een gedeeltelijke,
-onrendabele of fysiek te kleine laadkans is onvoldoende. Een begonnen laadfase
-blijft beschermd tot vol. De minimumwinst op nieuw laden, fysieke grenzen,
+bekende uitvoerbare uren volgens de toepasselijke huis- en exportregels.
+Toestemming om de reserve te gebruiken is geen algemene winstvrijstelling.
+Voor een nieuwe toekenning volstaat geen gedeeltelijke, onrendabele of
+fysiek te kleine laadkans. Bescherm een nog geldige lopende laadopdracht
+tot haar doel. De minimumwinst op nieuw laden, fysieke grenzen,
 bronadministratie en bekende-tarief-/exporttoestemmingen blijven ongewijzigd.
 Dit vervangt hieronder ook de historische onveranderlijkheid van een gekozen
 reserve en de migratieregel die een gedeeltelijk begonnen ontlading vastzette.
@@ -618,13 +655,13 @@ reserve en de migratieregel die een gedeeltelijk begonnen ontlading vastzette.
 De toestemming om tot de normale minimum-SOC te ontladen hoort alleen bij de
 huidige ontlaadcyclus. Een al toegekende volledige cyclus blijft geldig bij
 herplanning en herstart, ook als het toekomstige laadblok wegvalt. Zodra de
-volgende laadfase werkelijk vol is, wordt voor de nieuwe ontlaadcyclus opnieuw
-gekeken naar haar **volgende** uitvoerbare, rendabele volledige laadblok. De
-zojuist afgeronde lading en de grens van de vorige cyclus zijn daarvoor geen
-bewijs. Zonder volgend laadblok stopt de nieuwe ontlading op de hogere reserve.
+volgende laadfase haar werkelijke doel bereikt, wordt voor de nieuwe
+ontlaadcyclus opnieuw gekeken naar haar **volgende** uitvoerbare, rendabele
+volledige laadblok. De zojuist afgeronde lading en de oude grens zijn geen
+bewijs. Zonder nieuwe toekenning geldt weer de hogere reserve.
 Dit geldt ook voor de vooruitblik en voor een horizonovergang midden in laden.
 
-Een laadvoorstel dat door de onafgemaakte ontlaadcyclus niet kan starten, mag de
+Een laadvoorstel dat door onvoldoende vrije ruimte niet kan starten, mag de
 prijsvergelijking niet afkappen: duurdere uitvoerbare uren na dat afgewezen
 laadvoorstel blijven meedingen naar dezelfde resterende voorraad.
 
@@ -632,7 +669,7 @@ De keuze tussen een rendabele volledige cyclus en de hogere reserve blijft besta
 Voor historische passages over exportwinst en bundelen geldt de actuele aanvulling
 bovenaan. De fysieke grenzen en nieuwe-laadtoets blijven gelden.
 
-Status: lokaal geïmplementeerd en getest met 473 geslaagde Python-tests en een
+Historische teststatus (geen actuele vrijgave): 473 geslaagde Python-tests en een
 frontendcontrole. Onafhankelijke review vond een nieuwe-laadbypass na reserve-
 voltooiing; die is met falende/passerende regressies gerepareerd. Publicatie volgt
 binnen de goedgekeurde scope; installatie en live venstercontrole zijn niet verricht.
@@ -640,6 +677,9 @@ De huidige planner modelleert tariefmarges; omzettingsverlies en slijtage worden
 nog niet afzonderlijk gemodelleerd, dus dit is geen bewezen nettowinst na die kosten.
 
 ## Bijna volle zonnecyclus na verlopen laadvenster
+
+Deze voltooiingsroute geldt voor een werkelijk gebonden volledige laadfase,
+niet voor de zelfstandig rendabele gedeeltelijke PV-variant van v2.
 
 Een werkelijk begonnen zonne-laadfase die door minder zon bijvoorbeeld op 97%
 blijft steken, mag ook na het verlopen van haar oude laadvenster economisch
@@ -658,10 +698,11 @@ en de laadstatus zijn geen fictieve winst of vrijstelling voor nieuwe netinkoop.
 Onbekende inkooptarieven geven geen uitvoerbare kooptoestemming. De reserve en
 fysieke grenzen blijven gelden. Een ongewijzigde gemeten SOC, een verstreken
 venster of een gesimuleerde 100% wist de echte laadstatus niet, ook niet na
-herplanning of JSON-herstart. Pas waargenomen voltooien geeft de volgende
-ontlaadfase vrij. Zonder rendabele volledige aanvulling blijft de laadfase
-wachten op een latere uitvoerbare laadkans; er is geen nieuwe uitzondering
-geïmplementeerd die bij onrendabel bijladen gedeeltelijke ontlading vrijgeeft.
+herplanning of JSON-herstart. Normaal geeft pas gemeten voltooiing de
+volgende ontlaadfase van deze gebonden route vrij. Uitzondering: na het
+laatste rendabele laadvenster van de dag mag bij tegenvallende zon de
+avondontlading beginnen (zie § 3), binnen de geldende reserve- en winstregels.
+Dit is geen algemeen verbod op ontladen na een geldige deellading.
 
 Offline regressies combineren een bestaande verminderde-zon-capture met
 expliciet synthetische 97%-plateau-/tariefscenario's. Zij zijn geen bewijs van
@@ -808,69 +849,52 @@ gedeeltelijke laadfase of een herlading boven de geldende ondergrens toestonden.
   worden gepland. Een klein beetje zon mag benodigd netladen niet blokkeren.
 - Vermijd onnodige onderbrekingen bij gelijke prijzen. Een pauze vanwege een
   werkelijk duurder tarief kan wel logisch zijn en moet zichtbaar zijn.
-- Bij een totaal prijsverschil van minder dan **EUR 0,015/kWh (1,5 cent)**
-  krijgen minder schakelingen en zoveel mogelijk aaneengesloten
-  uitperiodes voorrang boven kleine tariefvoordelen. Dit geldt voor laden en
-  ontladen, ook in toekomstige vensters. Dit vervangt de band van 0,5 cent
-  die alleen voor een lopende laadcyclus gold.
-- Bundel dezelfde hoeveelheid energie binnen geschikte prijsbanden; voeg geen
-  extra lading toe. Behoud laadbron, minimumwinst, cyclusgrenzen, reserve,
-  afname en vermogen. Laat kleine opeenvolgende tariefstappen niet optellen
-  tot een prijsband van 1,5 cent of meer.
+- Gebruik voor laden en ontladen de bundelregel hierboven, ook in toekomstige
+  vensters. Geef binnen die band voorrang aan minder schakelingen en langere
+  aaneengesloten uitperiodes. Behoud hoeveelheid, bron en uitvoerbaarheid.
 - Een gekozen laadvenster mag niet bij iedere herberekening vooruit schuiven
   doordat het lopende kwartier wordt overgeslagen. Veranderende SOC, tarieven
   of prognoses mogen de benodigde resterende laadtijd wel veranderen.
 
-## 2. Rendement en volledige laadcyclus
+## 2. Rendement van volledige en gedeeltelijke cycli
 
-- Bij herplanning van gemeten accustroom voor eigen huisverbruik wordt geen
-  kostprijsdekking of minimumwinst meer geëist (zie cyclusbeleid hierboven).
-  Veilige ondergrens, extra reserve, vermogenslimieten
-  en cyclusvergrendeling blijven gelden. Nieuwe netlading moet de minimumwinst
-  zelfstandig blijven halen; export houdt de bestaande winstbescherming.
-- Geef bij herplanning van gemeten voorraad boven de reserve zonder vervangend
-  laadplan het oorspronkelijk gepubliceerde huishoudelijke ontlaadblok na het
-  laden voorrang. Bewaar ook het oorspronkelijke einde bij lagere huisvraag.
-  Zet reststroom pas na die grens in voor eigen verbruik bij een bekend positief
-  tarief: eerst de hoogste prijs, maar bij minder dan 1,5 ct/kWh verschil het
-  vroegere moment. Deze toewijzing geeft geen toestemming voor export of voor
-  een nieuwe netlading.
+- Toets gemeten voorraad bij herplanning volgens de normale regels, met alleen
+  de expliciet beschreven uitzonderingen. Bewaar bij lagere vraag het
+  oorspronkelijke einde van het gekoppelde huisvenster. Zie ‘Restlading na het
+  oorspronkelijke venster voor huisontlading’ voor bewijs en begrenzing.
+- Kies voor vrijgegeven restlading boven de reserve het hoogste bekende
+  positieve huistarief. Bij **minder dan 1,5 ct/kWh** verschil krijgt het
+  vroegere moment voorrang, liefst aansluitend. Bij precies 1,5 ct vervalt
+  die voorkeur. Dit is niet de prijsband voor het bundelen van opdrachten.
 - Houd rekening met de instelbare minimumwinst per kWh en bekende latere
   tarieven. Toon ook het bijbehorende latere ontladen; een laadplan zonder
   onderbouwing aan de afnamekant is onvoldoende.
-- Een geldige laadcyclus streeft naar een volle accu, rekening houdend met
-  verwachte ontlading vóór de cyclus, zonnebijdrage en het maximale laadvermogen.
-- Verduidelijking 30 september: meerdere volledige cycli per dag zijn gewenst
-  als elke extra cyclus de minimumwinst behaalt. Voorbeeld: dagladen, avondexport,
-  nachtladen, ochtendexport en opnieuw dagladen. Geen bewust kleine bijlaadcycli.
-- Tussen het einde van laden en de volgende laadstart is minimaal de tijd nodig
-  om de bruikbare capaciteit met maximaal ontlaadvermogen af te geven. Dat is
-  slechts een fysieke ondergrens: voldoende rendabele afname moet er ook zijn.
+- Onderzoek meerdere rendabele cycli per dag, inclusief volledige lading als
+  de afname dit rechtvaardigt. Vergelijk ook toegestane deelvarianten van v2.
+  Reken met verwachte ontlading, zonnebijdrage, actuele ruimte en vermogen.
+- Alleen een route die werkelijk alle bruikbare energie wil afgeven heeft
+  daarvoor de bijbehorende ontlaadtijd en afname nodig. Die tijd is geen
+  verplichte tussenpauze of voorwaarde voor een volgende bijlading.
 - Toets eigen verbruik tegen het importtarief en verkoop tegen de terugleverprijs.
   Deel het ontlaadvermogen tussen beide, tel energie niet dubbel en gebruik voor
   de extra cyclus uitsluitend bekende tarieven. Een losse hoge prijspiek is
   onvoldoende om een volledige laadcyclus economisch te onderbouwen.
-- Ontbreekt voldoende rendabele ontlading vóór het goedkopere volgende venster,
-  sla de extra cyclus over. Dagladen gevolgd door huisverbruik in de nacht en
-  opnieuw dagladen blijft mogelijk. Dit vervangt de gedeeltelijke nachtcyclus.
+- Sla een niet onderbouwde volledige extra cyclus over, maar onderzoek wel
+  zelfstandig rendabele deelladingen. Oude energie hoeft niet eerst op te zijn.
 - De bestaande uitzondering bij tegenvallende zon na het laatste rendabele
   laadvenster blijft gelden. Veilige SOC en bescherming tegen pendelen blijven.
 - Stop een gestarte netlaadcyclus niet halverwege doordat de zojuist geladen
   energie bij een herberekening als al aanwezige voorraad wordt afgetrokken.
 - Ga niet bij ieder toekomstig laadvenster opnieuw uit van een lege accu:
   simuleer resterende energie en respecteer de werkelijke beschikbare ruimte.
-- Historische eis 8 oktober (reserveboekhouding vervangen op 25 oktober):
-  start een nieuwe netlaadcyclus alleen wanneer de
-  verwachte rendabele afname de volledige benodigde netaanvulling kan dragen.
-  Een kleine hoeveelheid rendabele afname rechtvaardigt geen volle lading
-  of kleine losse bijlaadcyclus. Dit vervangt de eerdere toestemming om het
-  restant van een nieuwe netlading zonder onderbouwde winst mee te kopen.
+- De eis van 8 oktober om kleine bijlaadcycli uit te sluiten is vervallen.
+  Een kleine hoeveelheid rendabele afname rechtvaardigt geen volle aankoop.
 - Een werkelijk lopende netlaadcyclus mag nog worden afgemaakt; reeds geladen
   energie mag de eigen laadbeslissing niet bij iedere update terugdraaien.
   De opbrengst blijft een prognose, geen garantie voor iedere geladen kWh.
-- Nader afgesproken op 10 oktober (grondslag voor gereserveerde netenergie
-  gewijzigd op 25 oktober): toets de ingestelde minimumwinst als
-  energiegewogen gemiddeld voordeel over de volledige netaanvulling. Een
+- Toets de ingestelde minimumwinst als energiegewogen gemiddeld voordeel op
+  het naar verwachting gebruikte of verkochte deel van de netaanvulling
+  (kostentoerekening van 25 oktober hieronder). Een
   individueel inkoop- of afnamekwartier hoeft die marge niet afzonderlijk te
   halen. Gebruik de werkelijk gekozen importhoeveelheden en hun tarieven,
   niet het duurste laadkwartier als prijs voor de hele aanvulling.
@@ -881,29 +905,19 @@ gedeeltelijke laadfase of een herlading boven de geldende ondergrens toestonden.
   en mag de netwinst niet subsidiëren. Geschatte latere tarieven mogen de
   prognose ondersteunen. De extra arbitragecyclus houdt de bestaande strengere
   toets op volledige afname binnen het volgende venster met bekende prijzen.
-- De eerdere volledige-cycluseis van 10 oktober blijft voor nieuwe netinkoop
-  gelden: als de rendabele geselecteerde zon- en netenergie niet volledig kan
-  laden, sla de nieuwe netcyclus over. Voor uitsluitend zon geldt de actuele
-  uitzondering bovenaan: zelfstandig rendabele gedeeltelijke zonneaanvulling
-  is toegestaan, ook in de vooruitblik. Zoek bij afwijzing verder naar een
-  volgende geschikte cyclus.
-  De reserve blijft gelden zolang geen uitvoerbare aanvulling beschikbaar is.
+- De volledige-cycluseis van 10 oktober geldt niet voor de toegestane
+  deelvarianten van v2. Toets een gedeeltelijke net- of zonneaanvulling op
+  haar eigen voorwaarden. Zoek na afwijzing verder. Een deelvariant geeft
+  op zichzelf de extra reserve niet vrij.
   Bestaande afspraken voor werkelijk lopende lading, tegenvallende zon en
   negatieve netprijzen blijven gelden. Ontlading rekent met werkelijk gemeten
   en gesimuleerde energie; neem 100% niet aan zonder bijbehorende lading.
 - Het huidige rekenmodel gebruikt tariefverschillen. Omzettingsverliezen en
   slijtage zijn niet daarin verwerkt; verander die definitie niet ongemerkt.
-- Verduidelijking 22 oktober (kostentoerekening vervangen op 25 oktober):
-  beoordeel vooraf ontladen, goedkoop volladen en
-  latere ontlading samen. Het doorgetrokken daggemiddelde mag ook de latere
-  ontlading economisch onderbouwen. Tel geen verkoop/besparing toe aan energie
-  die wegens het ontbreken van een volgend laadvenster in de extra reserve
-  moet blijven. De beschikbare afname moet kosten plus minimumwinst over de
-  volledige netaanvulling dragen; achterblijvende voorraad krijgt geen opbrengst.
-- Expliciete keuze 22 oktober: houd niet bewust meer energie vast vóór het
-  laden om een kleinere cyclus rendabel te maken. Sla de volledige cyclus over
-  als volledig ontladen en volladen niet rendabel is. De bestaande uitzondering
-  voor een werkelijk onvermijdelijk restant blijft ongewijzigd.
+- Vervallen uit de afspraken van 22 oktober: alle kosten van achterblijvende
+  reserve direct terugverdienen en verplicht eerst leegmaken en volladen.
+  Beoordeel vooraf ontladen, goedkoop bijladen en latere afname samen,
+  zonder besparing of verkoop aan ongebruikte voorraad toe te kennen.
 
 - Gewijzigd en expliciet bevestigd op 25 oktober: toets de minimumwinst op
   de netenergie die naar verwachting werkelijk wordt gebruikt of verkocht.
@@ -915,14 +929,14 @@ gedeeltelijke laadfase of een herlading boven de geldende ondergrens toestonden.
 - Aanvulling 25 oktober: aanwezige voorraad op 60% mag een volgend rendabel
   laadblok niet blokkeren. De oude voorraad die als reserve blijft staan mag
   de rendabele afname voor nieuwe netlading niet verbruiken in de winsttoets.
-  Geef reserve vóór een geselecteerde rendabele aanvulling vrij waar nuttige
-  ontlading mogelijk is. Kan het restant niet nuttig worden ontladen, vul alleen
-  de vrije ruimte volgens de bestaande restantuitzondering; forceer geen export.
+  Geef de extra reserve voor deze route alleen vrij bij een geselecteerde,
+  uitvoerbare, rendabele volledige aanvulling. Gebruik alleen de werkelijk
+  vrije ruimte voor bijladen en forceer geen export.
 - Eigen verbruik blijft besparing tegen het importtarief, verkoop gebruikt het
   teruglevertarief en behoudt de historische inkoopprijsbescherming. Resterende
-  voorraad is geen garantie op latere winst. De veilige ondergrens, reserve
-  zonder aanvulling en volledige laadcycli blijven gelden. Alleen reservering
-  mag kosten uitstellen; ontbrekende afname of een losse kleine piek is geen
+  voorraad is geen garantie op latere winst. Respecteer de veilige ondergrens
+  en de geldende reserve. Alleen reservering mag kosten uitstellen;
+  ontbrekende afname of een losse kleine piek is geen
   nieuwe reden om de rest van een volle lading als reserve aan te merken.
   Extra volledige arbitragecycli behouden hun bestaande afnametoets.
 
@@ -935,33 +949,27 @@ gedeeltelijke laadfase of een herlading boven de geldende ondergrens toestonden.
 - Verduidelijking 2 november: de zoektocht naar een rendabele eerdere voltooiing
   moet ook bij volledig netladen werken, zonder afhankelijkheid van zonneoverschot.
 - Een klein vroeg laaddeel mag een ontlaadcyclus niet onnodig vóór een duurder
-  afnamemoment afbreken en zo vroeg verkopen afdwingen. Behoud bestaande energie
-  voor de waardevolle afname vóór de latere aanvulling wanneer vóór die afname
-  geen volledige laadcyclus past. Een uitvoerbare volledige eerdere cyclus blijft
-  toegestaan; lopende lading en de minimumwinst voor export blijven beschermd.
+  afnamemoment afbreken en zo vroeg verkopen afdwingen. Vergelijk behoud van
+  de voorraad met een uitvoerbare eerdere volledige of gedeeltelijke aanvulling.
+  Bescherm lopende lading en de minimumwinst voor export.
 
 ## 3. Niet pendelen tussen laden en ontladen
 
-- Streef naar zoveel mogelijk een volledige laad- en ontlaadcyclus.
-- Zodra ontladen is gestart, mag een kleine SOC-daling gevolgd door een gunstige
-  laadprijs niet meteen tot opnieuw laden leiden. Blijf in de ontlaadcyclus
-  richting de veilige ondergrens.
-- Omgekeerd mag een begonnen netlaadcyclus niet na een kleine SOC-stijging meteen
-  worden afgebroken voor ontladen omdat prijzen of prognoses iets veranderen.
-- Voor netladen blijven deze richtings- en volledige-laadeisen strikt gelden.
-  Voor uitsluitend zon geldt de actuele uitzondering bovenaan dit document:
-  zelfstandig rendabele NIEUWE PV mag boven de vastgelegde reserve gedeeltelijk
-  bijladen, en daarna mag rendabel ontladen zonder op 100% te wachten. Dit
-  vervangt de eerdere volledige-zon-eis, niet de minimumwinst of reserve.
-- `accu_uit` tijdens een noodzakelijke pauze is niet hetzelfde als de cyclus
-  omkeren. Houd de cyclusstatus vast over herberekeningen en herstarts.
-- Uitzondering, expliciet akkoord 2 oktober: een onvermijdelijk restant mag
-  een rendabel nieuw laadvenster niet blokkeren. Probeer eerst te ontladen via
-  huisverbruik of rendabele export. Kan de accu tijdens het laadvenster niet
-  verder nuttig ontladen, vul dan alleen de werkelijk vrije capaciteit aan.
-- De gebruiker heeft op 2 oktober bevestigd dat export de minimumwinst ten
-  opzichte van de oude inkoopprijs moet blijven halen. Een goedkopere volgende
-  lading is geen reden om die grens te versoepelen; laat het restant dan zitten.
+- Laat een kleine wijziging in SOC, prijs of prognose een nog geldig lopend
+  blok niet steeds afbreken en omkeren. Behoud een geldige handkeuze en
+  een lopende laadverplichting. Toets wel de resterende hoeveelheid en marge.
+- Een geplande overgang op de blokgrens is geen pendelen. Een nieuw,
+  onafhankelijk rendabel laadblok mag direct na het ontlaadblok starten,
+  ook met een restant. Andersom kan een geldige deellading gevolgd worden
+  door rendabele ontlading zonder eerst 100% te bereiken.
+- Behoud de cyclusstatus bij echte rust, herberekening en herstart. Een
+  uit-opdracht is geen bewijs dat de voorraad op is of de reserve vervalt.
+  Gebruik alleen werkelijk vrije laadruimte; forceer geen afname of export.
+- Voor export geldt de minimumwinst ten opzichte van de oude inkoopprijs
+  (besluit van 2 oktober). Een goedkopere volgende lading verandert dat niet.
+  Alleen onder de hogere reserve mag een al toegekende volledige ontlaadcyclus
+  tot de normale minimum-SOC zonder die marge exporteren (zie ‘Actueel beleid:
+  exportwinst boven reserve en uitvoerbaar bundelen’).
 - Een ontbrekende SOC tijdens opstarten betekent niet dat de accu leeg is.
   Initialiseer of wijzig geen cyclus totdat een geldige SOC beschikbaar is;
   overschrijf daarbij ook geen opgeslagen status of tijdstempel. Herstel de
@@ -988,8 +996,8 @@ gedeeltelijke laadfase of een herlading boven de geldende ondergrens toestonden.
   binnen tien seconden van de grens. Bij onvolledige dekking of een
   niet-positief weekgemiddelde geldt de uitzondering niet.
 - Alleen aaneengesloten bekende tarieven boven de mediaan van de bekende
-  planningstarieven plus minimumwinst komen in aanmerking; de bestaande minimumduur,
-  pauze, actuele energie, kostprijs en vermogenslimieten blijven van toepassing.
+  planningstarieven plus minimumwinst komen in aanmerking. Respecteer rust na
+  een echte stop, actuele energie, kostprijs en vermogenslimieten.
   Toets bij een herberekening ook de resterende kwartieren van een lopend
   reserveblok opnieuw aan de actuele drempel.
   De uitzondering onderbreekt geen lopende laadopdracht, vervangt geen
@@ -1025,15 +1033,15 @@ gedeeltelijke laadfase of een herlading boven de geldende ondergrens toestonden.
 - De normale minimum-SOC is de absolute veilige ondergrens. In de aangeleverde
   voorbeelden is dit **20%** bij een accu van **10 kWh**. Dit zijn voorbeeldwaarden,
   geen universele vaste instellingen.
-- Als een volgend rendabel laadvenster in de uitvoerbare planning beschikbaar is, mag de extra reserve
-  worden vrijgegeven en moet zoveel mogelijk bruikbare energie vóór dat venster
-  worden benut, tot de veilige ondergrens waar vermogen, afname en rendement
-  dat toelaten. Maak geen onrendabele export noodzakelijk om de accu leeg te krijgen.
-- Is er geen geschikte aanvulling, houd dan een **instelbaar extra percentage**
-  vast. In recente metingen is dit 60%.
-- Bevestigd op 8 oktober: ook tijdens een bestaande ontlaadcyclus moet deze
-  reserve terugkomen wanneer de rendabele aanvulling vervalt, bijvoorbeeld
-  na verhoging van de minimumwinst naar EUR 0,10/kWh via de UI.
+- Voor reguliere vrijgave van de extra reserve is een geselecteerde,
+  uitvoerbare en rendabele volledige herlading nodig. Benut dan de bruikbare
+  energie vóór dat venster tot de veilige ondergrens waar vermogen, afname en
+  rendement dat toelaten. Dwing geen onrendabele export af om leeg te raken.
+- Zonder zo'n toekenning geldt de instelbare extra reserve (bijvoorbeeld 60%).
+  Vervalt een louter verwachte aanvulling, reken daar dan niet meer op.
+  Een al toegekende volledige ontlaadcyclus behoudt daarentegen haar grens,
+  ook na herplanning of herstart. Dit vervangt de terugzetregel van 8 oktober.
+  Beoordeel de volgende cyclus opnieuw. De aparte uitzonderingen blijven gelden.
 - Alleen aanwezig zonlicht is bij de nieuwste prijsgerichte eis onvoldoende:
   een daadwerkelijk geselecteerd geschikt laadvenster moet de aanvulling dragen.
 - De extra reserve voorkomt verdere ontlading; zij verplicht niet tot duur
@@ -1160,16 +1168,16 @@ gedeeltelijke laadfase of een herlading boven de geldende ondergrens toestonden.
   terwijl de accu vóór een later goedkoop venster wel leeg kan zijn.
 - Een geplande zonnebijdrage als gegarandeerd beschouwen en benodigd netladen
   daardoor overslaan, of dezelfde tijd dubbel als zon- en netladen gebruiken.
-- De extra reserve vasthouden ondanks een rendabel volgend laadvenster.
+- De extra reserve vasthouden ondanks een toegekende volledige ontlaadcyclus.
 - Bij herberekenen al verstreken kwartierminuten opnieuw als toekomstig
   verbruik meetellen.
 - Een latere zonnecyclus plannen alsof er altijd ruimte is voor een volledig
   lege accu, terwijl er nog energie van de vorige cyclus over is.
 - Bij het bereiken van 100% SOC de volgende rendabele laadcyclus verliezen:
   sluit eerst de lopende laadcyclus af en plan ontladen gevolgd door laden.
-  Een mogelijke aanvulling mag pas starten als de energiesimulatie bevestigt
-  dat de ontlaadcyclus voltooid is. Neem uitvoerbare, rendabele export van
-  werkelijk overtollige energie mee; eigen verbruik alleen kan te weinig zijn.
+  Laat de simulatie aantonen hoeveel ruimte bij de volgende laadstart vrij is;
+  de ontlaadcyclus hoeft niet eerst de ondergrens te bereiken. Neem uitvoerbare,
+  rendabele export mee als huisverbruik onvoldoende is.
 - Laadvensters die wegens een volle accu worden overgeslagen mogen niet
   worden geteld alsof er inmiddels een nieuwe lege accu is ontstaan.
 
@@ -1185,7 +1193,13 @@ gedeeltelijke laadfase of een herlading boven de geldende ondergrens toestonden.
   reeksen blijven intact en de gefilterde attributen passen onder de grens.
   Live controle na installatie/herstart staat nog open.
 
-## Werkstatus bij laatste bijwerking
+## Historisch werklog — geen actuele eisen
+
+Vanaf hier volgen momentopnamen. Uitspraken over minimumduur, prijsbanden,
+cyclusverplichtingen en teststatus beschrijven de toenmalige versie. Gebruik
+voor nieuwe wijzigingen de afspraken hierboven.
+
+### Werkstatus bij toenmalige bijwerking
 
 ### Goedgekeurde wijziging: reservevoorraad tegen inkoopprijs — 25 oktober
 
