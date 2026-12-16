@@ -59,13 +59,30 @@ class CompleteCyclePolicyTest(unittest.TestCase):
         # This phase-continuity case needs a permitted above-reserve outlet.
         for slot in slots:
             slot['export_price'] = .50
-        windows = self.build(slots, 6., [self.charge(1, 2, 2.)])
-        # The candidate cannot fill from the selected reserve to full.
-        # Allowing loss export does not authorize an incomplete new cycle.
+        # Even at maximum power the discharge needs 40 minutes. A proposal
+        # ending at minute 30 must not interrupt it or move it past reserve.
+        windows = self.build(slots, 6., [self.charge(.25, .5, .625)])
         self.assertFalse(any(w['mode'].startswith('laden_') for w in windows))
         self.assertTrue(any(w['mode'].startswith('ontladen') for w in windows))
         trace = energy_trace(self.now, slots, windows, initial=8., max_charge=2.5)
         self.assertAlmostEqual(trace[-1][1], 6., delta=.005)
+
+    def test_partial_refill_after_reserve_keeps_real_stop(self):
+        self.c._discharge_session_started = True
+        slots = self.slots(home=0.)
+        # This phase-continuity case needs a permitted above-reserve outlet.
+        for slot in slots:
+            slot['export_price'] = .50
+        windows = self.build(slots, 6., [self.charge(1, 2, 2.)])
+        self.assertEqual([w['mode'] for w in windows],
+                         ['ontladen_naar_net', 'accu_uit', 'laden_van_net', 'accu_uit'])
+        stop = self.now + timedelta(minutes=40)
+        self.assertEqual(datetime.fromisoformat(windows[0]['end']), stop)
+        self.assertEqual(datetime.fromisoformat(windows[2]['start']), stop + timedelta(minutes=30))
+        trace = energy_trace(self.now, slots, windows, initial=8., max_charge=2.5)
+        self.assertAlmostEqual(min(e for _, e, _ in trace), 6.)
+        self.assertGreater(trace[-1][1], 6.)
+        self.assertLessEqual(trace[-1][1], 8.)
 
     def test_current_refill_respects_unfinished_discharge_latch(self):
         for start in (0, -.25):

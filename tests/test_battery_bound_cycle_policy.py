@@ -35,6 +35,17 @@ class BoundCyclePolicyTest(unittest.TestCase):
             average_price=.35, average_export_price=.01, max_charge_kw=2.5,
             max_discharge_kw=3.)[0]
 
+    def test_export_uses_known_negative_cost_not_a_zero_cost_floor(self):
+        for cost, allowed in ((-.09, True), (-.089, False), (None, False)):
+            with self.subTest(cost=cost):
+                self.c._cycle_export_planning = True
+                self.c._battery_margin_state = None  # Independent opening stock per case.
+                self.c._battery_cycle_discharge_floor_kwh = 4.
+                self.c._battery_grid_charge_price = cost
+                slots = self.slots(count=2, home=0.)
+                exports = [w for w in self.build(slots, 5.) if w['mode'] == 'ontladen_naar_net']
+                self.assertEqual(bool(exports), allowed)
+
     def test_partial_observed_stock_is_not_a_completed_full_cycle(self):
         windows = self.build(self.slots(home=1.), 3.5)
         trace = energy_trace(self.now, self.slots(home=1.), windows, initial=5.5)
@@ -43,12 +54,28 @@ class BoundCyclePolicyTest(unittest.TestCase):
 
     def test_reserve_cycle_cannot_reverse_above_its_fixed_floor(self):
         self.c._battery_cycle_discharge_floor_kwh = 4.
+        # Loss export is forbidden, so the first hour of home demand
+        # cannot finish this discharge before the proposed refill.
+        self.c._battery_grid_charge_price = .20
         slots = self.slots(home=.25)
         slots[1]['import_price'] = .10
         windows = self.build(slots, 6., [self.charge(1, 1, 2.5)])
         self.assertFalse(any(w['mode'].startswith('laden') for w in windows), windows)
         trace = energy_trace(self.now, slots, windows, initial=8., max_charge=2.5)
         self.assertAlmostEqual(min(e for _, e, _ in trace), 6., delta=.005)
+
+    def test_direct_refill_after_reaching_fixed_floor(self):
+        self.c._battery_cycle_discharge_floor_kwh = 4.
+        slots = self.slots(home=.25)
+        slots[0]['export_price'] = .25
+        slots[1]['import_price'] = .10
+        windows = self.build(slots, 6., [self.charge(1, 1, 2.5)])
+        self.assertEqual([w['mode'] for w in windows],
+                         ['ontladen_naar_net', 'ontladen', 'laden_van_net', 'accu_uit'])
+        self.assertEqual(windows[1]['end'], windows[2]['start'])
+        trace = energy_trace(self.now, slots, windows, initial=8., max_charge=2.5)
+        self.assertAlmostEqual(next(e for end, e, _ in trace if end == windows[2]['start']), 6.)
+        self.assertAlmostEqual(trace[-1][1], 8.5)
 
     def test_reserve_reached_allows_a_complete_refill(self):
         self.c._battery_cycle_discharge_floor_kwh = 4.

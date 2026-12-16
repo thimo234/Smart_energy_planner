@@ -275,8 +275,8 @@ class WindowBoundsTest(unittest.TestCase):
         self.assertGreater(len(home), 1, home)
         self.assertLessEqual(sum((b-a).total_seconds() for a,b in home), 2.3/3*3600+.000001)
 
-    def test_small_waiver_cannot_start_a_short_independent_block(self):
+    def test_small_waiver_can_start_a_short_independent_block(self):
         c = self.new()
         self.earn(c, 7.9, 8.5)
         c._battery_block_timing = {}
-        self.assertEqual(self.plan(c, NOW, NOW, 85), [])
+        self.assertEqual(self.plan(c, NOW, NOW, 85), [(NOW, NOW+timedelta(minutes=10))])

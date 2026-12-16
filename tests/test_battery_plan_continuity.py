@@ -195,6 +195,19 @@ class PlanContinuityTest(unittest.TestCase):
                         instance=c, isolated_cycles=True)
                 charge = [(w['start'], w['end']) for w in result.planned_battery_mode_windows
                           if w['mode'] == 'laden_van_net']
+                if overlap:
+                    # The 24-minute morning buy plus 5 kWh at .01 reaches
+                    # full for .25. Avoiding 2.5 * .40 + 1.5 * .65 saves
+                    # 1.725 net, versus 1.375 for filling in the morning.
+                    self.assertEqual(charge, [
+                        (intervals[9]['start'], (first + timedelta(hours=2, minutes=39)).isoformat()),
+                        (intervals[40]['start'], intervals[48]['start']),
+                    ])
+                    discharge, = [w for w in result.planned_battery_mode_windows if w['mode'] == 'ontladen']
+                    self.assertEqual(discharge['start'], intervals[48]['start'])
+                    self.assertAlmostEqual(datetime.fromisoformat(discharge['end']),
+                                           first + timedelta(hours=15), delta=timedelta(minutes=1))
+                    continue
                 # Without the earlier demand, a full refill cannot pay. The
                 # later outlets can still justify a smaller evening purchase.
                 start, end = ((first, first + timedelta(hours=2, minutes=24)) if enough_demand else
@@ -357,13 +370,21 @@ class PlanContinuityTest(unittest.TestCase):
         no_outlet = dict(fixture, estimated_hourly_home_demand=[dict(w, estimated_kwh=0.) for w in intervals])
         end = grid_end(build(points[15], 29., True, target=copy(c), forecast=no_outlet))
         self.assertTrue(end is None or end <= original_end)
-        for now, soc in ((points[14] + timedelta(minutes=10), 27.), (points[15], 29.),
+        delayed = points[14] + timedelta(minutes=10)
+        # The old end still buys .658 kWh above reserve. With only .8 kWh
+        # of demand, another quarter would cost more than it saves, even
+        # though the unused tail would fit the .5 kWh tolerance.
+        limited = dict(fixture, estimated_hourly_home_demand=[
+            dict(w, estimated_kwh=.08 if 68 <= i < 78 else 0.) for i, w in enumerate(intervals)])
+        short = build(delayed, 27., True, target=copy(c), forecast=limited)
+        self.assertGreaterEqual(grid_end(short), original_end)
+        self.assertLessEqual(grid_end(short), delayed + timedelta(hours=(3.3 + .8) / 2.5))
+        for now, soc in ((delayed, 27.), (points[15], 29.),
                          (points[16], 34.), (points[21], 59.)):
             with self.subTest(now=now, soc=soc):
                 result = build(now, soc, True)
                 self.assertEqual(result.battery_strategy, 'laden_van_net', result.battery_planner_engine_reason)
-                self.assertGreater(grid_end(result), original_end)
-                self.assertLessEqual(grid_end(result), points[24])
+                self.assertEqual(grid_end(result), points[24])
 
     def check_grid_charge_survives_refresh(self, restart=False, soc_gap=False, tariff_gap=False,
                                            overnight=False, tariff_outage=False):

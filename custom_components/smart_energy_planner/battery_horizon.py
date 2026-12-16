@@ -4,7 +4,6 @@ This solves the household relaxation. Only the coordinator's command replay
 can authorize a purchase (FIFO, timing, PV, margin and weather scenarios).
 """
 from bisect import bisect_left
-from datetime import timedelta
 
 from .battery_optimizer import instant
 
@@ -66,12 +65,13 @@ def optimize_refills(plan, terminal_floor, measured_basis=None):
     ceiling = plan['usable_capacity_kwh'] - (0. if measured else .006)
     floor = terminal_floor if measured else plan['no_charge_reserve_kwh']
     margin = plan['battery_min_profit']
-    gap = timedelta(minutes=30)
     outlets = []
     for slot in slots:
-        demand = min(plan['max_discharge_kw'] * float(slot['hours']), -float(slot['net_solar_kwh']))
+        limit = plan['max_discharge_kw'] * float(slot['hours'])
+        demand = min(limit, -float(slot['net_solar_kwh']))
         if demand > 0. and slot.get('price_known', True):
-            outlets.append((float(slot['import_price']), demand, instant(slot['start']), instant(slot['end'])))
+            cloud = min(limit - demand, .25 * float(slot.get('solar_kwh', 0.)))
+            outlets.append((float(slot['import_price']), demand, instant(slot['start']), instant(slot['end']), cloud))
     if len(outlets) < 2 or power <= 0. or initial <= floor + .005:
         return []
     outlets.sort(reverse=True)
@@ -80,7 +80,7 @@ def optimize_refills(plan, terminal_floor, measured_basis=None):
     ranked = {}
     for i, first in enumerate(slots):
         start = instant(first['start'])
-        if start < now or start + 2 * gap > last:
+        if start < now or start >= last:
             continue
         before = _Demand(o for o in outlets if o[3] <= start
                          and (not measured or o[0] + 1e-9 >= measured_basis + margin))
@@ -91,22 +91,22 @@ def optimize_refills(plan, terminal_floor, measured_basis=None):
         for slot in slots[i:]:
             end = instant(slot['end'])
             if (instant(slot['start']) != cursor or not slot.get('price_known', True)
-                    or end + gap > last):
+                    or end > last):
                 break
             price = float(slot['import_price'])
             highest = max(highest, price)
             key = end, highest
             if key not in cache:
-                cutoff = end + gap
+                cutoff = end
                 cache[key] = _Demand(o for o in outlets if o[2] >= cutoff and o[0] + 1e-9 >= highest + margin)
             after = cache[key]
-            if after.kwh[-1] + 1e-9 < power * .5:
+            if after.kwh[-1] <= .005:
                 break
             limit = min(ceiling - terminal_floor, after.kwh[-1])
             # Restore the terminal stock without treating the restoration
             # itself as a profitable outlet for additional purchased kWh.
             maximum = min((end - start).total_seconds() / 3600. * power, after.kwh[-1])
-            minimum = max(bought, .5 * power)
+            minimum = max(bought, .005)
             opening = initial - terminal_floor
             low = max(.005, opening + minimum - limit)
             high = min(max_draw, opening + maximum)
@@ -122,11 +122,27 @@ def optimize_refills(plan, terminal_floor, measured_basis=None):
                     score = before.value(draw) + after.value(delivered) - cost - (amount - bought) * price
                     shape = round(draw, 6), round(amount, 6)
                     if shape not in ranked or score > ranked[shape][0] + 1e-9:
-                        ranked[shape] = score, first['start'], amount, initial - draw
+                        ranked[shape] = score, first['start'], amount, initial - draw, end, highest
             cost += (maximum - bought) * price
             cursor, bought = end, maximum
             if bought >= min(ceiling - initial + max_draw, after.kwh[-1]):
                 break
     # Leave replay budget for safety checks and the independent PV alternatives.
     best = sorted(ranked.values(), key=lambda row: -row[0])[:4 if measured else 2]
-    return [(start, amount, remaining) for _, start, amount, remaining in best]
+    offers = []
+    for _, start, amount, remaining, end, highest in best:
+        if not measured and not offers:
+            # Keep enough opening stock to serve the same deficit slots at
+            # 75% PV. Do not inflate the purchase with speculative demand.
+            draw, extra = initial - remaining, 0.
+            for price, demand, begin, until, cloud in outlets:
+                if until <= instant(start) and draw > 0.:
+                    draw -= demand
+                    extra += cloud
+                elif begin >= end and price + 1e-9 >= highest + margin:
+                    extra += cloud
+            held = terminal_floor + extra
+            if extra > 0. and remaining < held < initial and held + amount <= ceiling:
+                offers.append((start, amount, held))
+        offers.append((start, amount, remaining))
+    return offers

@@ -84,6 +84,21 @@ class ApprovedAllocationBundlingTest(unittest.TestCase):
         self.assertAlmostEqual(sum(w['charge_kwh'] for w in grid), 1/3, places=5)
         self.assertLessEqual(datetime.fromisoformat(grid[0]['end']), slots[3]['start'])
 
+    def test_ordinary_household_command_preserves_price_preference(self):
+        for peak, first in ((.41499, 0), (.415, 1), (.420, 1)):
+            with self.subTest(peak=peak):
+                h = helpers.BoundCyclePolicyTest()
+                h.setUp()
+                h.c._battery_cycle_discharge_floor_kwh = 4.
+                slots = [dict(start=h.now + timedelta(minutes=30*i),
+                              end=h.now + timedelta(minutes=30*(i+1)), hours=.5,
+                              price_known=True, import_price=p, export_price=.01,
+                              net_solar_kwh=-.5, solar_kwh=0., demand_kwh=.5)
+                         for i, p in enumerate((.4, peak))]
+                windows = h.build(slots, 4.5)
+                self.assertEqual([(w['start'], w['end']) for w in windows if w['mode'] == 'ontladen'],
+                                 [(slots[first]['start'].isoformat(), slots[first]['end'].isoformat())])
+
     def test_household_commands_really_close_ten_minute_gap(self):
         h = helpers.BoundCyclePolicyTest()
         h.setUp()
@@ -175,15 +190,24 @@ class ApprovedAllocationBundlingTest(unittest.TestCase):
         h, slots = self.loss_export_fixture(prices=(.4, .2, .5, .5))
         self.assert_loss_export_bundle(h, slots, 1.5, end_index=3)
 
-    def test_below_reserve_loss_export_cannot_start_twenty_minute_bundle(self):
+    def test_below_reserve_loss_export_can_start_twenty_minute_bundle(self):
         h, slots = self.loss_export_fixture()
-        self.assertFalse(any(w['mode'] == 'ontladen_naar_net' for w in h.build(slots, 1.)))
+        self.assert_loss_export_bundle(h, slots)
+
+    def test_two_cent_bundle_cannot_override_a_real_stop(self):
+        h, slots = self.loss_export_fixture(prices=(.400, .420, .420, .420, .420, .400))
+        wait_until = slots[1]['start'].isoformat()
+        h.c._battery_block_timing = {'windows': [], 'wait_until': wait_until}
+        windows = h.build(slots, 2.)
+        self.assertEqual(windows[0]['mode'], 'accu_uit')
+        self.assertEqual(windows[0]['end'], wait_until)
+        self.assertEqual(windows[1]['mode'], 'ontladen_naar_net')
+        self.assertEqual(windows[1]['start'], wait_until)
 
     def test_below_reserve_loss_export_bundle_survives_refresh_and_json_restart(self):
         import json
         from types import SimpleNamespace
         from unittest.mock import patch
-        # A newly started block must span at least thirty minutes.
         h, slots = self.loss_export_fixture(prices=(.4, .2, .5, .5))
         baseline = self.assert_loss_export_bundle(h, slots, 1.5, end_index=3)
         self.assertEqual(self.assert_loss_export_bundle(h, slots, 1.5, end_index=3), baseline)
@@ -227,23 +251,29 @@ class ApprovedAllocationBundlingTest(unittest.TestCase):
                         end=h.now+timedelta(minutes=15*(i+1)), hours=.25)
         windows = h.build(slots, 3.)
         active = [w for w in windows if w['mode'] == 'ontladen_naar_net']
-        self.assertEqual(len(active), 1, windows)
+        self.assertEqual(len(active), 2, windows)
         self.assertEqual(active[0]['start'], slots[0]['start'].isoformat())
         self.assertEqual(active[0]['end'], slots[2]['start'].isoformat())
+        # After the 30-minute pause the last quarter-hour remains executable.
+        self.assertEqual(active[1]['start'], slots[4]['start'].isoformat())
+        self.assertEqual(active[1]['end'], slots[4]['end'].isoformat())
+        self.assertAlmostEqual(energy_trace(h.now, slots, windows, initial=5.)[-1][1], 2.75, delta=.005)
 
     def test_below_reserve_loss_export_unknown_price_is_hard_boundary(self):
-        h, slots = self.loss_export_fixture(prices=(.5, .5, .5, .2, .5, .5, .5))
+        h, slots = self.loss_export_fixture(prices=(.5, .5, .5, .48, .5, .5, .5))
         slots[3]['price_known'] = False
         windows = h.build(slots, 3.)
         active = [w for w in windows if w['mode'] == 'ontladen_naar_net']
-        self.assertEqual(len(active), 1, windows)
+        self.assertEqual(len(active), 2, windows)
         self.assertEqual(active[0]['start'], slots[0]['start'].isoformat())
         self.assertEqual(active[0]['end'], slots[3]['start'].isoformat())
-        self.assertAlmostEqual(energy_trace(h.now, slots, windows, initial=5.)[-1][1], 3.5, delta=.005)
+        self.assertEqual(active[1]['start'], slots[6]['start'].isoformat())
+        self.assertEqual(active[1]['end'], slots[6]['end'].isoformat())
+        self.assertAlmostEqual(energy_trace(h.now, slots, windows, initial=5.)[-1][1], 3., delta=.005)
 
     def test_below_reserve_loss_export_price_band_is_not_transitive(self):
         h, slots = self.loss_export_fixture()
-        for i, (slot, price) in enumerate(zip(slots, [.400, .409, .418])):
+        for i, (slot, price) in enumerate(zip(slots, [.400, .411, .422])):
             slot.update(start=h.now+timedelta(minutes=30*i),
                         end=h.now+timedelta(minutes=30*(i+1)), hours=.5, export_price=price)
         windows = h.build(slots, 3.)
@@ -272,22 +302,67 @@ class ApprovedAllocationBundlingTest(unittest.TestCase):
         self.assertAlmostEqual(sum(result.values()), 1/3)
         self.assertNotIn(slots[2]['start'], result)
 
-    def test_fifteen_minute_gap_is_not_bridged(self):
-        slots = self.candidates([.4, .2, .5], minutes=15)
-        self.assertEqual(self.bundle(slots, [.25, 0., .25]),
-                         {slots[0]['start']: .25, slots[2]['start']: .25})
+    def test_fifteen_minute_gap_requires_the_price_band(self):
+        for price, joined in ((.320, True), (.32001, False)):
+            with self.subTest(price=price):
+                slots = self.candidates([.300, price, .300], minutes=15)
+                self.assertEqual(self.bundle(slots, [.25, 0., .25]),
+                                 {slots[0]['start']: .25, slots[1 if joined else 2]['start']: .25})
 
-    def test_long_gap_is_compacted_only_within_strict_price_band(self):
-        for price, joined in ((.414, True), (.415, False), (.416, False)):
+    def test_long_gap_is_compacted_within_inclusive_two_cent_band(self):
+        for price, joined in ((.414, True), (.415, True), (.416, True),
+                              (.41999, True), (.420, True), (.42001, False)):
             with self.subTest(price=price):
                 slots = self.candidates([.400, price, price, .400], minutes=30)
                 result = self.bundle(slots, [.5, 0., 0., .5])
                 self.assertEqual(result, {slots[0]['start']: .5,
                                           slots[1 if joined else 3]['start']: .5})
 
+    def test_earlier_household_preference_stays_strictly_below_one_and_a_half_cents(self):
+        for peak, first in ((.41499, 0), (.415, 1), (.41501, 1)):
+            with self.subTest(peak=peak):
+                slots = self.candidates([.400, peak])
+                self.assertEqual(battery_planner.order_discharge_price_bands(slots)[0], slots[first])
+
+    def test_grid_commands_require_both_the_price_band_and_minimum_profit(self):
+        from test_battery_energy_accounting import coordinator
+        split, joined = [(1, 1), (3, 3)], [(1, 2)]
+        for gap, peak, expected in (
+            (.33999, .400, joined), (.340, .400, joined), (.34001, .400, split),
+            # At 32 ct purchase, 34 ct use qualifies, but not for the gap at 34 ct.
+            (.340, .339, []), (.340, .340, split), (.340, .350, split), (.340, .360, joined),
+        ):
+            with self.subTest(gap=gap, peak=peak):
+                slots = self.candidates([peak, .320, gap, .320] + [peak] * 4, minutes=30)
+                now = slots[0]['start']
+                for slot in slots:
+                    slot.update(price_known=True, hours=.5, import_price=slot['price'],
+                                export_price=.001, net_solar_kwh=-.5, solar_kwh=0., demand_kwh=.5)
+                c = coordinator()
+                c._charge_session_started = False
+                settings = dict(slots=slots, now=now, usable_capacity_kwh=1.,
+                                max_charge_kw=1., max_discharge_kw=1., battery_min_profit=.02)
+                solar, grid = c._plan_charge_windows_for_horizon(
+                    **settings, current_remaining_capacity_kwh=1.)
+                self.assertFalse(solar)
+                if not expected:
+                    self.assertFalse(grid)
+                    continue
+                self.assertAlmostEqual(sum(w['charge_kwh'] for w in grid), 1.)
+                windows, _ = c._build_mode_windows_from_hourly_plan(
+                    **settings, planned_solar_charge_windows=solar, planned_grid_charge_windows=grid,
+                    initial_usable_energy_kwh=0., no_charge_reserve_kwh=0.,
+                    average_price=.3, average_export_price=.001)
+                active = [(w['start'], w['end']) for w in windows if w['mode'] == 'laden_van_net']
+                self.assertEqual(active, [(slots[i]['start'].isoformat(), slots[j]['end'].isoformat())
+                                          for i, j in expected])
+                trace = energy_trace(now, slots, windows, initial=0., max_charge=1., max_discharge=1.)
+                self.assertAlmostEqual(max(e for _, e, _ in trace), 1.)
+                self.assertAlmostEqual(trace[-1][1], 0.)
+
     def test_long_price_band_compacts_real_household_commands(self):
         from test_battery_energy_accounting import coordinator
-        for peak, joined in ((.414, True), (.415, False)):
+        for peak, joined in ((.41999, True), (.420, True), (.42001, False)):
             with self.subTest(peak=peak):
                 slots = self.candidates([peak, .400, .400, peak], minutes=30)
                 now = slots[0]['start']
@@ -312,12 +387,25 @@ class ApprovedAllocationBundlingTest(unittest.TestCase):
                 self.assertAlmostEqual(energy_trace(now, slots, windows, initial=7.)[-1][1],
                                        6., delta=.005)
 
+    def test_compaction_must_not_split_continuous_discharge_with_short_pause(self):
+        slots = self.candidates([.597, .617, .627], minutes=15)
+        self.assertEqual(self.bundle(slots, [0., .25, .25]),
+                         {slots[1]['start']: .25, slots[2]['start']: .25})
+
     def test_total_price_span_not_transitive_chain(self):
-        slots = self.candidates([.400, .409, .418], minutes=30)
+        slots = self.candidates([.400, .411, .422], minutes=30)
         result = self.bundle(slots, [0., .5, .5])
         self.assertAlmostEqual(result.get(slots[0]['start'], 0.), .5)
         self.assertAlmostEqual(result.get(slots[2]['start'], 0.), .5)
         self.assertNotIn(slots[1]['start'], result)
+
+    def test_unknown_or_unavailable_gap_is_a_hard_boundary_even_inside_the_band(self):
+        for boundary in (dict(price_known=False), dict(capacity_kwh=0.)):
+            with self.subTest(boundary=boundary):
+                slots = self.candidates([.400, .410, .420])
+                slots[1].update(boundary)
+                self.assertEqual(self.bundle(slots, [1/6, 0., 1/6]),
+                                 {slots[0]['start']: 1/6, slots[2]['start']: 1/6})
 
     def test_missing_ineligible_slot_is_a_hard_boundary(self):
         slots = self.candidates([.4, .4, .4])

@@ -51,6 +51,21 @@ class HomeRemainderTest(unittest.TestCase):
         self.h.c._battery_margin_state.pop('home_remainder')
         self.assertFalse(self.fill(.339))
 
+    def test_release_spends_only_executable_minutes_after_pause(self):
+        h = self.h
+        state = h.c._battery_margin_state
+        state.update(energy=4.75, lots=[[4., .36], [.75, .40]])
+        state['home_remainder']['quantity'] = .75
+        h.c._battery_block_timing = {'wait_until': (h.now+timedelta(minutes=10)).isoformat()}
+        slots = h.slots(count=2, home=.75, price=.25)
+        for i, slot in enumerate(slots):
+            slot.update(start=h.now+timedelta(minutes=15*i),
+                        end=h.now+timedelta(minutes=15*(i+1)), hours=.25)
+        active = [w for w in h.build(slots, 4.75) if w['mode'] != 'accu_uit']
+        self.assertEqual([(w['mode'], w['start'], w['end']) for w in active],
+                         [('ontladen', (h.now+timedelta(minutes=10)).isoformat(),
+                           (h.now+timedelta(minutes=25)).isoformat())])
+
     def test_authorized_home_draw_cannot_cross_the_reserve(self):
         h = self.h
         slots = h.slots(count=2, home=3., price=.25)
@@ -101,9 +116,11 @@ class HomeRemainderTest(unittest.TestCase):
             initial_usable_energy_kwh=5.35, usable_capacity_kwh=8., no_charge_reserve_kwh=4.,
             battery_min_profit=.02, average_price=.35, average_export_price=.01,
             max_charge_kw=2.5, max_discharge_kw=3.)[0]
-        self.assertTrue(any(w['mode'] == 'ontladen' for w in modes), modes)
-        self.assertFalse(any(w['mode'] == 'ontladen' and w['start'] < slots[1]['start'].isoformat()
-                             for w in modes), modes)
+        # Only the previously released 0.1 kWh may be drawn before the profitable hour.
+        draws = [(datetime.fromisoformat(w['start']), datetime.fromisoformat(w['end']))
+                 for w in modes if w['mode'] == 'ontladen']
+        self.assertEqual(draws, [(h.now, h.now + timedelta(minutes=2)),
+                                 (slots[1]['start'], slots[1]['end'])])
 
     def test_idle_soc_rise_keeps_price_but_cannot_be_released(self):
         h = self.h
@@ -420,56 +437,51 @@ class HomeRemainderTest(unittest.TestCase):
             with self.subTest(published=published):
                 self.setUp()
                 c = self.h.c
-                refresh = self.idle_restart(lots=[[.1, .40], [.5, .348], [2.3, .266], [.1, .40], [.1, .40]],
+                refresh = self.idle_restart(lots=[[1., .40], [.5, .348], [2.3, .266], [.1, .40], [.1, .40]],
                                             unknown=[0, 3, 4])
-                c._battery_margin_state.update(energy=7.1, unproven_home=True)
+                c._battery_margin_state.update(energy=8., unproven_home=True)
                 workers = []
                 c._start_background_battery_search = lambda *args: workers.append(args)
                 if published:
-                    split = refresh(soc=91., demand=1.8, price=[.30] + [.423]*2 + [.30]*4 + [.423]*3)
+                    split = refresh(soc=100., demand=1.8, price=[.30] + [.423]*2 + [.30]*4 + [.423]*3)
                     self.assertEqual(split, [('ontladen', '16:45:00', '17:15:00'),
                                              ('ontladen', '18:15:00', '19:00:00')])
-                # An isolated expensive quarter cannot run alone. Keeping the
-                # inverter on across the profitable dip uses all 2.8 metered kWh.
+                # A legal short tail can use the full metered balance while skipping lower prices.
                 prices = [.30] + [.423]*2 + [.40, .40, .42, .40] + [.423]*3
-                result = refresh(soc=91., demand=1.8, price=prices)
+                result = refresh(soc=100., demand=1.8, price=prices)
                 if published:
                     worker, args = workers[-1]
                     selected, reason = worker._select_battery_plan(**args, diagnostics=set(),
                         background_search=True, stop_requested=lambda: False)
                     self.assertEqual(reason, 'plan_improved')
                     c._background_battery_proposal = selected[4]
-                    result = refresh(minutes=1, soc=91., demand=1.8, price=prices)
-                self.assertEqual(len(result), 1)
-                mode, start, end = result[0]
-                self.assertEqual(mode, 'ontladen')
-                self.assertGreaterEqual(start, '16:45:00')
-                self.assertEqual(datetime.fromisoformat('2026-12-12T' + end) -
-                                 datetime.fromisoformat('2026-12-12T' + start), timedelta(minutes=93, seconds=20))
-                self.assertEqual(refresh(minutes=2, soc=91., demand=1.8, price=prices), result)
+                    result = refresh(minutes=1, soc=100., demand=1.8, price=prices)
+                self.assertEqual(result, [('ontladen', '16:45:00', '17:33:20'),
+                                          ('ontladen', '18:15:00', '19:00:00')])
+                self.assertEqual(refresh(minutes=2, soc=100., demand=1.8, price=prices), result)
 
     def test_measured_home_values_larger_purchase_on_restart_and_replan(self):
         for published in (False, True):
             with self.subTest(published=published):
                 self.setUp()
                 c = self.h.c
-                refresh = self.idle_restart(lots=[[.1, .40], [.5, .348], [2.3, .266], [.1, .40]],
+                refresh = self.idle_restart(lots=[[1.1, .40], [.5, .348], [2.3, .266], [.1, .40]],
                                             unknown=[0, 3])
-                c._battery_margin_state['energy'] = 7.
+                c._battery_margin_state['energy'] = 8.
                 workers = []
                 c._start_background_battery_search = lambda *args: workers.append(args)
                 if published:
-                    short = refresh(soc=90., demand=1., price=[.27]*6 + [.38]*4)
+                    short = refresh(soc=100., demand=1., price=[.27]*6 + [.38]*4)
                     self.assertEqual(short, [('ontladen', '18:00:00', '19:00:00')])
                 prices = [.35]*6 + [.38]*4
-                result = refresh(soc=90., demand=1., price=prices)
+                result = refresh(soc=100., demand=1., price=prices)
                 if published:
                     worker, args = workers[-1]
                     selected, reason = worker._select_battery_plan(**args, diagnostics=set(),
                         background_search=True, stop_requested=lambda: False)
                     self.assertEqual(reason, 'plan_improved')
                     c._background_battery_proposal = selected[4]
-                    result = refresh(soc=90., demand=1., price=prices)
+                    result = refresh(soc=100., demand=1., price=prices)
                 self.assertEqual(result, [('ontladen', '16:30:00', '18:48:00')])
 
     def test_guarded_measured_home_keeps_split_unknown_tail_through_settlement(self):
@@ -723,10 +735,13 @@ class HomeRemainderTest(unittest.TestCase):
     def test_idle_restart_rejects_unproven_or_unusable_refill(self):
         for options, settings in [({'legacy': True}, {}), ({'unknown': [0, 3]}, {}),
                                   ({'lots': [[.1, .40], [.7, None]]}, {}),
-                                  ({}, {'price': .366}), ({}, {'demand': 1.5})]:
+                                  ({}, {'price': .366})]:
             with self.subTest(options=options, settings=settings):
                 self.setUp()
                 self.assertEqual(self.idle_restart(**options)(**settings), [])
+
+    def test_idle_restart_uses_proven_energy_in_28_minutes(self):
+        self.assertEqual(self.idle_restart()(demand=1.5), [('ontladen', '16:30:00', '16:58:00')])
 
     def waiting_after_refill(self):
         c = self.h.c
@@ -795,9 +810,10 @@ class HomeRemainderTest(unittest.TestCase):
         self.assertEqual(refresh(140, demand=1.4, sale=.34),
                          [('ontladen', before[0][1], '2026-12-12T16:00:00+01:00')])
 
-    def test_waiting_refill_rejects_short_new_block(self):
-        refresh, _ = self.waiting_after_refill()
-        self.assertEqual(refresh(140, demand=1.6), [])
+    def test_waiting_refill_shortens_to_exact_energy(self):
+        refresh, before = self.waiting_after_refill()
+        self.assertEqual(refresh(140, demand=1.6),
+                         [('ontladen', before[0][1], '2026-12-12T15:56:15+01:00')])
 
     def test_waiting_refill_cannot_waive_margin(self):
         refresh, _ = self.waiting_after_refill()

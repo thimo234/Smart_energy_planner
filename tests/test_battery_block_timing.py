@@ -36,8 +36,7 @@ class BatteryBlockTimingTest(unittest.TestCase):
             previous = [dict(tail, start=f'2026-12-13T{start}+01:00')]
             with self.subTest(start=start):
                 context = battery_timing_context(previous, self.now)
-                kept = enforce_battery_block_timing([tail, home], now=self.now, context=context,
-                                                    completing_grid_fill=True)
+                kept = enforce_battery_block_timing([tail, home], now=self.now, context=context)
                 self.assertEqual([w for w in kept if w['mode'] != IDLE], [tail, home])
 
     def test_missing_timing_uses_only_unexpired_executable_grid_fill(self):
@@ -74,7 +73,7 @@ class BatteryBlockTimingTest(unittest.TestCase):
                 self.assertGreaterEqual(datetime.fromisoformat(first['end']), now+pause)
                 self.assertEqual(datetime.fromisoformat(other._battery_block_timing['wait_until']), now+pause)
 
-    def test_short_grid_tail_requires_running_grid_without_cooldown(self):
+    def test_short_grid_tail_needs_no_previous_grid_but_respects_cooldown(self):
         slots = scenario(charging=True)
         c = coordinator()
         c._charge_session_started = True
@@ -93,27 +92,48 @@ class BatteryBlockTimingTest(unittest.TestCase):
                     other._battery_margin_state = {**c._battery_margin_state, 'actions': [
                         dict(window, solar_kw=2.5 if mode == SOLAR else 0., grid_kw=0., import_price=.1)]}
                 result = replay(other, slots, soc=91., now=now)
-                first = result.planned_battery_mode_windows[0]
-                if grid_kw and not cooldown:
-                    self.assertEqual(first['mode'], GRID)
-                    self.assertEqual(datetime.fromisoformat(first['start']), now)
-                    self.assertEqual(datetime.fromisoformat(first['end']), now+timedelta(minutes=21, seconds=36))
-                    continue
-                self.assertEqual(first['mode'], IDLE)
                 if cooldown:
                     self.assertEqual(other._battery_block_timing['wait_until'], wait.isoformat())
-                    self.assertGreaterEqual(datetime.fromisoformat(first['end']), wait)
-                for command in result.planned_battery_mode_windows:
-                    if command['mode'] == GRID:
-                        start = datetime.fromisoformat(command['start'])
-                        self.assertGreaterEqual(datetime.fromisoformat(command['end']) - start,
-                                                timedelta(minutes=30))
+                    for command in result.planned_battery_mode_windows:
+                        if command['mode'] != IDLE:
+                            self.assertGreaterEqual(datetime.fromisoformat(command['start']), wait)
+                    continue
+                first = result.planned_battery_mode_windows[0]
+                self.assertEqual(first['mode'], GRID)
+                self.assertEqual(datetime.fromisoformat(first['start']), now)
+                self.assertEqual(datetime.fromisoformat(first['end']), now+timedelta(minutes=21, seconds=36))
 
-    def test_short_commands_omitted_without_filling_a_gap(self):
+    def test_short_commands_do_not_fill_a_gap_or_require_a_minimum(self):
         for mode in (GRID, SOLAR, HOME, EXPORT):
-            with self.subTest(mode=mode):
-                self.assertEqual(self.active([self.window(0, 15, mode), self.window(16, 31, mode)]), [])
-        self.assertEqual(self.active([self.window(0, 15, HOME, standby=True)]), [])
+            for minutes in (15, 24, 29, 30):
+                with self.subTest(mode=mode, minutes=minutes):
+                    first = self.window(0, minutes, mode)
+                    self.assertEqual(self.active([first, self.window(minutes+1, minutes+16, mode)]), [first])
+                    self.assertEqual(self.active([self.window(0, 0, mode)]), [])
+        standby = self.window(0, 15, HOME, standby=True)
+        self.assertEqual(self.active([standby]), [standby])
+
+    def test_direct_short_switch_and_persisted_refresh(self):
+        self.now = self.now.replace(hour=14, minute=45)
+        for first, second in ((GRID, HOME), (HOME, GRID), (SOLAR, EXPORT), (EXPORT, SOLAR)):
+            for step in (15, 60):
+                with self.subTest(first=first, second=second, step=step):
+                    slots = [self.window(i, min(i + step, 24), first) for i in range(0, 24, step)]
+                    commands = slots + [self.window(24, 39, second)]
+                    kept = self.active(commands)
+                    self.assertEqual(kept, commands)
+                    self.assertEqual(kept[-1]['start'][11:16], '15:09')
+                    self.assertAlmostEqual(sum(3 * (datetime.fromisoformat(x['end']) -
+                        datetime.fromisoformat(x['start'])).total_seconds()/3600 for x in kept[:-1]), 1.2)
+                    state = json.loads(json.dumps(next_battery_timing_state(kept, self.now,
+                        battery_timing_context([], self.now))))
+                    now = self.now + timedelta(minutes=12)
+                    context = battery_timing_context(state['windows'], now, state['wait_until'])
+                    tail = [self.window(12, 24, first), commands[-1]]
+                    self.assertEqual(enforce_battery_block_timing(tail, now=now, context=context), tail)
+        for elapsed in (29, 30):
+            kept = self.active([self.window(0, 24, HOME)], previous=[self.window(-60, -elapsed, GRID)])
+            self.assertEqual(kept[0]['start'], self.window(30-elapsed, 24, HOME)['start'])
 
     def test_adjacent_quarters_and_source_changes_count_as_same_block(self):
         commands = [self.window(0, 15, SOLAR), self.window(15, 30, GRID),
@@ -129,15 +149,15 @@ class BatteryBlockTimingTest(unittest.TestCase):
                     self.assertEqual(kept[1]['start'], self.window(90, 120, HOME)['start'])
                     self.assertEqual(kept[1]['end'], self.window(90, 120, HOME)['end'])
         self.assertEqual(self.active([self.window(0, 60, HOME), self.window(75, 105, GRID)]),
-                         [self.window(0, 60, HOME)])
+                         [self.window(0, 60, HOME), dict(self.window(90, 105, GRID), usable_hours=.25)])
 
     def test_direct_switch_keeps_both_half_hour_blocks(self):
         for first, second in ((GRID, HOME), (HOME, GRID)):
             with self.subTest(first=first, second=second):
                 commands = [self.window(0, 30, first), self.window(30, 60, second)]
                 self.assertEqual(self.active(commands), commands)
-                self.assertEqual(self.active([self.window(0, 30, first),
-                                              self.window(30, 45, second)]), commands[:1])
+                short = [self.window(0, 30, first), self.window(30, 45, second)]
+                self.assertEqual(self.active(short), short)
 
     def test_exact_end_allows_direct_switch_and_preserves_new_block_on_refresh(self):
         previous = [self.window(-60, 0, GRID)]
@@ -158,8 +178,8 @@ class BatteryBlockTimingTest(unittest.TestCase):
         state = next_battery_timing_state([self.window(0, 30, HOME)], self.now, context)
         self.assertEqual(state['wait_until'], self.now.isoformat())
 
-    def test_new_short_partial_hour_is_not_a_running_block(self):
-        self.assertEqual(self.active([self.window(0, 20, HOME)]), [])
+    def test_new_and_replanned_short_partial_hour(self):
+        self.assertEqual(self.active([self.window(0, 20, HOME)]), [self.window(0, 20, HOME)])
         tail = self.window(0, 20, HOME)
         previous = [self.window(-40, 20, HOME)]
         self.assertEqual(self.active([tail], previous=previous), [tail])
@@ -168,12 +188,12 @@ class BatteryBlockTimingTest(unittest.TestCase):
         self.assertEqual(self.active([self.window(1, 20, HOME)], previous=previous), [])
         switch = self.window(0, 30, SOLAR)
         self.assertEqual(self.active([switch], previous=previous), [switch])
-        self.assertEqual(self.active([tail], previous=[self.window(0, 60, HOME)]), [])
+        self.assertEqual(self.active([tail], previous=[self.window(0, 60, HOME)]), [tail])
 
-    def test_running_tail_not_extended_by_short_candidate(self):
+    def test_short_extension_may_run(self):
         previous = [self.window(-40, 10, HOME)]
         self.assertEqual(self.active([self.window(0, 25, HOME)], previous=previous),
-                         [dict(self.window(0, 10, HOME), usable_hours=1/6)])
+                         [self.window(0, 25, HOME)])
 
     def test_rest_across_a_replan_with_no_elapsed_active_commands(self):
         previous = [self.window(-60, -10, GRID), self.window(20, 60, HOME)]

@@ -147,12 +147,14 @@ class FullSolarRefillTest(unittest.TestCase):
         self.assertFalse(any(w['mode'] == 'ontladen' for w in self.transition_modes(
             slots[1:], now=now, energy=4.)))
 
-    def test_fresh_tail_standby_shorter_than_minimum_is_not_executable(self):
-        # Same profitable tariffs, but 0.8 kWh permits only 16 minutes from rest.
+    def test_fresh_tail_standby_is_bounded_by_stock_not_minimum_duration(self):
         slots = self.standby_tariff_slots()
         windows = self.transition_modes(slots, energy=4.8)
+        deadline = (self.now + timedelta(minutes=16)).isoformat()
+        self.assertTrue(windows[0].get('standby'))
         self.assertEqual([(w['start'], w['end'], w['mode']) for w in windows],
-                         [(self.now.isoformat(), slots[-1]['end'].isoformat(), 'accu_uit')])
+                         [(self.now.isoformat(), deadline, 'ontladen'),
+                          (deadline, slots[-1]['end'].isoformat(), 'accu_uit')])
 
     def test_tail_standby_budget_starts_at_first_profitable_tariff(self):
         from custom_components.smart_energy_planner.battery_forecast import build_energy_balance_slots

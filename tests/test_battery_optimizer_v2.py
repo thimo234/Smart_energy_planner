@@ -52,6 +52,29 @@ class OptimizerScoreTest(unittest.TestCase):
         self.assertAlmostEqual(clouds.peak, 1.25)
         self.assertEqual(clear.switches, 1)
 
+    def test_partial_solar_margin_uses_surplus_remaining_under_clouds(self):
+        self.slots = [dict(self.slot(0, solar=4, demand=3, tariff=.25), export_price=.01),
+                      dict(self.slot(1, solar=1, demand=0, tariff=.25), export_price=.19),
+                      self.slot(2, solar=0, demand=2, tariff=.20)]
+        windows = [self.window(0, 'laden_met_zonne_energie'),
+                   self.window(1, 'laden_met_zonne_energie'), self.window(2, 'ontladen')]
+        # At 75% generation the first slot just covers demand, leaving only .19 PV.
+        for tariff in (.20, .27):
+            self.slots[2]['import_price'] = tariff
+            for factor in (1., .75):
+                with self.subTest(tariff=tariff, factor=factor):
+                    reasons = []
+                    score = evaluate_battery_plan(
+                        self.slots, windows, now=self.now, initial=0., capacity=6.,
+                        max_charge=2., max_discharge=2., partial_solar=True,
+                        minimum_profit=.08, solar_factor=factor, on_reject=reasons.append)
+                    if factor == .75 and tariff == .20:
+                        self.assertIsNone(score)
+                        self.assertEqual(reasons, ['partial_solar_margin'])
+                    else:
+                        self.assertIsNotNone(score, reasons)
+                        self.assertAlmostEqual(score.peak, 2. if factor == 1. else .75)
+
     def test_prices_grid_import_and_separates_home_from_export(self):
         windows = [self.window(0, 'laden_van_net'), self.window(1, 'ontladen_naar_net')]
         self.slots[1].update(demand_kwh=1., net_solar_kwh=-1.)
@@ -230,6 +253,26 @@ class OptimizerScoreTest(unittest.TestCase):
                     capacity=2., max_charge=2., max_discharge=2., minimum_profit=.08)
                 self.assertEqual(score is not None, accepted)
 
+    def test_bounded_mixed_sale_cannot_hide_loss_or_insufficient_margin(self):
+        self.slots = [self.slot(0, solar=0., demand=0., tariff=.20),
+                      self.slot(2, solar=.5, demand=0., tariff=.25),
+                      self.slot(4, solar=0., demand=.5, tariff=.60)]
+        self.slots[1]['export_price'] = .01
+        windows = [self.window(0, 'laden_van_net'), self.window(1, 'laden_met_zonne_energie'),
+                   self.window(2, 'ontladen_naar_net')]
+        hold, mixed = ('reserve_only', None), ('partial_overnight_refill', None)
+        settings = dict(now=self.now, slots=self.slots, initial=4., capacity=8., max_charge=2.,
+                        max_discharge=2.5, fallback_reserve=4., minimum_profit=.08)
+        # Neither the average export price nor a valuable simultaneous home
+        # outlet may subsidise a sub-margin quarter in the export command.
+        for home, floor, accept in ((.60, .19, False), (.60, .279, False),
+                                    (.279, .40, False), (.28, .28, True)):
+            with self.subTest(home=home, floor=floor):
+                self.slots[2].update(import_price=home, export_price=.40, export_price_floor=floor)
+                winner, _ = optimize_battery_plan(candidates=[hold, mixed], clock=lambda: 0.,
+                    simulate={hold: [], mixed: windows}.__getitem__, settings=settings)
+                self.assertEqual(winner, mixed if accept else hold)
+
     def test_rejects_unknown_tariff_and_overlap(self):
         charge = self.window(0, 'laden_met_zonne_energie')
         self.assertIsNone(self.score([charge, charge]))
@@ -248,6 +291,103 @@ class OptimizerScoreTest(unittest.TestCase):
             settings=dict(slots=self.slots, now=self.now, initial=0., capacity=2.,
                           max_charge=2., max_discharge=2.))
         self.assertEqual(result, (None, 'no_valid_plan'))
+
+    def test_partial_ranking_includes_reserve_cost_after_admission(self):
+        self.slots = [self.slot(2, solar=0, demand=0, tariff=.30),
+                      self.slot(4, solar=0, demand=0, tariff=.25),
+                      self.slot(6, solar=0, demand=1.5, tariff=.60),
+                      self.slot(8, solar=0, demand=1.5, tariff=.53)]
+        options = [('reserve_only', None), ('partial_overnight_refill', 1), ('partial_overnight_refill', 2)]
+        commands = {options[0]: [], options[1]: [self.window(0, 'laden_van_net'), self.window(2, 'ontladen')],
+                    options[2]: [self.window(1, 'laden_van_net'), self.window(3, 'ontladen')]}
+        settings = dict(slots=self.slots, now=self.now, initial=3., capacity=8., max_charge=2.5,
+                        max_discharge=3.2, fallback_reserve=4., minimum_profit=.05)
+        first, second = [evaluate_battery_plan(windows=commands[o], bounded_grid_fill=True,
+                         discharge_floor=4., **settings) for o in options[1:]]
+        assert first is not None and second is not None
+        self.assertAlmostEqual(first.end, second.end)
+        self.assertLess(first.cost - first.reserve_grid_cost, second.cost - second.reserve_grid_cost)
+        self.assertGreater(first.cost, second.cost)
+        for choices in (options[:2], options, [options[0], options[2], options[1]]):
+            winner, _ = optimize_battery_plan(candidates=choices, simulate=commands.__getitem__,
+                                              settings=settings, clock=lambda: 0.)
+            self.assertEqual(winner, options[1] if len(choices) == 2 else options[2])
+
+    def test_partial_turnover_must_beat_holding_after_switches(self):
+        # Same horizon and ending SOC: sell today's surplus now and replace
+        # overnight, or keep it for the more expensive demand tomorrow.
+        for evening_price, profitable in ((.40, True), (.35, False)):
+            with self.subTest(evening_price=evening_price):
+                self.slots = [self.slot(6, solar=0, demand=1.5, tariff=evening_price),
+                              self.slot(14, solar=0, demand=0, tariff=.34),
+                              self.slot(28, solar=0, demand=1.5, tariff=.45)]
+                hold = [('reserve_only', None), ('partial_overnight_refill', None)]
+                tomorrow = self.window(2, 'ontladen')
+                commands = {hold[0]: [tomorrow], hold[1]: [self.window(0, 'ontladen'),
+                            self.window(1, 'laden_van_net'), tomorrow]}
+                settings = dict(slots=self.slots, now=self.now, initial=5.5, capacity=8., max_charge=1.5,
+                                max_discharge=1.5, fallback_reserve=4., minimum_profit=.05)
+                for factor in (1., .75):
+                    waiting, traded = [evaluate_battery_plan(windows=windows, solar_factor=factor,
+                                       bounded_grid_fill=True, discharge_floor=4., **settings)
+                                       for windows in commands.values()]
+                    assert waiting is not None and traded is not None
+                    self.assertAlmostEqual(waiting.end, traded.end)
+                    self.assertAlmostEqual(traded.end, 4.)
+                    self.assertAlmostEqual(traded.spent_grid_kwh, 1.5)
+                    gain = waiting.cost - traded.cost - .01 * (traded.switches - waiting.switches)
+                    self.assertEqual(gain > 0., profitable)
+                winner, _ = optimize_battery_plan(candidates=hold, simulate=commands.__getitem__,
+                                                  settings=settings, clock=lambda: 0.)
+                self.assertEqual(winner, hold[1] if profitable else hold[0])
+
+    def test_bounded_route_cannot_join_separate_unfinished_purchases(self):
+        self.slots = [self.slot(0, solar=0, demand=0, tariff=.10),
+                      self.slot(2, solar=0, demand=0, tariff=.10),
+                      self.slot(4, solar=0, demand=2, tariff=.45)]
+        options = [('reserve_only', None), ('partial_overnight_refill', None)]
+        commands = {options[0]: [], options[1]: [self.window(0, 'laden_van_net'),
+                    self.window(1, 'laden_van_net'), self.window(2, 'ontladen')]}
+        settings = dict(slots=self.slots, now=self.now, initial=4., capacity=8., max_charge=1.,
+                        max_discharge=2., fallback_reserve=4., minimum_profit=.05)
+        winner, _ = optimize_battery_plan(candidates=options, simulate=commands.__getitem__,
+                                          settings=settings, clock=lambda: 0.)
+        self.assertEqual(winner, options[0])
+
+    def test_partial_below_reserve_counts_unused_cost_and_requires_profitable_use(self):
+        options = [('reserve_only', None), ('partial_overnight_refill', None)]
+        for demand, tariff, accept in ((1., .60, True), (.99, .60, False),
+                                       (1., .40, False), (0., .60, False)):
+            with self.subTest(demand=demand, tariff=tariff):
+                self.slots = [self.slot(2, solar=0, demand=0, tariff=.30),
+                              self.slot(4, solar=0, demand=demand, tariff=tariff)]
+                commands = {options[0]: [], options[1]: [self.window(0, 'laden_van_net'),
+                            self.window(1, 'ontladen')]}
+                settings = dict(slots=self.slots, now=self.now, initial=3., capacity=8., max_charge=2.5,
+                                max_discharge=3.2, fallback_reserve=4., minimum_profit=.05)
+                winner, _ = optimize_battery_plan(candidates=options, simulate=commands.__getitem__,
+                                                  settings=settings, clock=lambda: 0.)
+                self.assertEqual(winner, options[1] if accept else options[0])
+
+    def test_partial_must_preserve_stock_even_if_only_cloudy_forecast_loses_it(self):
+        self.slots = [self.slot(2, solar=0, demand=0, tariff=.10),
+                      self.slot(4, solar=.4, demand=0, tariff=.20),
+                      self.slot(6, solar=0, demand=1.9, tariff=.65)]
+        options = [('reserve_only', None), ('partial_overnight_refill', None)]
+        commands = {options[0]: [], options[1]: [self.window(0, 'laden_van_net'),
+                    self.window(1, 'laden_met_zonne_energie'), self.window(2, 'ontladen')]}
+        settings = dict(slots=self.slots, now=self.now, initial=4.4, capacity=8., max_charge=1.5,
+                        max_discharge=3.2, fallback_reserve=4., minimum_profit=.05)
+        for factor, end in ((1., 4.4), (.75, 4.3)):
+            score = evaluate_battery_plan(windows=commands[options[1]], solar_factor=factor,
+                                          bounded_grid_fill=True, discharge_floor=4., **settings)
+            assert score is not None
+            self.assertAlmostEqual(score.end, end)
+        reasons = set()
+        winner, _ = optimize_battery_plan(candidates=options, simulate=commands.__getitem__,
+                                          settings=settings, clock=lambda: 0., rejection_reasons=reasons)
+        self.assertEqual(winner, options[0])
+        self.assertIn('partial_grid_no_equivalent_savings', reasons)
 
     def test_profitable_overnight_partial_refill_allows_bounded_remainder_without_losing_stock(self):
         self.slots = [self.slot(6, solar=0, demand=1.5, tariff=.40),
@@ -888,26 +1028,30 @@ class OptimizerIntegrationTest(unittest.TestCase):
         prices = [.30] * 34
         prices[3:7], prices[14:16], prices[19:23] = [.379] * 4, [.25] * 2, [.434] * 4
         demand = [0.] * 34
-        demand[3:7] = demand[19:23] = [1.] * 4
+        demand[19:22] = [1.] * 3
         data = dict(
             upcoming_energy_price_windows=rows([v for p in prices for v in [p] * 4], timedelta(minutes=15), 'price'),
             upcoming_export_price_windows=rows([0.] * 136, timedelta(minutes=15), 'price'),
-            estimated_hourly_solar_forecast=[],
-            estimated_hourly_home_demand=rows(demand, timedelta(hours=1), 'estimated_kwh'))
-        for lots, unknown, minimum in (([[.6, .40], [2.3, .266], [.1, .40]], [0, 2], 6.7),
-                                       ([[.6, .40], [2.3, .266], [.1, .40]], [], 6.7),
-                                       ([[.6, .40], [2.3, .266], [.05, .40], [.05, .40]], [0, 2, 3], 6.7),
-                                       ([[3., .266]], [], 6.0),
-                                       ([[.6, .40], [2.3, .266], [.05, .40], [.05, .40]], [0, 2, 3], None)):
-            with self.subTest(minimum=minimum, unknown=unknown):
+            estimated_hourly_solar_forecast=[])
+        # With 3.4 kWh tomorrow the evening pair must survive both refreshes,
+        # even mid-slot. With 4 kWh, a short direct refill can also pay off.
+        split = [[.6, .40], [2.3, .266], [.05, .40], [.05, .40]]
+        mixed = [[.6, .40], [2.3, .266], [.1, .40]]
+        for lots, unknown, minimum, last_hour in (
+                (mixed, [0, 2], 6.7, .4), (mixed, [0, 2], 6.7, 1.),
+                (mixed, [], 6.7, .4), (mixed, [], 6.7, 1.),
+                (split, [0, 2, 3], 6.7, .4), (split, [0, 2, 3], 6.7, 1.),
+                ([[3., .266]], [], 6.0, 1.),
+                (split, [0, 2, 3], None, .4), (split, [0, 2, 3], None, 1.)):
+            with self.subTest(minimum=minimum, unknown=unknown, last_hour=last_hour):
                 # Start mid-slot with less demand than measured stock. The
                 # effective refill ends before the nominal proposal. A refresh
                 # with unchanged, rounded SOC must not drop the entire pair.
-                start = now
-                if minimum is None:
-                    start += timedelta(hours=3, minutes=32)
-                    demand[3:7] = [1., .4, .67, .57]
-                    data['estimated_hourly_home_demand'] = rows(demand, timedelta(hours=1), 'estimated_kwh')
+                start = now + timedelta(hours=3, minutes=32) if minimum is None else now
+                demand[3:7] = [1., .4, .67, .57] if minimum is None else [1.] * 4
+                demand[22] = last_hour
+                data['estimated_hourly_home_demand'] = rows(demand, timedelta(hours=1), 'estimated_kwh')
+                short_refill = last_hour == 1. and minimum != 6.
                 instance = coordinator()
                 instance._charge_session_started = False
                 instance._discharge_session_started = True
@@ -925,11 +1069,46 @@ class OptimizerIntegrationTest(unittest.TestCase):
                     instance.data = result
                     return slots, result
 
+                def check_short_refill(at, slots, windows):
+                    # Existing headroom alone fits a 24-minute refill. Even
+                    # the untracked lots must clear the margin tomorrow.
+                    active = [w for w in windows if not w.get('standby') and w['mode'] != 'accu_uit']
+                    self.assertEqual([w['mode'] for w in active], ['laden_van_net', 'ontladen'])
+                    charge, discharge = active
+                    self.assertEqual((charge['start'], charge['end']),
+                        ((now + timedelta(hours=14)).isoformat(), (now + timedelta(hours=14, minutes=24)).isoformat()))
+                    self.assertEqual((discharge['start'], discharge['end']),
+                        ((now + timedelta(hours=19)).isoformat(), (now + timedelta(hours=23)).isoformat()))
+                    self.assertEqual((charge['price'], discharge['price']), (.25, .434))
+                    self.assertGreaterEqual(discharge['price'] - max(price for _, price in lots), .02)
+                    self.assertGreaterEqual(discharge['price'] - charge['price'], .02)
+                    trace = energy_trace(at, slots, active, initial=9., max_charge=2.5)
+                    self.assertAlmostEqual(min(e for _, e, _ in trace), 6.)
+                    self.assertAlmostEqual(max(e for _, e, _ in trace), 10.)
+                    for factor in (1., .75):
+                        score = evaluate_battery_plan(slots, active, now=at, initial=9., capacity=10.,
+                            max_charge=2.5, max_discharge=3., allow_export=False, fallback_reserve=6.,
+                            minimum_profit=.02, solar_factor=factor, bounded_grid_fill=True)
+                        self.assertIsNotNone(score)
+                        self.assertAlmostEqual(score.spent_grid_kwh, 1.)
+                        self.assertAlmostEqual(score.unspent_grid_kwh, 0.)
+                        self.assertAlmostEqual(score.end, 6.)
+                        self.assertAlmostEqual(score.cost, .25 - 4 * .434)
+                        self.assertEqual(score.switches, 3)
+                        self.assertGreater(-3 * .434 - score.cost - (score.switches - 1) * .01, .01)
+
+                # Exercise the complete candidate budget, independent of CPU load.
                 for at in (start, start + timedelta(minutes=1)):
-                    slots, result = refresh(at)
+                    with patch.dict(instance._select_battery_plan.__globals__,
+                            optimize_battery_plan=lambda **kw: optimize_battery_plan(**kw, clock=lambda: 0.)):
+                        slots, result = refresh(at)
                     commands = [w for w in result.planned_battery_mode_windows if not w.get('standby')]
-                    self.assertEqual([w['mode'] for w in commands if w['mode'] != 'accu_uit'],
-                                     ['ontladen', 'laden_van_net'])
+                    modes = [w['mode'] for w in commands if w['mode'] != 'accu_uit']
+                    if short_refill:
+                        check_short_refill(at, slots, commands)
+                        self.assertFalse(any(w['mode'] != 'accu_uit' for w in result.estimated_battery_mode_windows))
+                        continue
+                    self.assertEqual(modes, ['ontladen', 'laden_van_net'])
                     trace = energy_trace(at, slots, commands, initial=9., max_charge=2.5)
                     low = min(e for _, e, _ in trace)
                     if minimum is None:
@@ -953,7 +1132,10 @@ class OptimizerIntegrationTest(unittest.TestCase):
                 selected, _ = worker._select_battery_plan(**args, diagnostics=set(), background_search=True,
                                                           stop_requested=lambda: False)
                 modes = [w['mode'] for w in selected[2] if not w.get('standby') and w['mode'] != 'accu_uit']
-                self.assertEqual(modes[:2], ['ontladen', 'laden_van_net'])
+                if short_refill:
+                    check_short_refill(at, slots, selected[2])
+                else:
+                    self.assertEqual(modes[:2], ['ontladen', 'laden_van_net'])
 
     def test_retained_measured_refill_uses_current_profitable_outlook(self):
         now = datetime.fromisoformat('2026-12-13T14:00:00+01:00')
@@ -1097,14 +1279,11 @@ class OptimizerIntegrationTest(unittest.TestCase):
                 trace = energy_trace(now, slots, commands, initial=8.5, max_charge=2.5)
                 self.assertGreaterEqual(min(energy for _, energy, _ in trace), 5.995)
                 grid = result.planned_grid_charge_windows
-                if outlet < 2.:
-                    self.assertFalse(grid)
-                else:
-                    block, = grid
-                    self.assertEqual(datetime.fromisoformat(block['start']), now + timedelta(hours=9, minutes=15))
-                    self.assertAlmostEqual(block['charge_kwh'], outlet - .88, places=2)
-                    self.assertTrue(any(w['mode'] == 'ontladen' and
-                        datetime.fromisoformat(w['end']) <= now + timedelta(hours=2) for w in commands))
+                block, = grid
+                self.assertEqual(datetime.fromisoformat(block['start']), now + timedelta(hours=9, minutes=15))
+                self.assertAlmostEqual(block['charge_kwh'], outlet - .88, places=2)
+                self.assertTrue(any(w['mode'] == 'ontladen' and
+                    datetime.fromisoformat(w['end']) <= now + timedelta(hours=2) for w in commands))
 
     def test_standalone_overnight_topup_requires_profitable_demand_after_existing_stock(self):
         now = datetime.fromisoformat('2026-11-30T19:00:00+01:00')
@@ -1112,7 +1291,7 @@ class OptimizerIntegrationTest(unittest.TestCase):
         def interval(i, step):
             return dict(start=(now + i * step).isoformat(), end=(now + (i + 1) * step).isoformat())
 
-        for outlet, starting_soc, cheap_slots in ((2.5, 72., 2), (1.5, 72., 2),
+        for outlet, starting_soc, cheap_slots in ((2.5, 72., 2), (1.2, 72., 2), (1.5, 72., 2),
                                                    (2.5, 60., 2), (2.5, 72., 4)):
             with self.subTest(outlet=outlet, starting_soc=starting_soc, cheap_slots=cheap_slots):
                 quarter = timedelta(minutes=15)
@@ -1130,22 +1309,52 @@ class OptimizerIntegrationTest(unittest.TestCase):
                 instance._charge_session_started = False
                 instance._discharge_session_started = True
                 instance._battery_cycle_discharge_floor_kwh = 6.
+                # At 05:15 the short fill has finished; the longer ones have
+                # charged for a quarter hour at 2.5 kW.
+                added_soc = {1.2: 0., 1.5: 3.04, 2.5: 6.25}[outlet]
                 for at, soc in ((now, starting_soc),
                                 (now + timedelta(hours=9, minutes=45), starting_soc),
-                                (now + timedelta(hours=10, minutes=15), starting_soc + 6.25)):
+                                (now + timedelta(hours=10, minutes=15), starting_soc + added_soc)):
                     _, slots, result = replay_full_plan(timestamp=at.isoformat(), fixture_data=data,
                         soc=soc, reserve=60., max_charge=2.5, profit=.05, isolated_cycles=True,
                         snapshot_exports=True, instance=instance)
                     commands = [w for w in result.planned_battery_mode_windows
                                 if w['mode'] != 'accu_uit' and not w.get('standby')]
                     grid = [w for w in commands if w['mode'] == 'laden_van_net']
-                    if outlet == 1.5:
+                    if outlet == 1.2 or (outlet == 1.5 and soc > starting_soc):
                         self.assertFalse(grid)
                         self.assertIsNone(getattr(instance, '_bounded_grid_window', None))
-                        break
+                        continue
                     self.assertEqual(len(grid), 1, f'no grid charge at {at.isoformat()} with SOC {soc}')
                     self.assertEqual(datetime.fromisoformat(grid[0]['start']), max(at, now + timedelta(hours=10)))
                     end = datetime.fromisoformat(grid[0]['end'])
+                    if outlet == 1.5:
+                        # Eight rounded 0.188 kWh slots minus the 1.2 kWh
+                        # already above reserve leave exactly 0.304 kWh.
+                        self.assertEqual([w['mode'] for w in commands], ['laden_van_net', 'ontladen'])
+                        charge, discharge = commands
+                        self.assertEqual((discharge['start'], discharge['end']),
+                            ((now + timedelta(hours=21)).isoformat(), (now + timedelta(hours=23)).isoformat()))
+                        self.assertEqual((charge['price'], discharge['price']), (.336, .452))
+                        self.assertGreaterEqual(discharge['price'] - charge['price'], .05)
+                        bought = (end - datetime.fromisoformat(charge['start'])).total_seconds() * 2.5 / 3600
+                        demand = sum(s['demand_kwh'] for s in slots)
+                        self.assertAlmostEqual(demand, 1.504)
+                        self.assertAlmostEqual(bought, demand - 1.2)
+                        trace = energy_trace(at, slots, commands, initial=7.2, max_charge=2.5)
+                        self.assertGreaterEqual(min(e for _, e, _ in trace), 6.)
+                        for factor in (1., .75):
+                            score = evaluate_battery_plan(slots, commands, now=at, initial=7.2, capacity=10.,
+                                max_charge=2.5, max_discharge=3., allow_export=False, fallback_reserve=6.,
+                                minimum_profit=.05, solar_factor=factor, bounded_grid_fill=True)
+                            self.assertIsNotNone(score)
+                            self.assertAlmostEqual(score.spent_grid_kwh, bought)
+                            self.assertAlmostEqual(score.unspent_grid_kwh, 0.)
+                            self.assertAlmostEqual(score.end, 6.)
+                            self.assertAlmostEqual(score.cost, bought * .336 - demand * .452)
+                            self.assertEqual(score.switches, 3)
+                            self.assertGreater(-1.2 * .452 - score.cost - (score.switches - 1) * .01, .01)
+                        continue
                     self.assertGreaterEqual(end, now + timedelta(hours=10, minutes=30))
                     self.assertLessEqual(end, now + timedelta(hours=10, minutes=32))
                     self.assertEqual(commands[0]['mode'], 'laden_van_net')
@@ -1199,7 +1408,7 @@ class OptimizerIntegrationTest(unittest.TestCase):
                 self.assertEqual(datetime.fromisoformat(block['end']).astimezone(timezone.utc), end)
                 self.assertAlmostEqual(block['price'], .20)
 
-    def test_partial_refill_can_preserve_the_waiting_plans_extra_stock(self):
+    def test_partial_refill_accounts_for_short_final_household_draw(self):
         now = datetime.fromisoformat('2026-11-30T16:00:00+01:00')
 
         def intervals(step, values, key):
@@ -1241,15 +1450,14 @@ class OptimizerIntegrationTest(unittest.TestCase):
                             and not w.get('standby') for w in windows))
         self.assertEqual(len(result.planned_grid_charge_windows), 1)
         charge = result.planned_grid_charge_windows[0]
-        self.assertAlmostEqual(charge['charge_kwh'], 2.)
+        self.assertAlmostEqual(charge['charge_kwh'], 1.9)
         for scenario in (1., .75):
-            cheap = outlooks['2026-12-01T05:00:00+01:00', '2026-12-01T05:30:00+01:00', scenario]
+            cheap = outlooks['2026-12-01T04:45:00+01:00', '2026-12-01T05:30:00+01:00', scenario]
             chosen = outlooks[charge['start'], charge['end'], scenario]
             self.assertAlmostEqual(chosen.end, cheap.end)
             self.assertLess(chosen.cost, cheap.cost)
-            # The no-buy plan leaves 4.1 kWh, including 0.1 above reserve.
-            # None of that protected balance can also count as home use.
-            self.assertAlmostEqual(chosen.retained_initial_kwh, 4.1)
+            # The last 0.1 kWh is usable even in a short command.
+            self.assertAlmostEqual(chosen.retained_initial_kwh, 4.)
             self.assertAlmostEqual(chosen.end, chosen.retained_initial_kwh)
             self.assertAlmostEqual(chosen.spent_grid_kwh, charge['charge_kwh'])
             self.assertAlmostEqual(chosen.unspent_grid_kwh, 0.)
@@ -1353,7 +1561,12 @@ class OptimizerIntegrationTest(unittest.TestCase):
                                 self.assertTrue(restored_plan.planned_grid_charge_windows)
                                 self.assertEqual(restored._bounded_grid_window[1], charge_end)
                 else:
-                    self.assertNotIn('laden_van_net', [w['mode'] for w in commands])
+                    # No overnight refill: only the 0.1 kWh of headroom now
+                    # pays for itself against the expensive evening demand.
+                    block, = result.planned_grid_charge_windows
+                    self.assertEqual(datetime.fromisoformat(block['start']), now)
+                    self.assertAlmostEqual(block['charge_kwh'], .1)
+                    self.assertEqual([w['mode'] for w in commands], ['laden_van_net', 'ontladen'])
 
     def test_manual_budget_is_used_for_one_build_only_even_with_stored_rejection(self):
         instance = coordinator()
@@ -1455,7 +1668,7 @@ class OptimizerIntegrationTest(unittest.TestCase):
                 c._battery_plan_feedback = [{'vote': 'approved', 'plan': {'planned_battery_mode_windows': earlier}}]
             # Keep the real candidate limit; exclude machine speed from this ranking test.
             search = Mock(side_effect=lambda **kw: optimize_battery_plan(**kw, clock=lambda: 0.))
-            def build(cost):
+            def build(cost=None):
                 _, _, result = replay_full_plan(instance=c, **args)
                 settings = search.call_args.kwargs['settings']
                 for factor in (1., .75):
@@ -1463,8 +1676,13 @@ class OptimizerIntegrationTest(unittest.TestCase):
                         bounded_grid_fill=True, discharge_floor=settings['fallback_reserve'],
                         physical_reserve=settings['fallback_reserve'], solar_factor=factor, **settings)
                     self.assertIsNotNone(score)
-                    self.assertAlmostEqual(score.end, 7.)
-                    self.assertAlmostEqual(score.cost, cost)
+                    if cost is None:
+                        # The next valid alternative now uses short discharge windows.
+                        self.assertAlmostEqual(score.end, 4.5 if factor == 1. else 4.125)
+                        self.assertAlmostEqual(score.cost, -.9425 if factor == 1. else -.955625)
+                    else:
+                        self.assertAlmostEqual(score.end, 7.)
+                        self.assertAlmostEqual(score.cost, cost)
                 c.data = result
                 return result
             with patch.dict(namespace, optimize_battery_plan=search):
@@ -1473,9 +1691,9 @@ class OptimizerIntegrationTest(unittest.TestCase):
                     self.assertEqual(first.battery_planner_engine_reason, 'approved_plan')
                 if check_next:
                     c._manual_battery_refresh_pending = True
-                    second = build(.03)
+                    second = build()
                     self.assertEqual(second.battery_planner_engine_reason, 'manual_plan_selected')
-                    self.assertEqual(build(.03).planned_battery_mode_windows, second.planned_battery_mode_windows)
+                    self.assertEqual(build().planned_battery_mode_windows, second.planned_battery_mode_windows)
 
         replay(-.30, approved=True)
         replay(-.47)
@@ -1577,7 +1795,7 @@ class OptimizerIntegrationTest(unittest.TestCase):
         self.assertFalse(result.planned_battery_mode_windows)
         self.assertEqual(result.battery_strategy, 'accu_uit')
 
-    def test_v2_jointly_selects_grid_solar_home_and_export(self):
+    def _mixed_scenario(self):
         args = solar_scenario()
         args['soc'] = 60.
         data = args['fixture_data']
@@ -1589,6 +1807,11 @@ class OptimizerIntegrationTest(unittest.TestCase):
         ):
             for row, value in zip(data[series], values, strict=True):
                 row[field] = value
+        return args
+
+    def test_v2_jointly_selects_grid_solar_home_and_export(self):
+        args = self._mixed_scenario()
+        data = args['fixture_data']
         now, slots, v2 = replay_full_plan(**args)
         self.assertEqual(v2.battery_planner_engine, 'v2', v2.battery_planner_engine_reason)
         self.assertTrue(v2.planned_grid_charge_windows)
@@ -1596,9 +1819,103 @@ class OptimizerIntegrationTest(unittest.TestCase):
                         <= {w['mode'] for w in v2.planned_battery_mode_windows})
         exports = {row['start']: row['price'] for row in data['upcoming_export_price_windows']}
         for slot in slots:
-            slot['export_price'] = exports[slot['start'].isoformat()]
+            slot['export_price'] = slot['export_price_floor'] = exports[slot['start'].isoformat()]
         trace = assert_executable_plan(self, slots, v2.planned_battery_mode_windows, initial=6., reserve=6.)
         self.assertTrue(trace['saw_full'])
+
+    def test_published_partial_purchase_uses_pv_first_and_requires_grid_margin(self):
+        args = solar_scenario()
+        args['soc'] = 60.
+        data = args['fixture_data']
+        for k, row in enumerate(data['upcoming_energy_price_windows']):
+            row['price'] = .60 if k == 7 else .55
+            data['upcoming_export_price_windows'][k]['price'] = .01
+            data['estimated_hourly_home_demand'][k]['estimated_kwh'] = 3. if k == 7 else 0.
+        for k, row in enumerate(data['estimated_hourly_solar_forecast']):
+            row['estimated_kwh'] = .5 if k == 0 else 0.
+        # In a single charge command the first .5 kWh is free surplus
+        # (except for lost export); the remaining 2.5 kWh is a grid lot.
+        for price, buy in ((.61, False), (.521, False), (.52, True), (.09, True)):
+            with self.subTest(price=price):
+                data['upcoming_energy_price_windows'][2]['price'] = price
+                c = coordinator()
+                c._charge_session_started = False
+                c._discharge_session_started = True
+                now, slots, result = replay_full_plan(**args, instance=c)
+                for slot in slots:
+                    slot['export_price'] = slot['export_price_floor'] = .01
+                commands = result.planned_battery_mode_windows
+                bound = (slots[2]['start'], slots[2]['end']) if buy else None
+                self.assertEqual(getattr(c, '_bounded_grid_window', None), bound)
+                self.assertEqual(bool(result.planned_grid_charge_windows), buy)
+                self.assertEqual(bool(result.planned_solar_charge_windows), not buy)
+                checked = assert_executable_plan(self, slots, commands, initial=6., reserve=6.,
+                                                 bounded_grid_window=bound)
+                self.assertFalse(checked['saw_full'])
+                self.assertAlmostEqual(checked['energy'], 6.)
+                self.assertAlmostEqual(checked['sold'], 3. if buy else .5)
+                for factor in (1., .75):
+                    score = evaluate_battery_plan(slots, commands, now=now, initial=4., capacity=8.,
+                        max_charge=3., max_discharge=3., fallback_reserve=4., discharge_floor=4.,
+                        bounded_grid_fill=buy, partial_solar=not buy, minimum_profit=.08, solar_factor=factor)
+                    self.assertIsNotNone(score)
+                    grid = 3. - .5 * factor if buy else 0.
+                    solar_saving = .5 * factor * (.60 - .01)
+                    self.assertAlmostEqual(score.spent_grid_kwh, grid)
+                    self.assertAlmostEqual(score.unspent_grid_kwh, 0.)
+                    self.assertAlmostEqual(score.end, 4.)
+                    self.assertAlmostEqual(-score.cost, solar_saving + grid * (.60 - price))
+                    if buy:
+                        self.assertGreater(-score.cost, solar_saving)
+
+    def test_partial_mixed_plan_beats_solar_with_equal_stock(self):
+        args = self._mixed_scenario()
+        data = args['fixture_data']
+        now, slots, result = replay_full_plan(**args)
+        windows = [dict(start=slots[k]['start'].isoformat(), end=slots[k]['end'].isoformat(), mode=mode)
+                   for k, mode in [(2, 'laden_van_net'), (5, 'laden_met_zonne_energie'),
+                                   (10, 'ontladen'), (13, 'ontladen_naar_net')]]
+        exports = {row['start']: row['price'] for row in data['upcoming_export_price_windows']}
+        for slot in slots:
+            slot['export_price'] = slot['export_price_floor'] = exports[slot['start'].isoformat()]
+        trace = assert_executable_plan(self, slots, windows, initial=6., reserve=6.,
+                                       bounded_grid_window=(slots[2]['start'], slots[2]['end']))
+        self.assertFalse(trace['saw_full'])
+        for factor, saving in ((1., 2.14), (.75, 2.05375)):
+            settings = dict(slots=slots, now=now, initial=4., capacity=8., max_charge=3., max_discharge=3.,
+                            fallback_reserve=4., discharge_floor=4.,
+                            minimum_profit=.08, allow_export=True, solar_factor=factor)
+            solar_only = [w for w in windows if w['mode'] == 'laden_met_zonne_energie']
+            solar_only.append(dict(windows[-1], mode='ontladen'))
+            waiting = evaluate_battery_plan(windows=[], **settings)
+            pv = evaluate_battery_plan(windows=solar_only, partial_solar=True, **settings)
+            mixed = evaluate_battery_plan(windows=windows, bounded_grid_fill=True, **settings)
+            published = evaluate_battery_plan(windows=result.planned_battery_mode_windows, **settings)
+            for score in (waiting, pv, mixed, published):
+                self.assertIsNotNone(score)
+            self.assertAlmostEqual(waiting.cost - pv.cost, .42 * factor)
+            self.assertEqual((pv.switches, mixed.switches), (3, 7))
+            self.assertAlmostEqual(mixed.unspent_grid_kwh, 0.)
+            # The full option can now buy an extra ten minutes. Its actual
+            # commands must beat even the valid partial alternative.
+            self.assertAlmostEqual(published.end, mixed.end)
+            self.assertLess(published.cost + .01 * published.switches, mixed.cost + .01 * mixed.switches)
+            self.assertAlmostEqual(mixed.spent_grid_kwh, 3.)
+            self.assertAlmostEqual(mixed.end, waiting.end)
+            self.assertAlmostEqual(mixed.end, pv.end)
+            self.assertAlmostEqual(waiting.cost - mixed.cost, saving)
+            self.assertLess(mixed.cost + .01 * mixed.switches, pv.cost + .01 * pv.switches)
+
+        options = [('reserve_only', None), ('partial_solar', None), ('grid', None),
+                   ('partial_overnight_refill', None)]
+        commands = dict(zip(options, ([], solar_only, windows, windows)))
+        settings = dict(slots=slots, now=now, initial=4., capacity=8., max_charge=3., max_discharge=3.,
+                        fallback_reserve=4., minimum_profit=.08, allow_export=True)
+        for choices in (options[:-1], options):
+            selected, _ = optimize_battery_plan(candidates=choices, simulate=commands.__getitem__,
+                                                settings=settings, clock=lambda: 0.)
+            self.assertEqual(selected, options[1] if len(choices) == 3 else options[3])
+
     def test_v2_selects_executable_solar_refill_with_or_without_old_options(self):
         args = solar_scenario()
         _, slots, default = replay_full_plan(**args)

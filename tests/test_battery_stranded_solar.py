@@ -56,24 +56,45 @@ class StrandedSolarTest(unittest.TestCase):
         return c
 
     def test_partial_solar_plateau_discharge_refresh_json_restart_and_actual_full(self):
+        self._check_plateau(price=.49, top_up=False)
+
+    def test_profitable_plateau_top_up_counts_only_remaining_charge_after_restart(self):
+        self._check_plateau(price=.20, top_up=True)
+
+    def _check_plateau(self, *, price, top_up):
         now = datetime.fromisoformat('2026-11-16T16:00:00+01:00')
         c = self.solar_cycle(now)
         for minute in (0, 1, 2):
             current = now + timedelta(minutes=minute)
-            slots, result = completion_plan(c, current)
-            self.assertEqual(result.battery_strategy, 'accu_uit')
-            self.assertFalse(result.planned_grid_charge_windows)
-            checked = assert_executable_plan(self, slots, result.planned_battery_mode_windows,
-                initial=9.7, reserve=6., max_charge=2.5)
-            self.assertAlmostEqual(checked['sold'], 3.7, delta=.005)
-            self.assertFalse(checked['saw_full'])
-            trace = energy_trace(current, slots, result.planned_battery_mode_windows,
-                                 initial=9.7, max_charge=2.5)
-            self.assertAlmostEqual(max(e for _, e, _ in trace), 9.7, places=5)
+            slots, result = completion_plan(c, current, price=price)
+            windows = result.planned_battery_mode_windows
+            self.assertEqual(result.battery_strategy, 'laden_van_net' if top_up else 'accu_uit')
+            self.assertEqual(bool(result.planned_grid_charge_windows), top_up)
+            # SoC is still 97%: elapsed minutes are not evidence of acquired energy.
+            remaining = .3 - 2.5 * minute / 60 if top_up else 0.
+            bound = None
+            if top_up:
+                self.assertEqual(windows[0]['mode'], 'laden_van_net')
+                self.assertEqual(datetime.fromisoformat(windows[0]['start']), current)
+                end = datetime.fromisoformat(windows[0]['end'])
+                self.assertAlmostEqual((end-current).total_seconds()*2.5/3600, remaining, places=5)
+                self.assertEqual(windows[1]['mode'], 'accu_uit')
+                self.assertEqual(datetime.fromisoformat(windows[1]['start']), end)
+                self.assertGreaterEqual(datetime.fromisoformat(windows[1]['end']) - end,
+                                        timedelta(minutes=30))
+                bound = (current, end)
+            checked = assert_executable_plan(self, slots, windows,
+                initial=9.7, reserve=6., max_charge=2.5, bounded_grid_window=bound)
+            self.assertAlmostEqual(checked['bought'], remaining, places=5)
+            self.assertAlmostEqual(checked['sold'], 3.7 + remaining, places=5)
+            self.assertAlmostEqual(checked['energy'], 6., places=5)
+            self.assertEqual(checked['saw_full'], top_up and minute == 0)
+            trace = energy_trace(current, slots, windows, initial=9.7, max_charge=2.5)
+            self.assertAlmostEqual(max(e for _, e, _ in trace), 9.7 + remaining, places=5)
             self.assertGreaterEqual(min(e for _, e, _ in trace), 5.995)
             self.assertTrue(any(w['mode'].startswith('ontladen')
                                 for w in result.planned_battery_mode_windows))
-            self.assertFalse(c._charge_session_started)
+            self.assertEqual(c._charge_session_started, top_up)
             self.assertEqual(c._battery_cycle_discharge_floor_kwh, 4.)
             if minute == 1:
                 c.hass = SimpleNamespace(data={})
@@ -88,9 +109,9 @@ class StrandedSolarTest(unittest.TestCase):
                                   'now', return_value=current):
                     restarted._restore_recent_battery_cycle_state()
                 c = restarted
-                self.assertFalse(c._charge_session_started)
+                self.assertEqual(c._charge_session_started, top_up)
                 self.assertTrue(c._battery_cycle_state_restored_recent)
-        slots, result = completion_plan(c, now + timedelta(minutes=10), soc=100.)
+        slots, result = completion_plan(c, now + timedelta(minutes=10), soc=100., price=price)
         self.assertFalse(c._charge_session_started)
         self.assertTrue(any(w['mode'].startswith('ontladen') for w in result.planned_battery_mode_windows))
         self.assertFalse(result.planned_grid_charge_windows)
@@ -142,16 +163,19 @@ class StrandedSolarTest(unittest.TestCase):
         c = coordinator()
         c._active_charge_phase_mode = 'laden_met_zonne_energie'
         c._active_charge_phase_end = datetime.fromisoformat('2026-10-05T15:30:00+02:00')
+        # At the default margin the last minutes before 15:45 now support
+        # a profitable grid partial. Require a larger spread for this no-grid case.
         now, slots, result = replay_full_plan(
             '2026_10_05_reduced_solar', '2026-10-05T15:39:59.411439+02:00',
-            soc=97, reserve=60, max_charge=2.5, instance=c,
+            soc=97, reserve=60, max_charge=2.5, profit=.20, instance=c,
             isolated_cycles=True, snapshot_exports=True)
+        self.assertEqual(c._battery_cycle_discharge_floor_kwh, 4.)
         windows = result.planned_battery_mode_windows
         tomorrow = (now + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
         self.assertFalse(any(datetime.fromisoformat(w['start']) < tomorrow
                              for w in result.planned_grid_charge_windows))
         checked = assert_executable_plan(self, slots, windows, initial=9.7,
-            reserve=6., max_charge=2.5)
+            reserve=6., max_charge=2.5, margin=.20)
         self.assertGreater(checked['sold'], 0.)
         trace = energy_trace(now, slots, windows, initial=9.7, max_charge=2.5)
         self.assertGreaterEqual(max(e for _, e, _ in trace), 9.7)

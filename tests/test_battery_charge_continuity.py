@@ -58,7 +58,10 @@ class ChargeContinuityTest(unittest.TestCase):
     def test_price_band_respects_large_differences_and_profit(self):
         now = datetime(2026, 9, 27, 12)
         for kind in ('solar', 'grid'):
-            for expensive, peak in ((.114, .4), (.115, .4), (.116, .4), (.114, .181)):
+            # The entire group may span exactly 2 cents, but bundling must
+            # never make a below-margin grid purchase eligible.
+            for expensive, peak in ((.114, .4), (.115, .4), (.116, .4), (.119, .4),
+                                    (.120, .4), (.121, .4), (.114, .181), (.120, .199)):
                 with self.subTest(kind=kind, expensive=expensive, peak=peak):
                     # 8 October: a new 3 kWh fill requires 3 kWh of profitable
                     # demand; keep this test focused on price-band continuity.
@@ -79,7 +82,7 @@ class ChargeContinuityTest(unittest.TestCase):
                     selected = solar if kind == 'solar' else grid
                     uses_second = any(datetime.fromisoformat(w['start']) <= now+timedelta(hours=1)
                                       < datetime.fromisoformat(w['end']) for w in selected)
-                    allowed = expensive < .115 and (kind == 'solar' or peak-expensive >= .08)
+                    allowed = expensive <= .120 and (kind == 'solar' or peak-expensive >= .08)
                     self.assertEqual(uses_second, allowed)
                     total = sum(w['charge_kwh'] for w in selected)
                     self.assertGreater(total, 0)

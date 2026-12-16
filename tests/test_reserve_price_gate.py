@@ -252,6 +252,93 @@ class ReservePriceGateTest(unittest.TestCase):
                 self.assertTrue(any(w.get('dynamic_reserve') for w in rejected.planned_battery_mode_windows))
                 self.assertFalse(any(w.get('reserve_followup') for w in rejected.planned_battery_mode_windows))
 
+    def test_peak_after_pause_is_independent_of_tariff_split(self):
+        from custom_components.smart_energy_planner.battery_optimizer import dynamic_reserve_windows
+        now = self.now.replace(hour=10, minute=0)
+
+        def at(m):
+            return now + timedelta(minutes=m)
+
+        tariffs = [SimpleNamespace(end=at(15*i), price=p, price_known=True)
+                   for i, p in enumerate((.61, .12, .60, .12, .12), 1)]
+        for split in (False, True):
+            with self.subTest(split=split):
+                spans = [(0, 15, .61), (15, 30, .12)]
+                spans += [(30, 45, .60), (45, 60, .60)] if split else [(30, 60, .60)]
+                slots = [dict(start=at(a), end=at(b), hours=(b-a)/60,
+                              import_price=p, export_price=0., solar_kwh=0.,
+                              demand_kwh=(b-a)/60, net_solar_kwh=-(b-a)/60)
+                         for a, b, p in spans]
+                plan = dynamic_reserve_windows(
+                    slots, [], import_tariffs=tariffs, now=now, initial=.5, reserve=6.,
+                    capacity=10., max_charge=1., max_discharge=1., minimum_profit=.02,
+                    timing=(None, now), cutoff=at(60), exceptional_day=True)
+                self.assertEqual([(w['start'], w['end']) for w in plan if w['mode'] == 'ontladen'],
+                                 [(at(a).isoformat(), at(b).isoformat()) for a, b in ((0, 15), (45, 60))])
+
+    def test_followup_grid_can_start_at_pause_expiry_within_quarter(self):
+        from custom_components.smart_energy_planner.battery_optimizer import (
+            evaluate_battery_plan, reserve_followup_windows,
+        )
+
+        now = self.now.replace(hour=21, minute=15)
+        night = (now + timedelta(days=1)).replace(hour=0, minute=0)
+        step = timedelta(minutes=15)
+        peak = [dict(start=now, end=now+timedelta(minutes=35), mode='ontladen', dynamic_reserve=True)]
+        slots = []
+        start = now
+        while start < night + timedelta(hours=9):
+            load = .75 if start < now+3*step or 7 <= start.hour < 9 else 0.
+            price = (.99 if start < now+3*step else .20 if start < night+timedelta(hours=1, minutes=45)
+                     else .65 if 7 <= start.hour < 9 else .60)
+            slots.append(dict(start=start, end=start+step, hours=.25, import_price=price,
+                              export_price=0., solar_kwh=0., demand_kwh=load, net_solar_kwh=-load))
+            start += step
+        settings = dict(now=now, capacity=10.25, max_charge=3., max_discharge=3.)
+        plan = reserve_followup_windows(slots, [], peak, night=night, initial=1.75, reserve=6.,
+                                        minimum_profit=.10, timing=(None, now), **settings)
+        self.assertIsNotNone(plan)
+        suffix = [w for w in plan if w.get('reserve_followup')]
+        self.assertEqual(suffix[0]['start'], (now + timedelta(minutes=65)).isoformat())
+        self.assertEqual(suffix[0]['end'], (night + timedelta(hours=1, minutes=45)).isoformat())
+        for factor in (1., .75):
+            score = evaluate_battery_plan(slots, suffix, initial=0., discharge_floor=6.,
+                                          bounded_grid_fill=True, allow_export=False,
+                                          solar_factor=factor, **settings)
+            self.assertTrue(score.completed_grid_fill)
+            self.assertAlmostEqual(score.cost, -.7125)
+
+    def test_followup_can_resume_at_pause_expiry_within_quarter(self):
+        from custom_components.smart_energy_planner.battery_optimizer import (
+            evaluate_battery_plan, reserve_followup_windows,
+        )
+
+        now = self.now.replace(hour=16, minute=45)
+        night = (now + timedelta(days=1)).replace(hour=0, minute=0)
+        step = timedelta(minutes=15)
+        peak = [dict(start=now, end=now+2*step, mode='ontladen', dynamic_reserve=True)]
+        slots = []
+        start = now
+        while start < night + timedelta(hours=8):
+            load = .75 if start < now+2*step or start.hour == 7 else 0.
+            price = .20 if 5 <= start.hour < 7 else .65 if start.hour == 7 else .60
+            slots.append(dict(start=start, end=start+step, hours=.25, import_price=price,
+                              export_price=0., solar_kwh=0., demand_kwh=load, net_solar_kwh=-load))
+            start += step
+        settings = dict(now=now, capacity=10., max_charge=3., max_discharge=3.)
+        plan = reserve_followup_windows(slots, [], peak, night=night, initial=6., reserve=6.,
+                                        minimum_profit=.10, timing=(None, now), **settings)
+        self.assertIsNotNone(plan)
+        suffix = [w for w in plan if w.get('reserve_followup')]
+        home = next(w for w in suffix if w['mode'] == 'ontladen')
+        self.assertEqual(home['start'], (night + timedelta(hours=7, minutes=20)).isoformat())
+        for factor in (1., .75):
+            score = evaluate_battery_plan(slots, suffix, initial=4.5, discharge_floor=6.,
+                                          bounded_grid_fill=True, allow_export=False,
+                                          solar_factor=factor, **settings)
+            self.assertTrue(score.completed_grid_fill)
+            self.assertAlmostEqual(score.cost, -.20)
+
     def test_followup_prefers_reaching_reserve_over_higher_savings_from_partial_discharge(self):
         from custom_components.smart_energy_planner.battery_optimizer import (
             evaluate_battery_plan, reserve_followup_windows,

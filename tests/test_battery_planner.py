@@ -1806,10 +1806,10 @@ class BatteryPlannerTest(unittest.TestCase):
             {(window["mode"], window["start"]) for window in mode_windows},
         )
 
-    def test_no_grid_export_in_immediate_lead_in_to_charge_window(self):
+    def test_profitable_export_before_solar_charge_delays_restart_only_after_real_off(self):
         now = datetime(2026, 6, 26, 11, 30)
         charge_start = now + timedelta(minutes=15)
-        slots = [
+        slots: list[dict] = [
             {
                 "start": now,
                 "end": charge_start,
@@ -1832,13 +1832,7 @@ class BatteryPlannerTest(unittest.TestCase):
             },
         ]
 
-        coordinator = SmartEnergyPlannerCoordinator.__new__(SmartEnergyPlannerCoordinator)
-        coordinator._active_charge_phase_end = None
-        coordinator._active_charge_phase_mode = "accu_uit"
-        coordinator._discharge_session_started = False
-
-        mode_windows, current_mode = _checked_modes(
-            coordinator,
+        plan = dict(
             slots=slots,
             now=now,
             planned_solar_charge_windows=[
@@ -1850,20 +1844,67 @@ class BatteryPlannerTest(unittest.TestCase):
                 }
             ],
             planned_grid_charge_windows=[],
-            initial_usable_energy_kwh=0.1,
             usable_capacity_kwh=8.0,
-            battery_soc_percent=21.0,
+            battery_min_profit=0.08,
             average_price=0.30,
             average_export_price=0.20,
             max_charge_kw=2.0,
             max_discharge_kw=3.0,
         )
 
-        self.assertEqual(current_mode, BATTERY_MODE_OFF)
-        self.assertNotIn("ontladen_naar_net", {window["mode"] for window in mode_windows})
-        self.assertIn(
-            (BATTERY_MODE_SOLAR_CHARGE, charge_start.isoformat()),
-            {(window["mode"], window["start"]) for window in mode_windows},
+        def simulate(energy, cost):
+            coordinator = SmartEnergyPlannerCoordinator.__new__(SmartEnergyPlannerCoordinator)
+            coordinator._active_charge_phase_end = None
+            coordinator._active_charge_phase_mode = BATTERY_MODE_OFF
+            coordinator._discharge_session_started = False
+            coordinator._cycle_export_planning = True
+            coordinator._battery_grid_charge_price = cost
+            windows, current_mode = _checked_modes(
+                coordinator, **plan, initial_usable_energy_kwh=energy,
+                battery_soc_percent=20.0 + 10 * energy,
+            )
+            self.assertEqual(current_mode, windows[0]["mode"])
+            return [(w["mode"], w["start"], w["end"]) for w in windows]
+
+        # At 3 kW, 0.75 kWh reaches the PV start exactly; 0.1 kWh lasts two minutes.
+        pv_start, end = charge_start.isoformat(), slots[-1]["end"].isoformat()
+        self.assertEqual(
+            simulate(0.75, 0.129),
+            [("ontladen_naar_net", now.isoformat(), pv_start),
+             (BATTERY_MODE_SOLAR_CHARGE, pv_start, end)],
+        )
+        stop = now + timedelta(minutes=2)
+        restart = (stop + timedelta(minutes=30)).isoformat()
+        self.assertEqual(
+            simulate(0.1, 0.129),
+            [("ontladen_naar_net", now.isoformat(), stop.isoformat()),
+             (BATTERY_MODE_OFF, stop.isoformat(), restart),
+             (BATTERY_MODE_SOLAR_CHARGE, restart, end)],
+        )
+        # No stock or only 0.079/kWh margin: no export, no new stop before PV.
+        for energy, cost in ((0.0, 0.129), (0.1, 0.130)):
+            with self.subTest(energy=energy, cost=cost):
+                self.assertEqual(
+                    simulate(energy, cost),
+                    [(BATTERY_MODE_OFF, now.isoformat(), pv_start),
+                     (BATTERY_MODE_SOLAR_CHARGE, pv_start, end)],
+                )
+
+        # Only executable PV after the restart can supply the 2 kW house load.
+        demand_start = slots[-1]["end"]
+        demand_end = demand_start + timedelta(hours=4)
+        slots.append(dict(start=demand_start, end=demand_end, hours=4.,
+                          import_price=.45, export_price=0., net_solar_kwh=-8.,
+                          demand_kwh=8., solar_kwh=0.))
+        available = 7.9 * (4.25 - 17 / 60) / 4.25
+        empty = demand_start + timedelta(hours=available / 2)
+        self.assertEqual(
+            simulate(0.1, 0.129),
+            [("ontladen_naar_net", now.isoformat(), stop.isoformat()),
+             (BATTERY_MODE_OFF, stop.isoformat(), restart),
+             (BATTERY_MODE_SOLAR_CHARGE, restart, end),
+             ("ontladen", end, empty.isoformat()),
+             (BATTERY_MODE_OFF, empty.isoformat(), demand_end.isoformat())],
         )
 
     def test_startup_marks_charge_cycle_from_active_charge_window(self):
@@ -2539,10 +2580,10 @@ class BatteryPlannerTest(unittest.TestCase):
         self.assertTrue(any(w["mode"] in ("laden_van_net", "laden_met_zonne_energie")
                              for w in mode_windows))
 
-    def test_discharge_session_blocks_grid_charge_until_net_demand_depletes_usable_energy(self):
+    def test_discharge_session_allows_only_proven_partial_grid_refill_before_depletion(self):
         now = datetime(2026, 6, 24, 20, 0)
         cycle_end = datetime(2026, 6, 25, 0, 0)
-        slots = []
+        slots: list[dict] = []
         for hour in range(20, 24):
             start = now.replace(hour=hour, minute=0)
             slots.append(
@@ -2558,41 +2599,66 @@ class BatteryPlannerTest(unittest.TestCase):
                 }
             )
 
-        coordinator = SmartEnergyPlannerCoordinator.__new__(SmartEnergyPlannerCoordinator)
-        coordinator._active_charge_phase_end = None
-        coordinator._active_charge_phase_mode = "accu_uit"
-        coordinator._discharge_session_started = True
-
-        mode_windows, current_mode = _checked_modes(
-            coordinator,
-            slots=slots,
-            now=now,
-            planned_solar_charge_windows=[],
-            planned_grid_charge_windows=[
-                {
-                    "start": now.replace(hour=22, minute=0).isoformat(),
-                    "end": now.replace(hour=23, minute=0).isoformat(),
-                    "price": 0.20,
-                    "usable_hours": 1.0,
-                }
-            ],
-            initial_usable_energy_kwh=3.7,
-            usable_capacity_kwh=8.0,
-            battery_soc_percent=37.0,
-            average_price=0.40,
-            average_export_price=0.40,
-            max_charge_kw=1.0,
-            max_discharge_kw=3.0,
-        )
-
-        self.assertIn(current_mode, ("ontladen", "ontladen_naar_net"))
-        self.assertNotIn("laden_van_net", {window["mode"] for window in mode_windows})
-        self.assertTrue(
-            any(
-                window["mode"] in ("ontladen", "ontladen_naar_net")
-                and window["start"] < now.replace(hour=22, minute=0).isoformat()
-                for window in mode_windows
+        def select(demand, price, reserve):
+            slots[-1].update(import_price=price, export_price=price,
+                             demand_kwh=demand, net_solar_kwh=-demand)
+            coordinator = SmartEnergyPlannerCoordinator.__new__(SmartEnergyPlannerCoordinator)
+            coordinator._active_charge_phase_end = None
+            coordinator._active_charge_phase_mode = BATTERY_MODE_OFF
+            coordinator._discharge_session_started = True
+            coordinator._cycle_export_planning = False
+            coordinator._battery_grid_charge_price = 0.12
+            common = dict(
+                slots=slots, now=now, usable_capacity_kwh=8.0,
+                max_charge_kw=1.0, max_discharge_kw=3.0,
+                no_charge_reserve_kwh=reserve, battery_min_profit=0.08,
             )
+            # Test admission, not execution of a preselected full hour of grid charge.
+            selected, reason = coordinator._select_battery_plan(
+                source_args=dict(common, current_remaining_capacity_kwh=4.3,
+                                 charge_safety_margin=0.0),
+                diagnostics=set(), **common, initial_usable_energy_kwh=3.7,
+                battery_soc_percent=37.0, average_price=0.40, average_export_price=0.40,
+            )
+            self.assertIsNotNone(selected, reason)
+            grid, windows = selected[1:3]
+            commands = [(w["mode"], datetime.fromisoformat(w["start"]),
+                         datetime.fromisoformat(w["end"])) for w in windows]
+            self.assertEqual(commands[0][:2], ("ontladen", now))
+            energy, previous_end = 3.7, now
+            for mode, start, end in commands:
+                self.assertEqual(start, previous_end)
+                previous_end = end
+                self.assertIn(mode, ("ontladen", BATTERY_MODE_GRID_CHARGE, BATTERY_MODE_OFF))
+                for slot in slots:
+                    overlap = min(end, slot["end"]) - max(start, slot["start"])
+                    hours = max(0.0, overlap.total_seconds() / 3600)
+                    if mode == "ontladen":
+                        energy -= hours * slot["demand_kwh"]
+                    elif mode == BATTERY_MODE_GRID_CHARGE:
+                        energy += hours  # 1 kW
+                    self.assertGreaterEqual(energy, reserve - 0.005)
+                    self.assertLessEqual(energy, 8.005)
+            self.assertEqual(previous_end, cycle_end)
+            return grid, commands
+
+        # Original low demand, exact coverage above reserve, and insufficient margin.
+        for demand, price, reserve in ((0.3, 0.80, 0.0), (1.1, 0.28, 2.0), (1.4, 0.279, 2.0)):
+            with self.subTest(demand=demand, price=price, reserve=reserve):
+                grid, commands = select(demand, price, reserve)
+                self.assertEqual(grid, [])
+                self.assertNotIn(BATTERY_MODE_GRID_CHARGE, {mode for mode, _, _ in commands})
+
+        # At 22:00, 3.7 - 0.6 leaves 1.1 kWh above reserve. Only 0.3 more pays.
+        grid, commands = select(1.4, 0.28, 2.0)
+        self.assertEqual(len(grid), 1)
+        self.assertAlmostEqual(grid[0]["charge_kwh"], 0.3)
+        start, restart = slots[2]["start"], slots[3]["start"]
+        stop = start + timedelta(minutes=18)
+        self.assertEqual(
+            commands,
+            [("ontladen", now, start), (BATTERY_MODE_GRID_CHARGE, start, stop),
+             (BATTERY_MODE_OFF, stop, restart), ("ontladen", restart, cycle_end)],
         )
 
     def test_battery_drains_before_next_charge_window(self):

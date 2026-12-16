@@ -197,8 +197,10 @@ class DaytimeCompletionTest(unittest.TestCase):
 
     def test_forecast_drop_updates_and_restart_do_not_force_grid_completion(self):
         c = coordinator()
-        self.replay(instance=c)  # Start from the earlier, sunnier plan.
+        _, _, sunny = self.replay(instance=c)
         now = datetime.fromisoformat('2026-10-05T15:39:59.411439+02:00')
+        # The actual grid block ended before the forecast changed.
+        self.assertLess(datetime.fromisoformat(sunny.planned_grid_charge_windows[-1]['end']), now)
         energy = peak = 9.2  # Use measured SOC, not an old projection.
         for index in range(16):
             _, slots, result = self.replay(now.isoformat(), energy*10, c,
@@ -228,7 +230,9 @@ class DaytimeCompletionTest(unittest.TestCase):
             self.assertFalse(any(w['mode'] == 'laden_van_net' for w in
                 windows + result.estimated_battery_mode_windows))
             self.assertEqual(result.battery_strategy, 'accu_uit')
-            self.assertTrue(c._charge_session_started)
+            self.assertFalse(c._charge_session_started)
+            self.assertTrue(c._discharge_session_started)
+            self.assertAlmostEqual(c._battery_cycle_discharge_floor_kwh, 4.)
             for before, after in zip(windows, windows[1:]):
                 self.assertLessEqual(datetime.fromisoformat(before['end']), datetime.fromisoformat(after['start']))
             until = now + timedelta(minutes=5)

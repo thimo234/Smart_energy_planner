@@ -142,17 +142,45 @@ class ExistingEnergyTest(unittest.TestCase):
         c = self.instance(acquisition_price)
         c._released_window_kwh = lambda now: 1.5
         args = dict(soc=75, reserve=60, max_charge=2.5, tax_deduction=.11, isolated_cycles=True)
-        # At 09:02 the proposed morning and evening fragments each fall below
-        # the 30-minute block minimum. Their durations cannot be added together.
-        _, _, early = replay_full_plan('2026_09_29_blocked_cycle', '2026-09-29T09:02:57.501039+02:00',
-                                       instance=c, **args)
-        self.assertEqual(early.battery_strategy, 'accu_uit')
+        # No published discharge is running. The first morning price (.389)
+        # is outside the earlier-use band of the .429 evening peak.
+        snapshot = '2026_09_29_blocked_cycle'
+        timestamp = '2026-09-29T09:02:57.501039+02:00'
+        start, slots, result = replay_full_plan(snapshot, timestamp, instance=c, **args)
+        self.assertEqual(result.battery_strategy, 'accu_uit')
+        self.assertIsNone(result.next_charge_window_start)
+        windows = result.planned_battery_mode_windows
+        self.assertEqual([w['mode'] for w in windows], ['accu_uit', 'ontladen'])
+        self.assertEqual(windows[1]['start'], '2026-09-29T18:45:00+02:00')
+        self.assertEqual(windows[1]['end'], '2026-09-29T19:15:00+02:00')
+        physical = energy_trace(start, [dict(s, net_solar_kwh=-3.*s['hours']) for s in slots],
+                                windows, initial=7.5)
+        self.assertAlmostEqual(min(e for _, e, _ in physical), 6., places=6)
+
+        # Put just the current quarter in the top band to require a split.
+        # Both short commands must draw from one measured 1.5 kWh allowance.
+        import json
+        from pathlib import Path
+        data = json.loads((Path(__file__).parent / f'fixtures/battery_{snapshot}.json').read_text())
+        current = next(w for w in data['upcoming_energy_price_windows']
+                       if w['start'] <= timestamp < w['end'])
+        current['price'] = .430
+        c = self.instance(acquisition_price)
+        c._released_window_kwh = lambda now: 1.5
+        start, early_slots, early = replay_full_plan(
+            snapshot, timestamp, instance=c, fixture_data=data, **args)
+        self.assertEqual(early.battery_strategy, 'ontladen')
         self.assertIsNone(early.next_charge_window_start)
-        self.assertTrue(all(w['mode'] in ('ontladen', 'accu_uit') for w in early.planned_battery_mode_windows))
-        active = [datetime.fromisoformat(w['end'])-datetime.fromisoformat(w['start'])
-                  for w in early.planned_battery_mode_windows if w['mode'] == 'ontladen']
-        self.assertTrue(all(duration >= timedelta(minutes=30) for duration in active))
-        self.assertLessEqual(sum(active, timedelta()), timedelta(minutes=30))
+        commands = early.planned_battery_mode_windows
+        self.assertEqual([w['mode'] for w in commands], ['ontladen', 'accu_uit', 'ontladen'])
+        durations = [datetime.fromisoformat(w['end']) - datetime.fromisoformat(w['start'])
+                     for w in commands]
+        self.assertGreaterEqual(durations[1], timedelta(minutes=30))
+        self.assertTrue(all(timedelta() < d < timedelta(minutes=30) for d in durations[::2]))
+        self.assertEqual(durations[0] + durations[2], timedelta(minutes=30))
+        max_load = [dict(s, net_solar_kwh=-3.*s['hours']) for s in early_slots]
+        physical = energy_trace(start, max_load, commands, initial=7.5)
+        self.assertAlmostEqual(min(e for _, e, _ in physical), 6., places=6)
         c = self.instance(acquisition_price)
         c._released_window_kwh = lambda now: 1.5
         now, slots, result = replay_full_plan(
@@ -173,6 +201,7 @@ class ExistingEnergyTest(unittest.TestCase):
                         and datetime.fromisoformat(window['start']) < slot['end']
                         and datetime.fromisoformat(window['end']) > slot['start']):
                     discharge_prices.append(slot['import_price'])
+        self.assertEqual(discharge_prices, [.429, .426])
         self.assertTrue(all(price > 0 for price in discharge_prices))
         self.assertLess(min(discharge_prices), acquisition_price)
         minimum_energy = min(e for _, e, _ in trace)

@@ -140,10 +140,17 @@ class PartialSolarRefillTest(unittest.TestCase):
                 self.assertFalse(any(w['mode'].startswith('laden_') for w in windows))
 
     def test_forecast_shrink_measured_partial_idle_and_json_restore(self):
+        self._check_forecast_shrink(price=.35, refill=0.)  # .44 - .35 < .10
+
+    def test_forecast_shrink_only_refills_profitable_shortfall_after_restore(self):
+        self._check_forecast_shrink(price=.30, refill=.2)
+
+    def _check_forecast_shrink(self, *, price, refill):
         import json
         from types import SimpleNamespace
         from unittest.mock import patch
         from datetime import timedelta
+        from partial_solar_assertions import assert_executable_plan
         from test_battery_energy_accounting import replay_full_plan
         slots = self.slots()
         self.c._battery_margin_state = dict(at=self.now.isoformat(), energy=4.8,
@@ -160,10 +167,10 @@ class PartialSolarRefillTest(unittest.TestCase):
                     profit=.1, tax_deduction=.12)[2]
         self.assertEqual(replan(68.).battery_strategy, 'laden_met_zonne_energie')
         self.assertTrue(self.c._charge_session_started)
-        # Observed partial gain, no remaining PV, idle before the profitable evening.
+        # No remaining PV: only 7.8 - 6 = 1.8 kWh available for the 2 kWh peak.
         self.now += timedelta(hours=2)
         slots = [dict(slots[2], start=self.now, end=self.now+timedelta(hours=1),
-                      net_solar_kwh=0., import_price=.3),
+                      net_solar_kwh=0., import_price=price),
                  dict(slots[2], start=self.now+timedelta(hours=1),
                       end=self.now+timedelta(hours=2))]
         self.c.hass = SimpleNamespace(data={})
@@ -181,16 +188,28 @@ class PartialSolarRefillTest(unittest.TestCase):
                           'now', return_value=self.now):
             restored._restore_recent_battery_cycle_state()
         self.c = restored
-        result = replan(78.)
-        self.assertEqual(result.battery_strategy, 'accu_uit')
-        self.assertTrue(any(w['mode'] == 'ontladen' for w in result.planned_battery_mode_windows))
-        self.assertFalse(self.c._charge_session_started)
-        self.assertEqual(self.c._battery_cycle_discharge_floor_kwh, 4.)
-        self.assertEqual(self.c._battery_margin_state['credit'], -.2)
-        for _ in range(2):
+        bound = (self.now, self.now + timedelta(hours=refill/2.5)) if refill else None
+        for _ in range(3):
             result = replan(78.)
-            self.assertTrue(any(w['mode'] == 'ontladen' for w in result.planned_battery_mode_windows))
+            windows = result.planned_battery_mode_windows
+            self.assertEqual(result.battery_strategy, 'laden_van_net' if refill else 'accu_uit')
+            self.assertEqual(self.c._charge_session_started, bool(refill))
+            self.assertEqual(bool(result.planned_grid_charge_windows), bool(refill))
+            self.assertIn('ontladen', [w['mode'] for w in windows])
+            if bound is not None:
+                self.assertEqual(self.c._battery_charge_source, 'laden_van_net')
+                self.assertEqual(windows[1]['mode'], 'accu_uit')
+                self.assertEqual(datetime.fromisoformat(windows[1]['start']), bound[1])
+                self.assertGreaterEqual(datetime.fromisoformat(windows[1]['end']) - bound[1],
+                                        timedelta(minutes=30))
+            checked = assert_executable_plan(self, slots, windows, initial=7.8, reserve=6.,
+                max_charge=2.5, margin=.1, initial_cost=.271, bounded_grid_window=bound)
+            self.assertFalse(checked['saw_full'])
+            self.assertAlmostEqual(checked['bought'], refill, places=5)
+            self.assertAlmostEqual(checked['sold'], 1.8 + refill, places=5)
+            self.assertAlmostEqual(checked['energy'], 6., places=5)
             self.assertEqual(self.c._battery_cycle_discharge_floor_kwh, 4.)
+            self.assertEqual(self.c._battery_margin_state['credit'], -.2)
 
     def test_profitable_partial_solar_emits_charge_then_guarded_discharge(self):
         slots = self.slots(solar=1.)

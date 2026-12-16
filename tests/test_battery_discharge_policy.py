@@ -113,14 +113,38 @@ class DischargePolicyTest(unittest.TestCase):
 
     def test_profitable_tomorrow_solar_refill_releases_saved_reserve(self):
         prices = [.60]*12+[.20]*4+[.60]*8
-        solar = [0.]*12+[3.5]*4+[0.]*8
+        # Even with 25% less PV, the 1 kW household leaves the full 2.5 kW
+        # for the same 3h12 solar command, so both plans finish at 10 kWh.
+        solar = [0.]*12+[5.]*4+[0.]*8
         c, result, slots = self.build(c=self.instance(cost=.10), soc=80, prices=prices, solar=solar)
         self.assertTrue(result.planned_solar_charge_windows)
-        trace = energy_trace(self.now, slots, result.planned_battery_mode_windows,
-                             initial=8, max_charge=2.5)
+        self.assertFalse(result.planned_grid_charge_windows)
         self.assertEqual(c._battery_cycle_discharge_floor_kwh, 0.)
-        self.assertAlmostEqual(min(e for _, e, _ in trace), 2., delta=.005)
-        self.assertGreaterEqual(max(e for _, e, _ in trace), 9.995)
+        for factor in (1., .75):
+            with self.subTest(solar_factor=factor):
+                forecast = [dict(s, net_solar_kwh=factor*s['solar_kwh'] - s['demand_kwh']) for s in slots]
+                trace = energy_trace(self.now, forecast, result.planned_battery_mode_windows,
+                                     initial=8, max_charge=2.5)
+                self.assertAlmostEqual(min(e for _, e, _ in trace), 2., delta=.005)
+                self.assertGreaterEqual(max(e for _, e, _ in trace), 9.995)
+                self.assertAlmostEqual(trace[-1][1], 10., delta=.005)
+
+    def test_tomorrow_solar_refill_with_less_closing_stock_preserves_reserve(self):
+        prices = [.60]*12+[.20]*4+[.60]*8
+        solar = [0.]*12+[3.5]*4+[0.]*8
+        c, result, slots = self.build(c=self.instance(cost=.10), soc=80, prices=prices, solar=solar)
+        # The same 3h12 command would add only 5.2 kWh instead of 8 under
+        # cloud. Even extending it to the full four hours cannot restore 8.
+        cloudy_surplus = sum(max(0., .75*s['solar_kwh'] - s['demand_kwh']) for s in slots)
+        self.assertAlmostEqual(cloudy_surplus, 6.5)
+        self.assertEqual(c._battery_cycle_discharge_floor_kwh, 4.)
+        for factor in (1., .75):
+            with self.subTest(solar_factor=factor):
+                forecast = [dict(s, net_solar_kwh=factor*s['solar_kwh'] - s['demand_kwh']) for s in slots]
+                trace = energy_trace(self.now, forecast, result.planned_battery_mode_windows,
+                                     initial=8, max_charge=2.5)
+                self.assertAlmostEqual(min(e for _, e, _ in trace), 6., delta=.005)
+                self.assertAlmostEqual(trace[-1][1], 10., delta=.005)
 
     def test_upgrade_preserves_unfinished_fill_protection(self):
         c = self.instance(cost=.10)

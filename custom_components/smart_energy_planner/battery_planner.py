@@ -9,6 +9,8 @@ from __future__ import annotations
 from datetime import datetime, timedelta
 from typing import Any, cast
 
+from .battery_optimizer import MIN_BATTERY_PAUSE
+
 
 BATTERY_MODE_OFF = "accu_uit"
 BATTERY_MODE_GRID_CHARGE = "laden_van_net"
@@ -214,6 +216,10 @@ def build_charge_window_lookup(
         if trim_to_charge_amount and max_charge_kw > 0 and 0 < charge_kwh < usable_hours * max_charge_kw:
             usable_hours = charge_kwh / max_charge_kw
             parsed_end = parsed_start + timedelta(hours=usable_hours)
+        # A near-full battery can round a tiny top-up to zero duration.
+        # The simulator advances to the first slot at or beyond this end.
+        if parsed_end <= parsed_start:
+            continue
         lookup[parsed_start] = {
             "end": parsed_end,
             "usable_hours": round(usable_hours, 6),
@@ -504,7 +510,24 @@ def build_battery_mode_schedule(
     return deduped_schedule
 
 
-PRICE_CONTINUITY_BAND = 0.015  # EUR/kWh; never relax eligibility/profit checks.
+PRICE_CONTINUITY_BAND = 0.020  # EUR/kWh, inclusive across the entire eligible group.
+EARLIER_HOME_PRICE_BAND = 0.015  # EUR/kWh, strict preference for earlier consumption.
+
+
+def _short_restarts(run: list[dict[str, Any]], amounts: dict[datetime, float]) -> set[datetime]:
+    """Starts which would be suppressed by the actual off-time guard."""
+    previous_end = None
+    invalid = set()
+    for slot in run:
+        start = slot['start']
+        amount = amounts.get(start, 0.)
+        if amount <= 1e-9:
+            continue
+        if previous_end is not None and timedelta(0) < start - previous_end < MIN_BATTERY_PAUSE:
+            invalid.add(start)
+        duration = slot['end'] - start
+        previous_end = start + duration * min(1., amount / float(slot['capacity_kwh']))
+    return invalid
 
 
 def bundle_slot_allocations(
@@ -515,7 +538,7 @@ def bundle_slot_allocations(
     Callers supply only executable, economically eligible candidates, with
     ``price`` and ``capacity_kwh`` at the command's actual power. Missing or
     zero-capacity slots are hard boundaries, never invented availability.
-    First compact chronological runs with a TOTAL spread below 1.5 cents; then move
+    First compact chronological runs with a TOTAL spread of at most 2 cents; then move
     later energy into strictly sub-15-minute internal idle gaps. A gap is only
     closed when the following block funds all of it. No leading/trailing idle
     time is activated and no energy is added. Callers must recheck cycle-level
@@ -537,7 +560,7 @@ def bundle_slot_allocations(
             price = float(candidate['price'])
             if (not bands or max(price, *(float(s['price']) for s in bands[-1]))
                     - min(price, *(float(s['price']) for s in bands[-1]))
-                    >= PRICE_CONTINUITY_BAND - 1e-9):
+                    > PRICE_CONTINUITY_BAND + 1e-9):
                 bands.append([])
             bands[-1].append(candidate)
         for band in bands:
@@ -588,6 +611,12 @@ def bundle_slot_allocations(
                 take = min(transfer, result.get(s['start'], 0.))
                 result[s['start']] -= take
                 transfer -= take
+
+        # Pulling one band forward can split a continuous command at the
+        # next band. Never budget energy that the restart guard would drop.
+        if len(bands) > 1 and _short_restarts(run, result) - _short_restarts(run, allocations):
+            for slot in run:
+                result[slot['start']] = allocations.get(slot['start'], 0.)
     return {start: amount for start, amount in result.items() if amount > 1e-9}
 
 
@@ -600,7 +629,7 @@ def order_discharge_price_bands(slots: list[dict[str, Any]]) -> list[dict[str, A
     remaining = sorted(slots, key=lambda item: -float(item["price"]))
     ordered = []
     while remaining:
-        floor = float(remaining[0]["price"]) - PRICE_CONTINUITY_BAND
+        floor = float(remaining[0]["price"]) - EARLIER_HOME_PRICE_BAND
         boundary = next((i for i, item in enumerate(remaining[1:], start=1)
                          if float(item["price"]) <= floor + 1e-9), len(remaining))
         ordered.extend(sorted(remaining[:boundary], key=lambda item: item["start"]))
@@ -641,32 +670,37 @@ def plan_segment_discharge_kwh(
     available_energy_kwh: float,
     max_discharge_kw: float,
     commitment: tuple[datetime, datetime] | None = None,
+    limit_command_duration: bool = False,
 ) -> dict[datetime, float]:
-    """Plan discharge across deficit slots, prioritizing expensive slots."""
+    """Allocate forecast demand in price order.
+
+    For released stock, reserve the maximum possible draw for each command
+    before considering cheaper slots. Return only the expected home use.
+    """
 
     if available_energy_kwh <= 0 or max_discharge_kw <= 0 or not slots:
         return {}
 
-    deficit_slots = [
-        {
+    deficit_slots = []
+    total_draw_kwh = 0.0
+    for slot in slots:
+        max_draw = max_discharge_kw * float(slot["hours"])
+        demand = min(max_draw, -float(slot["net_solar_kwh"]))
+        if demand <= 0:
+            continue
+        draw = max_draw if limit_command_duration else demand
+        total_draw_kwh += draw
+        deficit_slots.append({
             "start": slot["start"],
             "price": float(slot["import_price"]),
-            "required_kwh": min(
-                max_discharge_kw * float(slot["hours"]),
-                -float(slot["net_solar_kwh"]),
-            ),
-        }
-        for slot in slots
-        if float(slot["net_solar_kwh"]) < 0
-        and min(max_discharge_kw * float(slot["hours"]), -float(slot["net_solar_kwh"])) > 0
-    ]
+            "required_kwh": demand,
+            "draw_kwh": draw,
+        })
 
-    if not deficit_slots:
-        return {}
-
-    total_required_kwh = sum(float(slot["required_kwh"]) for slot in deficit_slots)
-    if commitment is None and available_energy_kwh >= total_required_kwh:
-        return {cast(datetime, slot["start"]): round(float(slot["required_kwh"]), 6) for slot in deficit_slots}
+    # Keep the same precision as the joint home/export allocation. Rounding
+    # individual slots changes the bundled energy and the final command end.
+    if commitment is None and available_energy_kwh >= total_draw_kwh:
+        return {cast(datetime, slot["start"]): float(slot["required_kwh"]) for slot in deficit_slots}
 
     remaining_energy_kwh = available_energy_kwh
     planned_discharge: dict[datetime, float] = {}
@@ -677,11 +711,12 @@ def plan_segment_discharge_kwh(
     for slot in priority + order_discharge_price_bands(remaining):
         if remaining_energy_kwh <= 0:
             break
-        assigned_kwh = min(float(slot["required_kwh"]), remaining_energy_kwh)
-        if assigned_kwh <= 0:
-            continue
-        planned_discharge[cast(datetime, slot["start"])] = round(assigned_kwh, 6)
-        remaining_energy_kwh -= assigned_kwh
+        demand = float(slot["required_kwh"])
+        full_draw = float(slot["draw_kwh"])
+        debit = min(full_draw, remaining_energy_kwh)
+        assigned_kwh = demand * (debit / full_draw) if limit_command_duration else debit
+        planned_discharge[cast(datetime, slot["start"])] = assigned_kwh
+        remaining_energy_kwh -= debit
     return planned_discharge
 
 

@@ -17,7 +17,7 @@ _PARTIAL_OVERNIGHT_UNUSED_LIMIT_KWH = .5
 _SWITCH_COST = .01
 _NORMAL_BUDGET = (12, .25)  # candidates, seconds per search
 _MANUAL_BUDGET = (24, .50)
-MIN_BATTERY_BLOCK = timedelta(minutes=30)
+
 MIN_BATTERY_PAUSE = timedelta(minutes=30)
 
 
@@ -81,7 +81,7 @@ def _battery_blocks(windows):
         yield block
 
 
-def battery_timing_context(previous, now, wait_until=None, *, actions=None):
+def battery_timing_context(previous, now, wait_until=None):
     """Recover the active block at the boundary, or a real idle cooldown."""
     now = instant(now)
     wait_until = instant(wait_until) if wait_until else now
@@ -93,21 +93,14 @@ def battery_timing_context(previous, now, wait_until=None, *, actions=None):
         if end >= now:
             if wait_until > now:
                 return None, wait_until
-            # Solar and grid share a physical block, but only a live grid
-            # command can justify completing a short grid fill.
-            grid_active = any(w['mode'] == GRID and instant(w['start']) <= now < instant(w['end'])
-                              for w in block)
-            if grid_active and actions is not None:
-                grid_active = any(a['mode'] == GRID and a.get('grid_kw', 0.) > 0.
-                                  and instant(a['start']) <= now < instant(a['end']) for a in actions)
-            return (battery_direction(block[0]['mode']), start, end, grid_active), wait_until
+            return (battery_direction(block[0]['mode']), start, end), wait_until
         last_end = end
     if last_end is not None:
         wait_until = max(wait_until, last_end + MIN_BATTERY_PAUSE)
     return None, wait_until
 
 
-def enforce_battery_block_timing(windows, *, now, context, completing_grid_fill=False):
+def enforce_battery_block_timing(windows, *, now, context):
     """Only remove command time; the optimizer replays the retained commands."""
     running, available_at = context
     current = instant(now)
@@ -115,26 +108,12 @@ def enforce_battery_block_timing(windows, *, now, context, completing_grid_fill=
     kept = []
     for block in _battery_blocks(windows):
         start, end = max(current, instant(block[0]['start'])), instant(block[-1]['end'])
-        continuing = (running is not None and start == current
-                      and running[0] == battery_direction(block[0]['mode']))
-        finishing_grid = (continuing and completing_grid_fill and block[0]['mode'] == GRID
-                          and running[3])
-        elapsed = timedelta()
-        if running is not None and continuing:
-            # A validated continuation may need more time than the old SOC
-            # forecast allowed. Other short tails retain the original cap.
-            if (running[2] > current and end - start < MIN_BATTERY_BLOCK
-                    and not finishing_grid):
-                end = min(end, running[2])
-            elapsed = current - running[1]
-        else:
-            # A direction change can touch the preceding block. Once a real
-            # idle gap opens, enforce its minimum duration before restarting.
-            if last_active_end is not None and start > last_active_end:
-                start = max(start, last_active_end + MIN_BATTERY_PAUSE)
-            start = max(start, available_at)
-        # A replan can retain the active order but lose its original start.
-        if end <= start or (not finishing_grid and end - start + elapsed < MIN_BATTERY_BLOCK):
+        # Only an actual idle interval starts a pause. A direct change of
+        # direction or source is not a stop, regardless of command duration.
+        if last_active_end is not None and start > last_active_end:
+            start = max(start, last_active_end + MIN_BATTERY_PAUSE)
+        start = max(start, available_at)
+        if end <= start:
             continue
         for window in block:
             begin = max(start, instant(window['start']))
@@ -142,7 +121,6 @@ def enforce_battery_block_timing(windows, *, now, context, completing_grid_fill=
             if begin < finish:
                 kept.append(_battery_slice(window, begin, finish, now.tzinfo))
         last_active_end = end
-        running = None
 
     # Return explicit idle intervals so the scheduler cannot hold a preceding
     # command across a skipped block or until the next tariff boundary.
@@ -363,7 +341,7 @@ def dynamic_reserve_windows(slots, baseline, *, import_tariffs, now, initial, re
             return baseline
         continuation = command(tick, end, min(price for _, price in overlapping), HOME)
 
-    groups = []
+    choices = []
     for slot, price in known:
         start, end = max(tick, instant(slot['start'])), instant(slot['end'])
         if limit is not None:
@@ -372,20 +350,9 @@ def dynamic_reserve_windows(slots, baseline, *, import_tariffs, now, initial, re
                 or slot['net_solar_kwh'] >= 0
                 or any(start < instant(w['end']) and end > instant(w['start']) for w in active)):
             continue
-        if not groups or groups[-1][-1][1] != start:
-            groups.append([])
-        groups[-1].append((start, end, price))
-
-    # Consider contiguous 30-minute blocks first, ranked by their least
-    # expensive quarter. Recheck timing and worst-case physical energy on
-    # every addition; household load can exceed the demand forecast.
-    choices = []
-    for group in groups:
-        for offset, (start, _, _) in enumerate(group):
-            end = start + MIN_BATTERY_BLOCK
-            if end <= group[-1][1]:
-                prices = [price for begin, _, price in group[offset:] if begin < end]
-                choices.append((min(prices), sum(prices) / len(prices), start, end))
+        # Rank eligible slots, not fixed-duration blocks. Replay each addition
+        # against timing and worst-case physical demand.
+        choices.append((price, start, end))
     if not choices and continuation is None:
         return baseline
     picked = [continuation, *active] if continuation is not None else list(active)
@@ -397,7 +364,19 @@ def dynamic_reserve_windows(slots, baseline, *, import_tariffs, now, initial, re
         if [w for w in enforce_battery_block_timing(picked, now=now, context=timing)
                 if w['mode'] != IDLE] != picked:
             return baseline
-    for _, price, start, end in sorted(choices if not running else [], key=lambda x: (-x[0], -x[1], x[2])):
+    for price, start, end in sorted(choices if not running else [], key=lambda x: (-x[0], x[1])):
+        remaining = initial / max_discharge - sum(duration(w) for w in picked)
+        if remaining <= 0:
+            break
+        # Clip unavailable time before spending the remaining energy budget.
+        previous_end = max((instant(w['end']) for w in picked
+                            if instant(w['end']) <= start), default=None)
+        if previous_end is not None and start > previous_end:
+            start = max(start, previous_end + MIN_BATTERY_PAUSE)
+        start = max(start, instant(timing[1]))
+        end = min(end, start + timedelta(hours=remaining))
+        if end <= start:
+            continue
         if any(start < instant(w['end']) and end > instant(w['start']) for w in picked):
             continue
         trial = sorted([*picked, command(start, end, price, HOME)], key=lambda w: instant(w['start']))
@@ -413,6 +392,11 @@ def dynamic_reserve_windows(slots, baseline, *, import_tariffs, now, initial, re
         start = instant(window['start'])
         if cursor < start:
             windows.append(command(cursor, start, window.get('price', 0.), IDLE))
+        elif window.get('dynamic_reserve') and windows and windows[-1].get('dynamic_reserve'):
+            # Publish adjacent eligible quarters as one physical command, as on restart.
+            previous_peak = windows.pop()
+            window = command(instant(previous_peak['start']), instant(window['end']),
+                             min(previous_peak['price'], window['price']), HOME)
         windows.append(window)
         cursor = instant(window['end'])
     # The scheduler consumes transitions, not durations. Always publish the
@@ -560,36 +544,40 @@ def reserve_followup_windows(slots, baseline, peak, *, now, night, initial, rese
     elif need > EPSILON and tick < night_end:
         earliest = max(night_start, tick, timing[1])
         if prefix:
-            earliest = max(earliest, instant(prefix[-1]['end']) + MIN_BATTERY_PAUSE)
+            earliest = max(earliest, instant(prefix[-1]['end']))
         continuing = (not peak and timing[0] and timing[0][0] == 'charge'
                       and instant(prior_grid['start']) <= tick < instant(prior_grid['end']))
         if continuing:
             earliest = tick
         charge_time = timedelta(hours=need/max_charge)
-        elapsed = tick - timing[0][1] if continuing else timedelta()
-        rows = band(earliest, night_end)
-        if charge_time + elapsed >= MIN_BATTERY_BLOCK:
-            for i, (start, _, _) in enumerate(rows):
-                if continuing and start != tick:
-                    break  # Never interrupt an active fill to hunt for a better rate.
-                end = start + charge_time
-                if end > night_end:
+        # Keep the immediate switch and price a restart exactly when the
+        # pause expires, even when that falls inside a tariff interval.
+        resume = instant(prefix[-1]['end']) + MIN_BATTERY_PAUSE if prefix else earliest
+        if not continuing and earliest < resume < night_end:
+            rows = band(earliest, resume) + band(resume, night_end)
+        else:
+            rows = band(earliest, night_end)
+        for i, (start, _, _) in enumerate(rows):
+            if continuing and start != tick:
+                break  # Never interrupt an active fill to hunt for a better rate.
+            end = start + charge_time
+            if end > night_end:
+                break
+            cursor, cost, rate = start, 0., float('-inf')
+            for begin, until, row in rows[i:]:
+                if begin != cursor:
                     break
-                cursor, cost, rate = start, 0., float('-inf')
-                for begin, until, row in rows[i:]:
-                    if begin != cursor:
-                        break
-                    cursor = min(end, until)
-                    tariff = row['import_price']
-                    cost += (cursor-begin).total_seconds()/3600 * max_charge * tariff
-                    rate = max(rate, tariff)
-                    if cursor == end:
-                        grid = command(start, end, GRID, cost/need)
-                        # The outlet must pay for existing stock as well as
-                        # the most expensive remaining purchase quarter.
-                        basis = max(rate, historical_basis) if historical_basis is not None else rate
-                        fills.append((grid, end, cost, basis, capacity))
-                        break
+                cursor = min(end, until)
+                tariff = row['import_price']
+                cost += (cursor-begin).total_seconds()/3600 * max_charge * tariff
+                rate = max(rate, tariff)
+                if cursor == end:
+                    grid = command(start, end, GRID, cost/need)
+                    # The outlet must pay for existing stock as well as
+                    # the most expensive remaining purchase quarter.
+                    basis = max(rate, historical_basis) if historical_basis is not None else rate
+                    fills.append((grid, end, cost, basis, capacity))
+                    break
 
     rows = band(max(tick, midnight), followup_end)
     best = None
@@ -597,7 +585,7 @@ def reserve_followup_windows(slots, baseline, peak, *, now, night, initial, rese
     for grid, fill_end, cost, rate, stock in fills:
         if peak and stock < capacity-EPSILON:
             continue
-        start_from = fill_end + MIN_BATTERY_PAUSE if grid else tick
+        start_from = fill_end if grid else tick
         stop_at = followup_end
         if not peak and grid is None:
             start_from = max(start_from, instant(prior_home['start']))
@@ -606,6 +594,12 @@ def reserve_followup_windows(slots, baseline, peak, *, now, night, initial, rese
             if row_end <= start_from:
                 continue
             start = max(start, start_from)
+            # Direct switching is valid. After actual idle time, price only
+            # the executable remainder of the quarter where the pause ends.
+            if grid and start > fill_end:
+                start = max(start, fill_end + MIN_BATTERY_PAUSE)
+                if start >= row_end:
+                    continue
             remaining = max(0., stock-reserve)
             cursor, avoided, lowest_tariff = start, 0., float('inf')
             for begin, end, row in rows[i:]:
@@ -633,8 +627,7 @@ def reserve_followup_windows(slots, baseline, peak, *, now, night, initial, rese
             suffix = [*([grid] if grid else []), home]
             commands = [*prefix, *suffix]
             candidate = with_idle(commands)
-            checked = enforce_battery_block_timing(candidate, now=now, context=timing,
-                                                  completing_grid_fill=grid is not None)
+            checked = enforce_battery_block_timing(candidate, now=now, context=timing)
             if [w for w in checked if w['mode'] != IDLE] != commands:
                 continue
             # Score the refill as a separate leg so it cannot borrow the peak's
@@ -729,7 +722,9 @@ def evaluate_battery_plan(slots, windows, *, now, initial, capacity, max_charge,
     historical_reserve = acquired_pv['reserve'] if acquired_pv else 0.
     grid_basis = acquired_pv.get('grid_basis') if acquired_pv else None
     pv_left = historical_quantity
-    blend_pv = partial_solar and (nominal or pv_left > 0.)
+    # Clouds can remove cheap surplus first. Price the PV actually delivered
+    # in every replay; only nominal must prove the source and full turnover.
+    blend_pv = partial_solar
     if blend_pv and pv_left:
         old_free = max(0., old_free - pv_left)
         pv_stock = pv_left
@@ -885,7 +880,7 @@ def evaluate_battery_plan(slots, windows, *, now, initial, capacity, max_charge,
                     return reject('reserve_requires_full_solar_from_minimum')
                 home_kw = min(max_discharge, max(0., -net))
                 export_floor = slot.get('export_price_floor', tariff_out)
-                if mode == EXPORT and (require_known_export or fixed_history is not None or pv_left) and (
+                if mode == EXPORT and (bounded_grid_fill or require_known_export or fixed_history is not None or pv_left) and (
                         export_floor is None or not isfinite(export_floor) or export_floor <= 0):
                     return reject('missing_or_nonpositive_export_tariff')
                 released_home = (not standby and mode == HOME and tariff_in > 0 and home_kw > 0
@@ -935,13 +930,16 @@ def evaluate_battery_plan(slots, windows, *, now, initial, capacity, max_charge,
                 energy = (max_discharge if mode == EXPORT else home_kw) * hours
                 available = max(0., stock - protected_floor)
                 budget = max(0., available - standby_energy)
+                # The nominal replay must cover the whole command. Under cloud
+                # the same command can hit the reserve earlier; only delivery
+                # above that floor earns revenue or consumes a purchased lot.
                 if nominal and energy > budget + EPSILON:
                     # Report the exact point of exhaustion, not a rounded slot end.
                     # The original command still fails; a shorter one needs a full replay.
                     if mode == HOME and on_home_limit is not None:
                         on_home_limit(begin + timedelta(hours=budget / home_kw))
                     return reject('discharge_reserve')
-                energy = min(available, energy)
+                energy = min(budget, energy)
                 if energy > 1e-9 and grid_fill and bounded_grid_fill:
                     grid_fill = False
                 if grid_fill and (energy > 1e-9 or fixed_history is not None):
@@ -983,7 +981,9 @@ def evaluate_battery_plan(slots, windows, *, now, initial, capacity, max_charge,
                                         if quantity > 1e-9 and batch is not None), default=None)
                     if export_basis is not None and energy - home > 1e-9:
                         required = export_basis + minimum_profit
-                        if tariff_out + 1e-9 < required or (home > 1e-9 and tariff_in + 1e-9 < required):
+                        if (tariff_out + 1e-9 < required
+                                or (bounded_grid_fill and export_floor + 1e-9 < required)
+                                or (home > 1e-9 and tariff_in + 1e-9 < required)):
                             return reject('grid_minimum_profit')
                     remaining = energy
                     while inventory and remaining > 1e-9:
@@ -1108,9 +1108,10 @@ def optimize_battery_plan(*, candidates, simulate, settings, clock=monotonic,
             rejection_reasons.add(reason)
 
     reserve_outlook = None
+    reserve_commands = None
 
     def assess(candidate, windows, *, validated_outlook=None, solar_readmitted=False):
-        nonlocal reserve_outlook
+        nonlocal reserve_outlook, reserve_commands
         if windows is None:
             mark('source_admission')
             return None
@@ -1135,6 +1136,14 @@ def optimize_battery_plan(*, candidates, simulate, settings, clock=monotonic,
         profit_outlook = policy.pop('profit_outlook', windows)
         if validated_outlook is not None:
             profit_outlook = validated_outlook
+        if bounded:
+            # This exception authorizes one continuous purchase, not a series
+            # of incomplete cycles hidden behind a profitable final sale.
+            grid = [w for w in profit_outlook if w['mode'] == GRID]
+            if any(datetime.fromisoformat(a['end']) != datetime.fromisoformat(b['start'])
+                   for a, b in zip(grid, grid[1:])):
+                mark('grid_unproven_profit')
+                return None
         check_reversal = policy.pop('check_solar_reversal', False)
         require_solar_completion = policy.pop('require_solar_completion', False)
         if published_checks is not None and resize_published_home is not None:
@@ -1254,12 +1263,34 @@ def optimize_battery_plan(*, candidates, simulate, settings, clock=monotonic,
                     mark('partial_grid_no_equivalent_savings')
                     return None
                 objective = .5 * (normal.cost + cloudy.cost) + normal.switches * _SWITCH_COST
+                waiting = .5 * sum(w.cost for w in reserve_outlook) + reserve_outlook[0].switches * _SWITCH_COST
                 if normal.refill_cost is not None:
                     objective += .5 * (normal.refill_cost + cloudy.refill_cost)
-                    waiting = .5 * sum(w.cost for w in reserve_outlook) + reserve_outlook[0].switches * _SWITCH_COST
                     if objective >= waiting - .01 - 1e-9:
                         mark('partial_grid_no_equivalent_savings')
                         return None
+                elif partial:
+                    # Turnover must also cover the extra switches versus holding.
+                    # Only reserve restoration is exempt; rank on the actual bill.
+                    reserve_cost = .5 * (normal.reserve_grid_cost + cloudy.reserve_grid_cost)
+                    if objective - reserve_cost >= waiting - 1e-9:
+                        mark('partial_grid_no_equivalent_savings')
+                        return None
+                    # A sale only in the outlook must not displace cheaper
+                    # executable discharge before the purchase. Compare the
+                    # same interval, excluding the cost of the new stock.
+                    if (first_active in (HOME, EXPORT) and grid
+                            and executable_nominal.spent_grid_kwh <= EPSILON
+                            and executable_nominal.unspent_grid_kwh > unused_limit):
+                        start = datetime.fromisoformat(grid[0]['start'])
+                        before = executable_windows(windows, start)
+                        hold = executable_windows(reserve_commands, start)
+                        if before != hold:
+                            draw = evaluate_battery_plan(windows=before, **policy)
+                            wait = evaluate_battery_plan(windows=hold, **policy)
+                            if draw is not None and wait is not None and draw.cost > wait.cost + 1e-9:
+                                mark('partial_grid_no_equivalent_savings')
+                                return None
                 execution_cloud = evaluate_battery_plan(windows=windows, solar_factor=.75,
                     solar_factors=cloudy_solar_factors, **policy) if partial or published_key else cloudy
                 if published_key and execution_cloud is None:
@@ -1275,6 +1306,7 @@ def optimize_battery_plan(*, candidates, simulate, settings, clock=monotonic,
             cloud = evaluate_battery_plan(windows=profit_outlook, solar_factor=.75,
                                           solar_factors=cloudy_solar_factors, **policy)
             reserve_outlook = (clear, cloud) if clear is not None and cloud is not None else None
+            reserve_commands = windows
         objective = .5 * (normal.cost + cloudy.cost) + normal.switches * _SWITCH_COST
         return normal, objective, cloudy, (normal, cloudy)
 

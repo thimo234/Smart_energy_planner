@@ -49,10 +49,21 @@ class MorningValueTest(unittest.TestCase):
                 self.assertGreaterEqual(start, now)
                 self.assertLess(end, now+timedelta(days=2))
                 self.assertFalse(any(w['mode']=='ontladen_naar_net' for w in windows))
-                # This deliberately profitable full NEW refill upgrades the
-                # cycle to its normal 20% bound before charging begins.
+                # A promised grid fill cannot unlock measured stock below
+                # reserve. Only the next, estimated cycle can use the full
+                # range after reaching 100% in the published commands.
+                from partial_solar_assertions import assert_executable_plan
+                published = result.planned_battery_mode_windows
+                checked = assert_executable_plan(self, slots, published, initial=3.6,
+                    reserve=6., max_charge=2.5, margin=.1)
+                self.assertTrue(checked['saw_full'])
+                self.assertAlmostEqual(checked['bought'], 6.4)
+                self.assertAlmostEqual(checked['sold'], 4.)
+                self.assertAlmostEqual(checked['energy'], 6.)
+                current = energy_trace(now, slots, published, initial=3.6, max_charge=2.5)
+                self.assertAlmostEqual(min(e for _, e, _ in current), 3.6, delta=.005)
                 trace=energy_trace(now,slots,windows,initial=3.6,max_charge=2.5)
-                self.assertAlmostEqual(min(e for _,e,_ in trace),2.,delta=.005)
+                self.assertAlmostEqual(min(e for _,e,_ in trace), 3.6 if solar == 'actual' else 2., delta=.005)
                 self.assertLessEqual(max(e for _,e,_ in trace),10.005)
                 self.assertGreater(max(e for _,e,_ in trace),6.)
                 self.assertGreaterEqual(trace[-1][1],6.-.005)  # Unfinished refill retains energy.
@@ -66,13 +77,38 @@ class MorningValueTest(unittest.TestCase):
                 self.assertGreaterEqual(ledger['margin'], .1, ledger)
 
     def test_captured_weighted_only_refill_is_rejected_without_spending_morning_stock(self):
+        from partial_solar_assertions import assert_executable_plan
+
         for solar, final in (('actual', 6.), ('zero', 3.6), ('tiny', 3.664)):
             with self.subTest(solar=solar):
-                now, slots, result = self.replay(solar=solar)
+                # The full refill only passes a weighted average. A shorter
+                # purchase covers the reserve deficit and 0.757 kWh of demand
+                # that clears the margin even against the most expensive lot.
+                c = coordinator()
+                c._charge_session_started = False
+                c._discharge_session_started = True
+                now, slots, result = self.replay(solar=solar, instance=c)
+                start = now.replace(hour=13, minute=30)
+                end = start + timedelta(hours=3.157 / 2.5)
+                self.assertEqual(c._bounded_grid_window, (start, end))
+                self.assertEqual(len(result.planned_grid_charge_windows), 1)
+                windows = result.planned_battery_mode_windows
+                checked = assert_executable_plan(self, slots, windows, initial=3.6,
+                    reserve=6., max_charge=2.5, margin=.1, bounded_grid_window=(start, end))
+                self.assertFalse(checked['saw_full'])
+                self.assertAlmostEqual(checked['bought'], 3.157)
+                self.assertAlmostEqual(checked['sold'], .757)
+                self.assertAlmostEqual(checked['energy'], 6.)
+                self.assertFalse(any(w['mode'].startswith('ontladen')
+                    and datetime.fromisoformat(w['start']) < end for w in windows))
+
+                # Isolate the original full-refill alternative: removing just
+                # the bounded offers must not admit a weighted-only purchase.
+                with patch.object(type(c), '_partial_overnight_grid_refills', return_value=[]):
+                    now, slots, result = self.replay(solar=solar)
                 windows = result.planned_battery_mode_windows + result.estimated_battery_mode_windows
                 self.assertFalse(result.planned_grid_charge_windows)
                 self.assertFalse(any(w['mode'] == 'laden_van_net' for w in windows))
-                from partial_solar_assertions import assert_executable_plan
                 checked = assert_executable_plan(self, slots, windows, initial=3.6,
                     reserve=6., max_charge=2.5, margin=.1, allow_estimated=True)
                 if solar == 'actual':

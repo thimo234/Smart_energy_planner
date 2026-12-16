@@ -102,7 +102,9 @@ class HorizonTests(unittest.TestCase):
                 _, _, result = scenario(prices, self.demand, [[3.1, cost]], unknown, 37)
                 actions = [(w['mode'], w['start'][11:16]) for w in result.planned_battery_mode_windows
                            if w['mode'] != 'accu_uit']
-                self.assertEqual(actions, [('ontladen', '09:00')])
+                start = '21:37' if prices[0] == .15 else '02:00'
+                self.assertEqual(actions, [('laden_van_net', start), ('ontladen', '09:00')])
+                self.assertAlmostEqual(result.planned_grid_charge_windows[0]['charge_kwh'], .9, delta=.005)
 
     @staticmethod
     def horizon(evening=.50, shift=0):

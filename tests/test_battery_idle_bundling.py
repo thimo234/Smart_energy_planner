@@ -3,6 +3,7 @@ from datetime import datetime, timedelta
 import unittest
 
 from test_battery_energy_accounting import coordinator, energy_trace, replay_full_plan
+from custom_components.smart_energy_planner.battery_optimizer import evaluate_battery_plan
 from custom_components.smart_energy_planner.battery_planner import plan_segment_discharge_kwh
 
 
@@ -48,18 +49,38 @@ class IdleBundlingTest(unittest.TestCase):
                                           max_discharge_kw=1)
         self.assertEqual(list(plan), [slots[2]['start']])
 
-    def test_real_snapshot_below_reserve_rejects_unfunded_refill(self):
+    def test_real_snapshot_below_reserve_funds_only_reserve_and_profitable_refill(self):
         c = coordinator()
         c._charge_session_started = False
         c._discharge_session_started = True
         now = datetime.fromisoformat('2026-10-01T08:34:19.167332+02:00')
         energy = peak = 3.9
         saw_grid = False
-        for _ in range(96):
+        for step in range(96):
             _, slots, result = replay_full_plan('2026_10_01_restart', now.isoformat(),
                 soc=energy*10, instance=c, reserve=60, max_charge=2.5,
                 tax_deduction=.11, isolated_cycles=True)
-            self.assertEqual(result.planned_grid_charge_windows, [])
+            if not step:
+                self.assertEqual(len(result.planned_grid_charge_windows), 1)
+                for slot in slots:
+                    slot['export_price'] = slot['export_price_floor'] = round(slot['import_price'] - .11, 3)
+                settings = dict(slots=slots, now=now, initial=energy-2., capacity=8., max_charge=2.5,
+                                max_discharge=3., allow_export=True, fallback_reserve=4.,
+                                discharge_floor=4., bounded_grid_fill=True, minimum_profit=.08)
+                for factor in (1., .75):
+                    with self.subTest(solar_factor=factor):
+                        score = evaluate_battery_plan(windows=result.planned_battery_mode_windows,
+                                                      solar_factor=factor, **settings)
+                        wait = evaluate_battery_plan(windows=[], solar_factor=factor, **settings)
+                        assert score is not None and wait is not None
+                        self.assertGreater(score.spent_grid_kwh, 0.)
+                        self.assertLessEqual(score.unspent_grid_kwh, .5 + 1e-9)
+                        self.assertGreaterEqual(score.end, max(4., wait.end) - .005)
+                        # Only the first 2.1 kWh restore reserve. The unused
+                        # trade purchase remains part of the actual bill.
+                        self.assertAlmostEqual(score.reserve_grid_cost, .675925)
+                        self.assertGreater(score.cost, wait.cost)
+                        self.assertLess(score.cost - score.reserve_grid_cost + .01 * score.switches, wait.cost)
             until = now + timedelta(minutes=5)
             commands = [{**w, 'end': min(datetime.fromisoformat(w['end']), until).isoformat()}
                         for w in result.planned_battery_mode_windows
@@ -72,8 +93,6 @@ class IdleBundlingTest(unittest.TestCase):
             peak = max(peak, *(e for _, e, _ in trace))
             energy = trace[-1][1]
             now = until
-        # With the observed discharge phase, no strict-profit full refill is
-        # executable. Retaining stock at cost cannot authorize a new purchase.
-        self.assertFalse(saw_grid)
-        self.assertAlmostEqual(peak, 3.9, delta=.005)
-        self.assertAlmostEqual(energy, 3.9, delta=.005)
+        self.assertTrue(saw_grid)
+        self.assertGreater(peak, 6.)
+        self.assertGreaterEqual(energy, 6. - .005)

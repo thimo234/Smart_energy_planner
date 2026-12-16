@@ -5,6 +5,8 @@ from unittest.mock import patch
 import unittest
 
 from test_battery_energy_accounting import coordinator, energy_trace, replay_full_plan
+from test_battery_partial_cycle_economics import imported_margin
+from partial_solar_assertions import assert_executable_plan
 
 
 class FullProfitReserveTest(unittest.TestCase):
@@ -60,17 +62,25 @@ class FullProfitReserveTest(unittest.TestCase):
         now = datetime.fromisoformat('2026-10-08T19:30:10.369777+02:00')
         for profit in (.08, .10):
             _, slots, result = self.replay(now, 90, profit=profit)
-            self.assertFalse(result.planned_grid_charge_windows)
             self.assertTrue(result.battery_no_charge_reserve_active)
             self.assertAlmostEqual(result.battery_reserved_energy_kwh, 4.)
             windows = result.planned_battery_mode_windows + result.estimated_battery_mode_windows
-            from test_battery_partial_cycle_economics import imported_margin
-            ledger = imported_margin(slots, windows, initial_usable=7., reserve_usable=4.)
-            # Neither threshold authorizes a complete profitable refill;
-            # retaining an unsold partial purchase is not new-grid admission.
-            self.assertEqual(ledger['imported'], 0.)
-            self.assertEqual(ledger['sold'], 0.)
-            self.assertFalse(any(w['mode'] == 'laden_van_net' for w in windows))
+            ledger = imported_margin(slots, windows, initial_usable=7., reserve_usable=4., charge_kw=2.5)
+            if profit == .08:
+                grid, = result.planned_grid_charge_windows
+                self.assertGreater(grid['charge_kwh'], 0.)
+                self.assertLess(grid['charge_kwh'], 4.)
+                self.assertAlmostEqual(ledger['imported'], grid['charge_kwh'], delta=.001)
+                # HOME leaves only the 3.5 Wh needed at 75% PV.
+                self.assertAlmostEqual(ledger['imported'] - ledger['sold'], .0035, delta=.0001)
+                self.assertGreaterEqual(ledger['margin'], profit-1e-9)
+                self.assertEqual(result.planned_battery_mode_windows[-1]['end'], grid['end'])
+                self.assertTrue(any(w['mode'] == 'ontladen' for w in result.estimated_battery_mode_windows))
+            else:
+                self.assertFalse(result.planned_grid_charge_windows)
+                self.assertEqual(ledger['imported'], 0.)
+                self.assertEqual(ledger['sold'], 0.)
+                self.assertFalse(any(w['mode'] == 'laden_van_net' for w in windows))
             trace = energy_trace(now, slots, windows, initial=9., max_charge=2.5)
             self.assertGreaterEqual(min(e for _, e, _ in trace), 6-.005)
             self.assertAlmostEqual(trace[-1][1], 6., delta=.005)
@@ -106,9 +116,32 @@ class FullProfitReserveTest(unittest.TestCase):
             now = until
         self.assertAlmostEqual(energy, 6., delta=.005)
         for soc, reserve in ((59, 60), (60, 60), (75, 75)):
-            _, _, result = self.replay(now, soc, c, reserve=reserve)
+            _, slots, result = self.replay(now, soc, c, reserve=reserve)
             self.assertEqual(result.battery_strategy, 'accu_uit')
-            self.assertFalse(result.planned_grid_charge_windows)
+            self.assertTrue(result.battery_no_charge_reserve_active)
+            self.assertAlmostEqual(result.battery_reserved_energy_kwh, soc/10-2.)
+            self.assertAlmostEqual(c._battery_cycle_discharge_floor_kwh, reserve/10-2.)
+
+            # No discharge now. Tomorrow's bounded purchase must pay for
+            # itself apart from the actual shortfall below the reserve.
+            self.assertEqual(len(result.planned_grid_charge_windows), 1)
+            grid = result.planned_grid_charge_windows[0]
+            start, end = (datetime.fromisoformat(grid[k]) for k in ('start', 'end'))
+            self.assertGreater(start.date(), now.date())
+            self.assertEqual(c._bounded_grid_window, (start, end))
+            windows = result.planned_battery_mode_windows
+            self.assertEqual([w['mode'] for w in windows if w['mode'] != 'accu_uit'],
+                             ['laden_van_net', 'ontladen'])
+            checked = assert_executable_plan(self, slots, windows, initial=soc/10,
+                reserve=reserve/10, max_charge=2.5, margin=.10, bounded_grid_window=(start, end))
+            self.assertFalse(checked['saw_full'])
+            self.assertAlmostEqual(checked['energy'], reserve/10, delta=.005)
+            ledger = imported_margin(slots, windows, initial_usable=soc/10-2.,
+                                     reserve_usable=reserve/10-2.)
+            self.assertAlmostEqual(ledger['imported'], grid['charge_kwh'], delta=1e-6)
+            self.assertGreater(ledger['sold'], 0.)
+            self.assertAlmostEqual(ledger['imported'] - ledger['sold'], (reserve-soc)/10)
+            self.assertGreaterEqual(ledger['margin'], .10)
 
     def test_estimated_sale_prices_support_only_a_fully_profitable_known_purchase(self):
         now = datetime(2026, 10, 8, 12)
@@ -144,7 +177,6 @@ class FullProfitReserveTest(unittest.TestCase):
             self.assertAlmostEqual(max(extrema), 4. if allowed else 2., delta=.005)
             self.assertAlmostEqual(final, 2., delta=.005)
             if allowed:
-                from test_battery_partial_cycle_economics import imported_margin
                 ledger = imported_margin(slots, windows, initial_usable=0., reserve_usable=0.)
                 self.assertAlmostEqual(ledger['sold'], 2., delta=.005)
                 self.assertGreaterEqual(ledger['margin'], .10)

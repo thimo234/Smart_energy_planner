@@ -3,6 +3,7 @@
 Unknown/pre-existing and solar stock never subsidize grid-import profits.
 Only observed execution (not a future projection) is carried across replans.
 """
+from bisect import bisect_left, bisect_right
 from datetime import datetime, timedelta
 from math import isfinite
 
@@ -416,14 +417,23 @@ def charge_stock(stock, slots, start, end, mode, max_charge):
 
 def execution_actions(windows, slots, max_charge, max_discharge, *, refill_floor=None, closing_kwh=0.):
     actions = []
+    # Index the overlapping slots once per replay, retaining input order for
+    # unsorted forecasts. A full horizon scan per window starves later plans.
+    slots = list(slots)
+    begins = [s['start'] for s in slots]
+    ends = [s['end'] for s in slots]
+    ordered = begins == sorted(begins) and ends == sorted(ends)
     for window in windows:
         # Standby does not establish a sale or a completed discharge phase.
         # Reconciliation still observes any corresponding drop in SOC.
         if window.get('standby'):
             continue
-        for slot in slots:
-            start = max(datetime.fromisoformat(window['start']), slot['start'])
-            end = min(datetime.fromisoformat(window['end']), slot['end'])
+        left = datetime.fromisoformat(window['start'])
+        right = datetime.fromisoformat(window['end'])
+        overlaps = slots[bisect_right(ends, left):bisect_left(begins, right)] if ordered else slots
+        for slot in overlaps:
+            start = max(left, slot['start'])
+            end = min(right, slot['end'])
             if end <= start:
                 continue
             mode = window['mode']
