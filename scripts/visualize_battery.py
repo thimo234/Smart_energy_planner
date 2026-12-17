@@ -64,6 +64,8 @@ def plot_data(data, charge_kw, discharge_kw, label):
                 'laden_met_zonne_energie': min(charge_kw, max(0, pv-load)),
                 'ontladen': -min(discharge_kw, max(0, load-pv)),
                 'ontladen_naar_net': -discharge_kw, 'accu_uit': 0}[mode]
+        if data.get('battery_planner_engine') == 'dispatch_v3':
+            rate *= .90 ** (.5 if rate > 0 else -.5)
         energy += rate * (finish-begin).total_seconds()/3600
         trace.append([finish.isoformat(), round(energy/capacity*100, 3)])
         rows.append(dict(t=begin.isoformat(), price=price, solar=pv, demand=load))

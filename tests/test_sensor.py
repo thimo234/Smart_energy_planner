@@ -7,9 +7,8 @@ from unittest.mock import Mock, patch
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
-from test_support import install_package_stub
-
-install_package_stub()
+# Load the real coordinator with the replay stubs before installing sensor stubs.
+import test_battery_dispatch as dispatch_cases
 
 
 def _install_homeassistant_stubs() -> None:
@@ -78,10 +77,6 @@ def _install_homeassistant_stubs() -> None:
     dt_module.as_local = lambda value: value.astimezone(ZoneInfo('Europe/Amsterdam'))
     setattr(dt_module, "now", lambda: datetime.now(ZoneInfo("Europe/Amsterdam")))
     util.dt = dt_module
-
-    coordinator_module = types.ModuleType("custom_components.smart_energy_planner.coordinator")
-    coordinator_module.SmartEnergyPlannerCoordinator = object
-    sys.modules["custom_components.smart_energy_planner.coordinator"] = coordinator_module
 
 
 _install_homeassistant_stubs()
@@ -199,19 +194,210 @@ class BatteryStrategyBoundaryTest(unittest.IsolatedAsyncioTestCase):
         self.assertGreaterEqual(self.now.astimezone(timezone.utc), scheduled)
         action(scheduled)
 
-    async def test_waived_home_stops_at_physical_power_boundary_without_refresh(self):
-        from test_battery_window_bounds import NOW, WindowBoundsTest
+    async def test_fault_before_grid_start_revokes_even_after_clear(self):
+        from test_battery_dispatch import GridWakeTest
+        replay = GridWakeTest()
+        replay.setUp()
+        self.now = replay.start + timedelta(minutes=14)
+        self.coordinator.data = replay.tick(840)
+        self.coordinator._config = {'battery_soc_sensor': 'sensor.soc',
+                                    'battery_fault_sensor': 'sensor.fault'}
+        fault = types.SimpleNamespace(state='0', attributes={}, last_changed=replay.start)
+        soc = types.SimpleNamespace(state='20', attributes={})
+        self.entity.hass = types.SimpleNamespace(states={'sensor.soc': soc, 'sensor.fault': fault})
+        with patch.object(sys.modules['homeassistant.helpers.event'], 'async_track_state_change_event', create=True):
+            await self.entity.async_added_to_hass()
+        fault.state = '411'
+        self.now += timedelta(minutes=1)
+        self.assertEqual(self.entity.native_value, 'accu_uit')
+        fault.state = '0'
+        self.assertEqual(self.entity.native_value, 'accu_uit')
 
-        fixture = WindowBoundsTest()
-        c = fixture.new()
-        fixture.earn(c, 7.9, 8.5)  # .5 kWh, demand forecast 1 kW, inverter 3 kW
-        fixture.plan(c, NOW, NOW, 85)
-        self.now = NOW
-        self.data.planned_battery_mode_windows = c.data.planned_battery_mode_windows
+    async def test_real_grid_start_crosses_boundary_without_refresh(self):
+        from test_battery_dispatch import GridWakeTest
+        replay = GridWakeTest()
+        replay.setUp()
+        self.now = replay.start + timedelta(minutes=14)
+        self.coordinator.data = replay.tick(840)
+        self.coordinator._config = {'battery_soc_sensor': 'sensor.soc'}
+        state = types.SimpleNamespace(state='20', attributes={})
+        self.entity.hass = types.SimpleNamespace(states={'sensor.soc': state})
+        with patch.object(sys.modules['homeassistant.helpers.event'], 'async_track_state_change_event', create=True):
+            await self.entity.async_added_to_hass()
+        self.assertEqual(self.entity.native_value, 'laden_van_net')
+        self.fire_at((replay.start + timedelta(minutes=15)).isoformat())
+        self.assertEqual(self.entity.native_value, 'laden_van_net')
+        self.assertNotIn('accu_uit', self.writes)
+        self.fire_at((replay.start + timedelta(minutes=24)).isoformat())
+        self.assertEqual(self.writes[-1], 'accu_uit')
+
+    async def test_real_grid_start_expires_even_without_refresh(self):
+        from test_battery_dispatch import GridWakeTest
+        replay = GridWakeTest()
+        replay.setUp()
+        self.now = replay.start
+        self.coordinator.data = replay.tick(0)
+        self.coordinator._config = {'battery_soc_sensor': 'sensor.soc'}
+        state = types.SimpleNamespace(state='20', attributes={})
+        self.entity.hass = types.SimpleNamespace(states={'sensor.soc': state})
+        with patch.object(sys.modules['homeassistant.helpers.event'], 'async_track_state_change_event', create=True):
+            await self.entity.async_added_to_hass()
+        self.assertEqual(self.entity.native_value, 'laden_van_net')
+        self.fire_at((self.now + timedelta(seconds=600)).isoformat())
+        self.assertEqual(self.writes, ['accu_uit'])
+
+    async def test_full_interrupts_grid_before_replanning(self):
+        event = sys.modules['homeassistant.helpers.event']
+        self.coordinator._config = {'battery_soc_sensor': 'sensor.soc'}
+        self.data.battery_planner_engine = 'dispatch_v3'
+        self.data.battery_soc_percent = 20
+        end = self.now + timedelta(minutes=5)
+        self.data.planned_battery_mode_windows = [dict(
+            start=self.now, end=end, execute_until=end, mode='laden_van_net')]
+        state = types.SimpleNamespace(state='20', attributes={})
+        self.entity.hass = types.SimpleNamespace(states={'sensor.soc': state})
+        with patch.object(event, 'async_track_state_change_event', create=True) as listen:
+            await self.entity.async_added_to_hass()
+        self.assertEqual(self.entity.native_value, 'laden_van_net')
+        changed = listen.call_args.args[2]
+        state.state = '100'
+        changed(types.SimpleNamespace(data={'new_state': state}))
+        self.assertEqual(self.writes, ['accu_uit'])
+        self.assertEqual(self.entity.native_value, 'accu_uit')
+
+    async def test_floor_interrupts_pending_discharge_before_replanning(self):
+        event = sys.modules['homeassistant.helpers.event']
+        self.coordinator._config = {'battery_soc_sensor': 'sensor.soc'}
+        self.data.battery_planner_engine = 'dispatch_v3'
+        self.data.battery_min_soc_percent = self.data.battery_no_charge_min_soc_percent = 20
+        self.data.battery_soc_percent = 21
+        end = self.now + timedelta(minutes=5)
+        self.data.planned_battery_mode_windows = [dict(
+            start=self.now, end=end, execute_until=end, mode='ontladen')]
+        state = types.SimpleNamespace(state='21', attributes={})
+        self.entity.hass = types.SimpleNamespace(states={'sensor.soc': state})
+        with patch.object(event, 'async_track_state_change_event', create=True) as listen:
+            await self.entity.async_added_to_hass()
+        self.assertEqual(self.entity.native_value, 'ontladen')
+        listen.assert_called_once()
+        _, sources, changed = listen.call_args.args
+        self.assertIn('sensor.soc', sources)
+        old_timer = self.track.call_args.args[1]
+        state.state = '20'
+        changed(types.SimpleNamespace(data={'new_state': state}))
+        self.assertEqual(self.writes, ['accu_uit'])
+        self.assertEqual(self.entity.extra_state_attributes['planned_battery_mode_schedule'][0]['mode'], 'accu_uit')
+        self.cancellations[0].assert_called_once()
+        state.state = '21'
+        changed(types.SimpleNamespace(data={'new_state': state}))
+        old_timer(end)
+        self.assertEqual(self.entity.native_value, 'accu_uit')
+        self.assertEqual(self.writes, ['accu_uit'])
+        # A new, independently authorized charge must not be latched out.
+        self.coordinator.data = types.SimpleNamespace(**vars(self.data))
+        self.coordinator.data.battery_soc_percent = 20
+        state.state = '20'
+        self.coordinator.data.planned_battery_mode_windows = [dict(
+            start=self.now, end=end, execute_until=end, mode='laden_met_zonne_energie')]
+        self.assertEqual(self.entity.native_value, 'laden_met_zonne_energie')
+
+    async def test_skipped_floor_and_unavailable_interrupt_an_active_command(self):
+        event = sys.modules['homeassistant.helpers.event']
+        self.coordinator._config = {'battery_soc_sensor': 'sensor.soc'}
+        self.data.battery_min_soc_percent = 20
+        self.data.battery_soc_percent = 21
+        self.data.battery_planner_engine = 'dispatch_v3'
+        end = self.now + timedelta(minutes=5)
+        state = types.SimpleNamespace(state='21', attributes={})
+        self.entity.hass = types.SimpleNamespace(states={'sensor.soc': state})
+        with patch.object(event, 'async_track_state_change_event', create=True) as listen:
+            await self.entity.async_added_to_hass()
+        changed = listen.call_args.args[2]
+        for level in ('19', 'unavailable', 'nan', 'restored', None):
+            for mode in ('ontladen', 'ontladen_naar_net'):
+                self.coordinator.data = types.SimpleNamespace(**vars(self.data))
+                self.coordinator.data.planned_battery_mode_windows = [dict(
+                    start=self.now, end=end, execute_until=end, mode=mode)]
+                self.writes.clear()
+                self.assertEqual(self.entity.native_value, mode)
+                update = types.SimpleNamespace(state='21' if level == 'restored' else level,
+                    attributes={'restored': level == 'restored'}) if level else None
+                changed(types.SimpleNamespace(data={'new_state': update}))
+                self.assertEqual(self.writes, ['accu_uit'], level)
+
+    async def test_no_stale_discharge_at_or_below_floor_on_attach(self):
+        self.coordinator._config = {'battery_soc_sensor': {'entity_id': 'sensor.soc'}}
+        self.data.battery_planner_engine = 'dispatch_v3'
+        self.data.battery_min_soc_percent = self.data.battery_no_charge_min_soc_percent = 20
+        end = self.now + timedelta(minutes=10)
+        self.data.planned_battery_mode_windows = [dict(
+            start=self.now, end=end, execute_until=end, mode='ontladen')]
+        for level in ('20', '19', 'unavailable'):
+            self.coordinator.data = types.SimpleNamespace(**vars(self.data))
+            state = types.SimpleNamespace(state=level, attributes={})
+            self.entity.hass = types.SimpleNamespace(states={'sensor.soc': state})
+            self.assertEqual(self.entity.native_value, 'accu_uit', level)
+
+    async def test_discharge_meter_deadline_publishes_off_without_refresh(self):
+        session = dispatch_cases.DischargeFeedbackTest()
+        session.setUp()
+        deadline = session.delayed_meter_session()
+        self.now = session.start + timedelta(seconds=2100)
+        self.coordinator.data = session.c.data
         await self.entity.async_added_to_hass()
         self.assertEqual(self.entity.native_value, 'ontladen')
-        stop = NOW + timedelta(minutes=10)
-        self.assertEqual(self.track.call_args.args[2], stop)
+        self.assertEqual(self.track.call_args.args[2], deadline)
+        self.fire_at(deadline.isoformat())
+        self.assertEqual(self.writes, ['accu_uit'])
+        self.coordinator.async_request_refresh.assert_not_called()
+
+    async def test_standby_timeout_publishes_off_without_refresh(self):
+        session = dispatch_cases.WakeTest()
+        session.setup_session()
+        self.now = session.start
+        self.coordinator.data = session.step(0)
+        await self.entity.async_added_to_hass()
+        self.assertEqual(self.entity.native_value, 'ontladen')
+        deadline = self.now + timedelta(seconds=360)
+        self.assertEqual(self.track.call_args.args[2], deadline)
+        self.fire_at(deadline.isoformat())
+        self.assertEqual(self.writes, ['accu_uit'])
+        self.coordinator.async_request_refresh.assert_not_called()
+
+    async def test_standby_has_no_timer_until_live_feedback(self):
+        from custom_components.smart_energy_planner.battery_dispatch import dispatch, HOME, OFF
+        slot = dict(start=self.now, end=self.now + timedelta(minutes=15), net_kw=-1,
+                    demand_known=True, price_known=True, import_price=.55)
+        self.data.battery_planner_engine = 'dispatch_v3'
+        def update(sample):
+            self.data.planned_battery_mode_windows, _ = dispatch(
+                [slot], self.now, 9.9, 10, 6, 2.5, 3, .02, reference=.2, sample_at=sample,
+                dc_limits=(4., 6.))
+        update(self.now - timedelta(hours=12))
+        await self.entity.async_added_to_hass()
+        self.assertEqual(self.entity.native_value, OFF)
+        self.track.assert_not_called()
+        update(self.now)
+        self.entity._schedule_boundary()
+        self.assertEqual(self.entity.native_value, HOME)
+        self.track.assert_called_once()
+
+    async def test_dispatch_stops_at_physical_power_boundary_without_refresh(self):
+        from custom_components.smart_energy_planner.battery_dispatch import dispatch, HOME, ETA
+
+        slot = dict(start=self.now, end=self.now + timedelta(minutes=15), net_kw=-1,
+                    demand_known=True, price_known=True, import_price=.55)
+        self.data.battery_planner_engine = 'dispatch_v3'
+        self.data.planned_battery_mode_windows, _ = dispatch(
+            [slot], self.now, 6.5, 10, 6, 2.5, 3, .02, reference=.2, continuing=HOME,
+            sample_at=self.now, dc_limits=(2.5, 3 / ETA))
+        await self.entity.async_added_to_hass()
+        self.assertEqual(self.entity.native_value, 'ontladen')
+        # 6.5 kWh minus 6 kWh reserve and one percent of 10 kWh.
+        stop = self.track.call_args.args[2]
+        # Integrate the scheduled duration plus five minutes of residual draw.
+        draw_seconds = (stop - self.now).total_seconds() + 300
+        self.assertAlmostEqual(6.5 - .1 - draw_seconds * (3 / ETA) / 3600, 6.)
         self.fire_at(stop.isoformat())
         self.assertEqual(self.writes, ['accu_uit'])
         self.coordinator.async_request_refresh.assert_not_called()
@@ -249,8 +435,11 @@ class BatteryStrategyBoundaryTest(unittest.IsolatedAsyncioTestCase):
         stale(at)
         self.assertEqual(self.writes, ["accu_uit"])
         self.assertEqual(self.track.call_args.args[2], datetime.fromisoformat("2026-11-30T07:50+01:00"))
+        self.now = datetime.fromisoformat("2026-11-30T07:51+01:00")
         self.coordinator.last_update_success = False
         listener()
+        self.assertTrue(self.entity.available)
+        self.assertEqual(self.writes[-1], "accu_uit")
         self.cancellations[1].assert_called_once_with()
         self.assertEqual(self.track.call_count, 2)
         self.coordinator.last_update_success = True

@@ -1,6 +1,126 @@
 # Eisen aan de accuplanner
 
-## Geldende afspraken en voorrang — 15 december 2026
+## E16-B — opdracht 16 december, aanvulling 17 december 2026 (lokaal)
+
+De nieuwe planning vervangt de vorige in de bestaande integratie, niet als
+parallelle regelaar. Oudere optimalisatievoorkeuren zijn niet bindend. Toets
+veiligheidsgrenzen en bestaande interfaces nog wel. Dit is geen vrijgave.
+
+De omvormer start automatisch. Tijdens stilstand kan de SOC onveranderd oud
+blijven. Test een volledige cyclus met dezelfde meettijd, inschakelvertraging,
+terugmelding, werkelijke uitschakelvertraging en herstart. Een zichtbaar plan
+is geen uitgevoerde opdracht; een herhaald HA-bericht bewijst geen verse SOC.
+Een eventuele start bij oude SOC mag geen herhaalde puls of onbegrensde
+ontlading veroorzaken. Zonder aangetoonde veilige start blijft dit punt open.
+
+Lokale proef, niet geactiveerd: alleen een eerder waargenomen numerieke wijziging
+in dezelfde sessie, met metingen in tijdvolgorde, kan een eenmalige start
+onderbouwen. Vereist tevens aantoonbare fysieke isolatie sinds kort na de meting
+(melding maximaal 60 s oud), maximale stilstandsverliezen en harde DC-grenzen.
+Nul watt, een gewenste modus en een opnieuw gemelde stand zijn geen bewijs.
+De proef geeft alleen een opdracht voor eigen verbruik, maximaal zes minuten;
+zonder nieuwe stand publiceert de strategiesensor uit, ook zonder herberekening.
+Reserveer lokaal 300 s op het opgegeven maximale accuvermogen voor stoppen,
+ook bij een onderbroken start. De vroegere 150 s liet in een stresstest bij
+6 kW en 180 s uitloop een daling tot 19,5% toe. Bij 240 s marge en 300 s naloop
+kwam de simulatie uit op 19%. De 300 s is het bereik van
+de proef, geen bewezen hardwaregarantie of vervanging van de omvormergrens.
+Nog open: apparaatgrenzen, gekwalificeerde bron en werkelijke afschakeling.
+
+Optionele foutcodesensor per accu (numeriek, 0 = geen fout). Niet-nul, ontbrekend,
+hersteld uit opslag of ongeldig blokkeert uitvoering, ook tijdens een wekproef.
+Na herstel moet de SOC-waarneming nieuwer zijn dan de overgang naar nul.
+Een gelijkblijvende nul is geen bewijs van communicatie of fysieke afschakeling.
+Zonder geconfigureerde sensor ontbreekt deze extra blokkade. Geen ESP-wijziging.
+
+Accu: 10 kWh nominaal, 20% ondergrens (2 kWh), 8 kWh bruikbaar vóór
+omzettingsverliezen. Geen tweede aftrek van 20%. Testprofiel: minimum en
+extra ontlaadgrens beide 20%. De eerder opgeslagen 60% beperkt bij vol tot
+4 kWh; niet stilzwijgend overschrijven. ESP-script blijft ongewijzigd.
+
+Max discharge is een vermogensinstelling van 0–100% van 6 kW (50% = 3 kW),
+geen ontlaaddiepte of stop-SOC. De grens van 20% resterende lading staat hier
+los van. Gebruiker bevestigt: GridFirstDischarePower = 255 betekent geen
+extra vermogensbegrenzing door dit register, niet 255%, niet 100% en geen
+ontheffing van de grens van 20% resterende capaciteit. Leid hieruit geen
+laadvermogen, werkelijk ontlaadvermogen of harde DC-limiet af. De planner
+leest geen raw ESP-register; 255 hoort niet in een kW-instelling. Gebruik
+voor de prognose de afzonderlijke kW-instelling. Bij 0 kW ontlaadvermogen
+mag de planner wel laden maar niet ontladen. Nul op een harde DC-grens
+blijft iets anders: zonder aantoonbare maxima geen enkele opdracht.
+
+Scheid de vermogensverwachting van de harde maxima aan accuzijde. De app
+moet bij ontbrekende of nulgrenzen het voorstel en de opdracht scheiden:
+alleen planning, ook bij herberekening. Verifieer daarnaast dat een ingevuld
+profiel echt kan ontladen en dat de energiemarge rekening houdt met meetouderdom,
+resolutie en vertraagd stoppen. Meetpieken zijn geen gegarandeerde maxima.
+
+Growatt MOD XH 6000 BP met APX, aangestuurd via ESPHome: onderscheid
+opdracht, gemeten vermogen, gewijzigde SOC en bevestiging van uitschakeling.
+Speel ook vertraagde SOC (429,7 en 500,2 s) en ontladen zonder procentwijziging
+na. Na afbreken of verlopen van een startproef geen tegenopdracht op basis van
+alleen SOC. Wacht binnen dezelfde sessie op de stopmarge én een recent gemelde
+isolatie die niet vóór de stop begon. Een oude melding na een herverbinding
+is geen bewijs. Herstart tijdens de stopfase en de ESP-koppeling blijven
+apart te toetsen; dit is geen garantie over de fysieke toestand.
+
+### 17 december 2026 — begrensde verlenging bij laag verbruik (experimenteel)
+
+Alleen een lopende, nog geldige eigenverbruiksopdracht kan op aanvullende meetgegevens langer doorlopen. Geen start op basis van een schatting. Gebruik de ontlaadvermogenssensor (W), cumulatieve bruto ontlaadteller (kWh), bedrijfsstatus en foutcode. De SOC-tijd blijft die van de echte wijziging. Alleen status 1, foutcode 0 en overeenstemmende metingen tellen mee. De extra tijd is maximaal 90 s vooruit per berekening en nooit langer dan een uur na de SOC-wijziging. Valt de terugkoppeling uit, dan levert die geen nieuwe tijd op. Dit is geen fysieke uitschakelbeveiliging.
+
+E16-B2, 17 december (lokale proef). Het vermogen moet hoogstens 25 s oud zijn, de reeks mag geen gat van meer dan 55 s hebben. Een tellerbericht van hoogstens een uur oud kan als beginstand dienen. Na een gat van meer dan 60 s levert een herhaalde gelijke waarde geen nieuwe bevestiging op. Pas een echte stijging kan verstreken verbruik bevestigen. Reken de onbevestigde tijd én 60 s vertraging tegen maximaal vermogen. Een stap bij het verlopen van de opdracht is geen nieuwe starttoestemming.
+
+Voorwaarde voor gebruik: valideer bruto tellerresolutie (hoogstens 0,1 kWh), vertraging (hoogstens 60 s), werkelijke rapportage bij gelijkblijvende waarde en zelfstandige 20%-stop bij eigen verbruik zonder HA. De gesimuleerde 200 W vanaf 50% met alleen wijzigingen en 30 s herberekening gaf bij 50 verschillende tellerstartpunten 24–256 minuten, in 16 gevallen zonder verlenging. Dit is onvoldoende voorspelbaar. Houd de echte SOC-tijd aan, toets ook de gepubliceerde stop na uitval. Geen live vrijgave op basis van simulatie.
+
+### E16-B3 — stoppen is niet uitschakelen (17 december 2026, lokaal)
+
+De gebruiker bevestigt dat de Growatt bij ‘alleen ontladen’ zelfstandig op
+20% stopt, ook zonder Home Assistant. Dat voorkomt geen stand-by. Publiceer
+bij ontladen voor huis of net op de eerste SOC-melding op of onder de
+ingestelde grens expliciet `accu_uit`. Voor dit profiel is dat 20%. Wacht
+niet op herplanning, een kwartiergrens of het aflopen van de opdracht. Trek
+ook de resterende ontlaadtoestemming van dat plan in. Een oude timer of een
+terugverende meting mag niet opnieuw inschakelen. Blokkeer geen nieuw, geldig
+laadplan. Bij ongeldige SOC is ontladen evenmin toegestaan.
+
+Alleen bij een expliciet ingestelde modus-terugmelding ‘alleen ontladen’
+en het bevestigde profiel (10 kWh, grens 2 kWh, ontlaadlimiet 6 kW) mag
+een lopende opdracht met ononderbroken terugkoppeling de zelfstandige stop
+benutten bij verlenging. Niet voor export, geen startrecht en geen vervanging
+van actuele vermogens-, status- en foutcontrole. De proef uit E16-B2 blijft
+de vergelijking zonder deze bevestiging.
+
+Controleer bij ingebruikname de hele keten: SOC → `sensor.battery_strategy`
+→ `automation.accu_test_2` → `select.zonnepanelen_mode` op ‘Accu uit’ →
+werkelijke uitschakeling. Bij uitval van HA is deze uit-opdracht niet
+gegarandeerd. Een gesimuleerde 20%-beveiliging, een uit-opdracht of 0 W is
+geen bewijs van fysieke uitschakeling. Geen wijziging aan het ESP-script.
+
+### E16-B4 — plannen vanaf de beschikbare stand (17 december 2026, lokaal)
+
+Gebruik voor de prognose het beschikbare geldige percentage, ook bij een
+slapende omvormer. Vraag bij een numerieke wijziging een nieuwe berekening
+aan, ook bij een sprong omlaag. Dezelfde stand in een andere schrijfwijze
+is geen wijziging. Oud is niet hetzelfde als defect, ontbrekend of uit opslag
+hersteld. Gebruik een herhaling niet als nieuwe energie om te ontladen.
+
+De gebruiker bevestigt voor de APX dat ‘Accu laden net’ vanuit uit bij 20%
+start en dat de omvormer zelfstandig stopt bij 100%. Alleen bij expliciet
+geconfigureerde `battery_grid_cutoff_mode`, passende accugrenzen en ‘Accu uit’
+sinds minstens 300 s mag de planner op de beschikbare stand een geplande
+netlading starten zonder eerst een percentagewijziging af te wachten. Dit is
+geen toestemming om te ontladen. Blijf een geconfigureerde foutmelding toetsen.
+
+Vereis minstens zes minuten aaneengesloten gepland netladen. Tel aansluitende
+kwartieren mee, nooit een gat of andere modus. Zonder gewijzigde SOC loopt de
+opdracht hoogstens tien minuten vanaf de eerste start en nooit voorbij dit
+laadblok. Een herberekening mag de eindtijd niet opschuiven. Hervat een
+verlopen proef niet na een herstart op dezelfde stand. Bij 100% of ongeldige
+SOC trekt de strategiesensor de laadopdracht in, ook vóór het nieuwe plan.
+Controleer apart of de automatisering de opdracht uitvoert en de omvormer
+werkelijk stopt. Deze lokale optie staat niet automatisch aan.
+
+## Historische afspraken — 15 december 2026 (ondergeschikt aan E16-B)
 
 Dit is het eisenbestand, geen verklaring over de geïnstalleerde versie. Een
 nieuw expliciet besluit van de gebruiker gaat voor. Werk dan óók de eerdere

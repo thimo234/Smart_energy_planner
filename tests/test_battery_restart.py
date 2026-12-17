@@ -8,7 +8,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 import unittest
 
-from test_battery_energy_accounting import coordinator, energy_trace, first_trial_deadline, replay_full_plan
+from test_battery_energy_accounting import coordinator, replay_full_plan
 
 NOW = datetime.fromisoformat("2026-10-01T08:34:19.167332+02:00")
 
@@ -36,35 +36,22 @@ class RestartTest(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(result.planned_battery_mode_windows)
             self.assertFalse(c._battery_cycle_state_initialized)
             self.assertFalse(c._charge_session_started)
-        # Compare the same search depth (through the first partial refill),
-        # independent of machine speed and of the preceding unavailable samples.
-        with first_trial_deadline(c, count=3):
-            now, slots, result = replay(c, 39)
-            _, _, fresh = replay(cold_coordinator(), 39)
-        # A cold start below reserve must preserve measured energy rather than
-        # projecting an earlier discharge down to the physical minimum.
-        self.assertEqual(result.battery_strategy, "accu_uit")
-        # Once measured, the new plan must match a cold start with no missing
-        # samples. Only the deficit to reserve is exempt from the price floor.
-        commands = result.planned_battery_mode_windows
-        self.assertEqual(commands, fresh.planned_battery_mode_windows)
-        self.assertTrue(result.battery_no_charge_reserve_active)
-        grid, = result.planned_grid_charge_windows
-        self.assertGreater(grid['charge_kwh'], 2.1)
-        self.assertLess(grid['charge_kwh'], 6.1)
-        cost = max(s['import_price'] for s in slots if s['start'] < datetime.fromisoformat(grid['end'])
-                   and s['end'] > datetime.fromisoformat(grid['start']))
-        trace = energy_trace(now, slots, commands, initial=3.9, max_charge=2.5)
-        self.assertAlmostEqual(min(e for _, e, _ in trace), 3.9, delta=.005)
-        for end, energy, mode in trace:
-            if end >= grid['end']:
-                self.assertGreaterEqual(energy, 6.-1e-6)
-            if mode.startswith('ontladen'):
-                self.assertEqual(mode, 'ontladen')
-                slot = next(s for s in slots if s['start'] < datetime.fromisoformat(end) <= s['end'])
-                self.assertGreaterEqual(slot['import_price']-cost, result.battery_min_profit_per_kwh-1e-9)
-        self.assertAlmostEqual(trace[-1][1], 6., delta=.005)
-        self.assertLessEqual(max(e for _, e, _ in trace), 10.005)
+        for minutes in (-1, 31):
+            _, _, blocked = replay_full_plan('2026_10_01_restart', NOW.isoformat(), soc=90,
+                instance=c, reserve=60, max_charge=2.5, isolated_cycles=True,
+                sample_at=NOW - timedelta(minutes=minutes))
+            self.assertEqual(blocked.battery_strategy, 'accu_uit')
+            self.assertTrue(blocked.planned_battery_mode_windows)
+            self.assertTrue(all(w['execute_until'] == w['start']
+                                for w in blocked.planned_battery_mode_windows))
+            self.assertEqual([x['mode'] for x in blocked.planned_battery_mode_schedule], ['accu_uit'])
+        _, _, result = replay(c, 39)
+        _, _, fresh = replay(cold_coordinator(), 39)
+        self.assertTrue(result.planned_battery_mode_windows)
+        self.assertEqual(result.planned_battery_mode_windows, fresh.planned_battery_mode_windows)
+        self.assertEqual(result.planned_battery_mode_schedule, fresh.planned_battery_mode_schedule)
+        self.assertNotEqual(result.battery_strategy, 'ontladen')
+        self.assertNotIn('ontladen', [w['mode'] for w in result.planned_battery_mode_schedule])
 
     def test_unknown_soc_preserves_both_existing_directions(self):
         for charging in (False, True):

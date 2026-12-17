@@ -1,0 +1,975 @@
+"""End-to-end acceptance of the single battery control path."""
+from datetime import datetime, timedelta, timezone
+import unittest
+from unittest.mock import Mock
+
+from test_battery_energy_accounting import coordinator, replay_full_plan
+
+
+class DispatchTest(unittest.TestCase):
+    def test_persisted_cycle_cannot_change_commands(self):
+        plans = []
+        for charging in (True, False):
+            c = coordinator()
+            c._charge_session_started = charging
+            c._discharge_session_started = not charging
+            c._start_background_battery_search = Mock()
+            _, _, r = replay_full_plan(instance=c, soc=99, profit=.02, reserve=60,
+                                       isolated_cycles=True, live_battery_replan=True)
+            plans.append(r.planned_battery_mode_schedule)
+            self.assertEqual(r.battery_planner_engine, 'dispatch_v3')
+            c._start_background_battery_search.assert_not_called()
+            self.assertTrue(r.planned_battery_mode_windows)
+        self.assertEqual(*plans)
+
+from custom_components.smart_energy_planner.battery_dispatch import dispatch, OFF, HOME, SUN, GRID, ETA
+
+
+class StandbyTest(unittest.TestCase):
+    start = datetime.fromisoformat('2026-09-17T19:15:00+02:00')
+
+    def replay(self, now, sample, instance=None, soc=99):
+        return replay_full_plan(timestamp=now.isoformat(), soc=soc, profit=.02,
+                                reserve=60, soc_step=1, isolated_cycles=True,
+                                live_battery_replan=True, sample_at=sample, instance=instance,
+                                legacy_options=dict(battery_dc_charge_limit_kw=4.,
+                                                    battery_dc_discharge_limit_kw=6.))[2]
+
+    def assert_preview_only(self, result):
+        self.assertTrue(result.planned_battery_mode_windows)
+        self.assertEqual(result.battery_strategy, OFF)
+        self.assertEqual([x['mode'] for x in result.planned_battery_mode_schedule], [OFF])
+        self.assertTrue(all(w['execute_until'] == w['start']
+                            for w in result.planned_battery_mode_windows))
+        self.assertEqual(result.battery_planner_engine_reason, 'waiting_for_battery_soc')
+
+    def test_only_a_numeric_change_after_start_or_recovery_grants_new_budget(self):
+        c = coordinator()
+        def observe(value, seconds, restored=False):
+            at = self.start + timedelta(seconds=seconds)
+            return c._soc_observation('sensor.soc', value, at, restored, at)
+        self.assertIsNone(observe(99, 0))
+        first = self.start + timedelta(seconds=120)
+        self.assertEqual(observe(98, 120), first)
+        self.assertEqual(observe(98., 150), first)
+        self.assertIsNone(observe(None, 151))
+        self.assertIsNone(observe(98, 152))
+        self.assertIsNone(observe(97, 153, True))
+        self.assertIsNone(observe(97, 154))
+        self.assertEqual(observe(96, 155), self.start + timedelta(seconds=155))
+
+    def test_expired_sample_preserves_preview_not_commands(self):
+        for seconds in (1800, 1801, 13 * 3600):
+            with self.subTest(age=seconds):
+                result = self.replay(self.start, self.start - timedelta(seconds=seconds))
+                self.assert_preview_only(result)
+                self.assertTrue(any(w['mode'] == HOME for w in result.planned_battery_mode_windows))
+
+    def test_no_one_second_cold_start(self):
+        result = self.replay(self.start, self.start - timedelta(seconds=1799))
+        self.assertEqual(result.battery_planner_engine_reason, 'waiting_for_battery_soc')
+        self.assertEqual(result.battery_strategy, OFF)
+        self.assertFalse(any(x['mode'] != OFF for x in result.planned_battery_mode_schedule))
+
+    def test_missing_timestamp_never_grants_live_budget(self):
+        self.assert_preview_only(self.replay(self.start, None))
+
+    def test_late_update_then_timeout_restart_and_recovery(self):
+        c = coordinator()
+        sample = self.start - timedelta(hours=12)
+        c.data = self.replay(self.start, sample, c)
+        self.assert_preview_only(c.data)
+        observed = self.start + timedelta(minutes=5, seconds=41)
+        c.data = self.replay(observed, observed, c, soc=98)
+        self.assertEqual(c.data.battery_strategy, HOME)
+        for instance in (c, coordinator()):
+            expired = self.replay(observed + timedelta(minutes=30), observed, instance, soc=98)
+            self.assert_preview_only(expired)
+        missing = self.replay(observed, None, c, soc=None)
+        self.assertFalse(missing.planned_battery_mode_windows)
+        self.assertNotEqual(missing.battery_strategy, HOME)
+
+
+class WakeTest(unittest.TestCase):
+    start = StandbyTest.start
+    assert_preview_only = StandbyTest.assert_preview_only
+    # Synthetic limits in DC kW. Binary signal must certify continuous isolation.
+    profile = dict(battery_dc_charge_limit_kw=4., battery_dc_discharge_limit_kw=6.,
+                   battery_standby_loss_w=10., battery_isolated_sensor='binary_sensor.isolated')
+
+    def setup_session(self, soc=99):
+        from types import SimpleNamespace
+        self.c = coordinator()
+        self.sample = self.start - timedelta(hours=13)
+        self.c._soc_observation('sensor.soc', soc-1, self.sample-timedelta(seconds=30), False, self.sample)
+        self.c._soc_observation('sensor.soc', soc, self.sample, False, self.sample)
+        self.proof = SimpleNamespace(state='on', attributes={}, last_changed=self.sample+timedelta(seconds=90), last_reported=self.start)
+        self.c.hass = SimpleNamespace(states=Mock())
+        self.c.hass.states.get.return_value = self.proof
+
+    def step(self, elapsed, soc=99, fresh=False, profile=None):
+        now = self.start + timedelta(seconds=elapsed)
+        if fresh:
+            self.sample = self.c._soc_observation('sensor.soc', soc, now, False, now)
+        self.c.data = replay_full_plan(timestamp=now.isoformat(), soc=soc, profit=.02, reserve=60,
+            soc_step=1, isolated_cycles=True, live_battery_replan=True, sample_at=self.sample,
+            instance=self.c, legacy_options=self.profile if profile is None else profile)[2]
+        return self.c.data
+
+    def fault_profile(self, value, elapsed=-1, restored=False):
+        from types import SimpleNamespace
+        status = SimpleNamespace(state=value, attributes={'restored': restored},
+                                 last_changed=self.start + timedelta(seconds=elapsed))
+        self.c.hass.states.get.side_effect = {
+            'sensor.fault': status if value is not None else None,
+            'binary_sensor.isolated': self.proof,
+        }.get
+        return dict(self.profile, battery_fault_sensor='sensor.fault')
+
+    def assert_blocked(self, result, why):
+        self.assertEqual(result.battery_strategy, OFF)
+        self.assertEqual(result.battery_planner_engine_reason, why)
+        self.assertEqual([x['mode'] for x in result.planned_battery_mode_schedule], [OFF])
+        self.assertTrue(result.planned_battery_mode_windows)
+        self.assertTrue(all(w['execute_until'] == w['start'] for w in result.planned_battery_mode_windows))
+
+    def test_device_fault_blocks_fresh_command_and_invalid_feedback(self):
+        for value in ('411.0', 'unknown', 'unavailable', 'nan', None, '0'):
+            with self.subTest(value=value):
+                self.setup_session()
+                cfg = self.fault_profile(value, restored=value == '0')
+                self.assert_blocked(self.step(0, 98, True, cfg), 'battery_fault_or_unknown')
+
+    def test_fault_while_running_needs_new_soc_after_clear(self):
+        self.setup_session()
+        self.assertEqual(self.step(0, 98, True, self.fault_profile('0.0')).battery_strategy, HOME)
+        self.assert_blocked(self.step(18, 98, False, self.fault_profile('411', 18)), 'battery_fault_or_unknown')
+        self.assert_blocked(self.step(420, 98, False, self.fault_profile('0', 419)), 'waiting_for_battery_soc')
+        self.assertEqual(self.step(421, 97, True, self.fault_profile('0', 419)).battery_strategy, HOME)
+
+    def test_fault_stops_probe_even_if_soc_changes(self):
+        self.setup_session()
+        self.assertEqual(self.step(0, profile=self.fault_profile('0', -50000)).battery_strategy, HOME)
+        self.assert_blocked(self.step(18, 98, True, self.fault_profile('411', 18)), 'battery_fault_or_unknown')
+        self.assert_stopping(self.step(60, 97, True, self.fault_profile('0', 30)))
+
+    def test_stale_isolation_cannot_authorize_start(self):
+        for report in (None, self.start-timedelta(seconds=61), self.start+timedelta(seconds=1)):
+            with self.subTest(report=report):
+                self.setup_session()
+                self.proof.last_reported = report
+                self.assert_preview_only(self.step(0))
+
+    def test_out_of_order_cannot_rearm(self):
+        self.setup_session()
+        self.assertEqual(self.step(0).battery_strategy, HOME)
+        for value, age in [(98, 120), (97, 60), (99, 0)]:
+            old = self.sample-timedelta(seconds=age)
+            self.assertIsNone(self.c._soc_observation('sensor.soc', value, old, False, self.start))
+
+    def test_single_start_no_extension_no_retry(self):
+        self.setup_session()
+        for elapsed in (0, 30, 341):
+            if elapsed:
+                self.proof.state = 'off'  # expected during operation
+            plan = self.step(elapsed)
+            self.assertEqual(plan.battery_planner_engine_reason, 'awaiting_start_feedback')
+            self.assertEqual([x['mode'] for x in plan.planned_battery_mode_schedule], [HOME, OFF])
+            self.assertEqual(datetime.fromisoformat(plan.planned_battery_mode_schedule[-1]['at']),
+                             self.start + timedelta(seconds=360))
+        self.proof.state = 'on'
+        self.assert_stopping(self.step(360))
+        self.assert_stopping(self.step(900))
+
+    def assert_stopping(self, result):
+        self.assertEqual(result.battery_strategy, OFF)
+        self.assertEqual([x['mode'] for x in result.planned_battery_mode_schedule], [OFF])
+        self.assertTrue(all(w['execute_until'] == w['start'] for w in result.planned_battery_mode_windows))
+        self.assertEqual(result.battery_planner_engine_reason, 'waiting_for_battery_stop')
+
+    def test_late_soc_must_not_reverse_a_stop(self):
+        for delay in (360, 429.7, 500.2, 520):
+            with self.subTest(delay=delay):
+                self.setup_session()
+                self.assertEqual(self.step(0).battery_strategy, HOME)
+                self.proof.state = 'off'
+                # First refresh may be later than the sensor's programmed OFF.
+                self.assert_stopping(self.step(delay, 98, fresh=True))
+                self.proof.state = 'on'
+                self.proof.last_reported = self.start + timedelta(seconds=540)
+                self.assert_stopping(self.step(540, 98))  # old transition
+                self.proof.last_changed = self.start + timedelta(seconds=480)
+                self.assert_stopping(self.step(665, 98))  # stale confirmation
+                self.proof.last_reported = self.start + timedelta(seconds=670)
+                self.assertEqual(self.step(670, 98).battery_strategy, HOME)
+
+    def test_interrupted_start_keeps_stop_guard_even_with_early_confirmation(self):
+        self.setup_session()
+        self.assertEqual(self.step(0).battery_strategy, HOME)
+        self.assertEqual(self.step(100, profile={}).battery_strategy, OFF)
+        self.proof.last_changed = self.start + timedelta(seconds=210)
+        self.proof.last_reported = self.start + timedelta(seconds=240)
+        self.assert_stopping(self.step(240, 98, fresh=True))
+        self.assert_stopping(self.step(250, 98))
+        self.proof.last_reported = self.start + timedelta(seconds=399)
+        self.assert_stopping(self.step(399, 98))
+        self.assertEqual(self.step(400, 98).battery_strategy, HOME)
+
+    def test_change_during_start_resumes_normal_planning(self):
+        self.setup_session()
+        self.assertEqual(self.step(0).battery_strategy, HOME)
+        result = self.step(341, 98, fresh=True)
+        self.assertEqual(result.battery_strategy, HOME)
+        self.assertEqual(result.battery_planner_engine_reason, 'forecast_cost')
+        self.assertGreater(datetime.fromisoformat(result.planned_battery_mode_schedule[-1]['at']),
+                           self.start + timedelta(seconds=360))
+
+    def test_no_start_without_proof_or_with_insufficient_reserve(self):
+        self.setup_session()
+        self.assert_preview_only(self.step(0, profile={}))
+        self.proof.attributes['restored'] = True
+        self.assert_preview_only(self.step(0))
+        self.proof.attributes.clear()
+        self.proof.state = 'off'
+        self.assert_preview_only(self.step(0))
+        self.proof.state = 'on'
+        self.assert_preview_only(self.step(0, profile=dict(self.profile, battery_standby_loss_w=400)))
+        self.c._soc_seen = None
+        self.assert_preview_only(self.step(0))
+        self.setup_session(69)
+        self.assert_preview_only(self.step(0, 69))
+
+
+class EconomicTest(unittest.TestCase):
+    start = datetime(2026, 12, 16, tzinfo=timezone.utc)
+
+    def slots(self, *pairs):
+        return [dict(start=self.start + timedelta(minutes=15*i),
+                     end=self.start + timedelta(minutes=15*(i+1)),
+                     price_known=True, demand_known=True, net_kw=net,
+                     import_price=p, export_price=p-.12, export_price_floor=p-.12)
+                for i, (p, net) in enumerate(pairs)]
+
+    def plan(self, slots, soc=9.9, **kw):
+        kw.setdefault('sample_at', self.start)
+        kw.setdefault('dc_limits', (2.5, 3 / ETA))
+        return dispatch(slots, self.start, soc, 10, 6, 2.5, 3, .02, **kw)[0]
+
+    def test_direction_change_requires_new_authorization(self):
+        slots = self.slots((.9, -2.), (-.15, -1.), (.6, -3.))
+        for slot in slots:
+            for key in ('start', 'end'):
+                slot[key] -= timedelta(minutes=7)
+        rows = self.plan(slots, soc=8., continuing=HOME)
+        first, second = rows[:2]
+        self.assertEqual((first['mode'], second['mode']), (HOME, GRID))
+        self.assertEqual(first['execute_until'], first['end'])
+        self.assertEqual(second['execute_until'], second['start'])
+
+    def test_zero_discharge_preserves_charging_and_never_uses_home(self):
+        for price, net, mode in ((-.15, -1., GRID), (.20, 3., SUN), (.45, -7., OFF)):
+            with self.subTest(mode=mode):
+                slots = self.slots((price, net), (.30, -3.))
+                slots[0]['export_price'] = .01
+                plan, why = dispatch(slots, self.start, 5., 10., 2., 2.5, 0., .02,
+                                     continuing=HOME, sample_at=self.start, dc_limits=(4., 6.))
+                self.assertEqual(why, 'forecast_cost')
+                self.assertFalse(any(w['mode'] == HOME for w in plan))
+                self.assertEqual(plan[0]['mode'], mode)
+                self.assertEqual(plan[0]['execute_until'] != plan[0]['start'], mode != OFF)
+
+    def test_zero_discharge_does_not_bypass_missing_bounds_or_stale_soc(self):
+        for stamp, bounds, why in ((None, (4., 6.), 'waiting_for_battery_soc'),
+                                   (self.start, None, 'missing_battery_dc_limits')):
+            with self.subTest(why=why):
+                plan, reason = dispatch(self.slots((-.15, -1.)), self.start, 5., 10., 2.,
+                                        2.5, 0., .02, sample_at=stamp, dc_limits=bounds)
+                self.assertEqual(reason, why)
+                self.assertEqual(plan[0]['mode'], GRID)
+                self.assertEqual(plan[0]['execute_until'], plan[0]['start'])
+        for invalid in (-1., float('nan'), float('inf'), None, False):
+            with self.subTest(invalid=invalid):
+                self.assertEqual(dispatch(self.slots((-.15, -1.)), self.start, 5., 10., 2.,
+                                          2.5, invalid, .02, sample_at=self.start, dc_limits=(4., 6.)),
+                                 ([], 'invalid_battery_inputs'))
+
+    def test_six_kw_with_old_measurement_and_five_minute_run_on(self):
+        # Do not clip simulated SOC: even one excess second must be visible.
+        for mode, price, net in ((HOME, .45, -7.), (GRID, -.2, 0.), (SUN, .125, 7.)):
+            for age in (0, 60, 600):
+                active = 0
+                for soc in range(19, 101):
+                    plan, _ = dispatch(self.slots((price, net)), self.start, soc / 10, 10., 2.,
+                                       2.5, 3., .02, continuing=mode, reference=.1,
+                                       sample_at=self.start - timedelta(seconds=age),
+                                       soc_step=1., dc_limits=(6., 6.))
+                    end = datetime.fromisoformat(plan[0]['execute_until'])
+                    seconds = (end - self.start).total_seconds()
+                    if not seconds:
+                        continue
+                    active += 1
+                    self.assertEqual(plan[0]['mode'], mode)
+                    change = .1 + (age + seconds + 300) * 6 / 3600
+                    battery = soc / 10 - change if mode == HOME else soc / 10 + change
+                    self.assertTrue(2. - 1e-6 <= battery <= 10. + 1e-6,
+                                    (mode, age, soc, seconds, battery))
+                self.assertGreater(active, 0, (mode, age))
+
+    def test_running_discharge_preserves_twenty_percent_through_delayed_stop(self):
+        rows = self.slots((.45, -7.))
+        # Test envelope: 6 kW DC for up to another five minutes after OFF.
+        # The metered value may overstate the actual charge by one point.
+        for soc in (19, 20, 21, 24, 25, 26, 27, 30, 50, 99):
+            with self.subTest(soc=soc):
+                plan, _ = dispatch(rows, self.start, soc / 10, 10., 2., 2.5, 3., .02,
+                                   continuing=HOME, sample_at=self.start, soc_step=1.,
+                                   reference=.1, dc_limits=(4., 6.))
+                seconds = (datetime.fromisoformat(plan[0]['execute_until']) - self.start).total_seconds()
+                if soc <= 26:
+                    self.assertEqual(seconds, 0.)
+                else:
+                    self.assertEqual(plan[0]['mode'], HOME)
+                    self.assertGreater(seconds, 0.)
+                    self.assertGreaterEqual(soc / 10 - .1 - (seconds + 300) * 6 / 3600, 2. - 1e-6)
+
+    def test_power_limits_are_not_forecast_rates(self):
+        for mode, stock, price, net, kw in [(HOME, 6.7, .65, -2, 6.), (GRID, 9.5, -.2, 0, 4.)]:
+            with self.subTest(mode=mode):
+                rows = self.slots((price, net), (.2, -1))
+                before = self.plan(rows, stock, continuing=mode)[0]
+                first = self.plan(rows, stock, continuing=mode, dc_limits=(4., 6.))[0]
+                self.assertEqual(first['mode'], mode)
+                seconds = (datetime.fromisoformat(first['execute_until']) - self.start).total_seconds()
+                self.assertGreater(seconds, 0)
+                margin = (stock - 6 if mode == HOME else 10 - stock) - .1
+                self.assertLessEqual((seconds + 300) * kw / 3600, margin + 1e-6)
+                self.assertLess(first['execute_until'], before['execute_until'])
+
+    def test_invalid_limits_block_execution(self):
+        rows = self.slots((.65, -2), (.20, -1))
+        for limits in ((0,6), (4,None), (4,float('nan')), (4,'6'), (True,6)):
+            self.assertEqual(dispatch(rows,self.start,9.9,10,6,2.5,3,.02,
+                                      sample_at=self.start, dc_limits=limits)[1], 'invalid_battery_inputs')
+
+    def test_undeclared_precision_keeps_a_point_of_margin(self):
+        rows = self.slots((.65, -2), (.20, -1))
+        default = self.plan(rows, 6.5, continuing=HOME)[0]
+        explicit = self.plan(rows, 6.5, continuing=HOME, soc_step=1)[0]
+        self.assertEqual(default['execute_until'], explicit['execute_until'])
+
+    def test_sample_does_not_grant_another_budget(self):
+        rows = self.slots((.65, -2), (.20, -1))
+        first = self.plan(rows, 6.5, continuing=HOME, sample_at=self.start)[0]
+        end = datetime.fromisoformat(first['execute_until'])
+        self.assertGreater(end, self.start)
+        for later in (self.start + timedelta(minutes=3), self.start + timedelta(minutes=5)):
+            with self.subTest(later=later):
+                second = dispatch(rows, later, 6.5, 10, 6, 2.5, 3, .02,
+                                  continuing=HOME, sample_at=self.start, dc_limits=(2.5, 3 / ETA))[0][0]
+                # Once the budget is spent the new interval starts and ends at 'later'.
+                self.assertEqual(datetime.fromisoformat(second['execute_until']), max(later, end))
+
+    def test_no_short_restarts_at_reserve(self):
+        rows = self.slots((.65, -2), (.20, -1))
+        first = self.plan(rows, 6.7)[0]
+        self.assertEqual(first['execute_until'], first['start'])
+
+    def test_no_token_top_up(self):
+        self.assertEqual(self.plan(self.slots((.26, 0), (.36, -3)))[0]['mode'], OFF)
+
+    def test_no_repeated_start_cost_or_repricing_of_inventory(self):
+        # 0.1 kWh at a premium worth less than a new start but worth continuing.
+        rows = self.slots((.36, -.4))
+        self.assertEqual(self.plan(rows, reference=.26)[0]['mode'], OFF)
+        self.assertEqual(self.plan(rows, reference=.26, continuing=HOME)[0]['mode'], HOME)
+
+    def test_incomplete_telemetry(self):
+        for soc in (None, float('nan'), -1, 10.1):
+            self.assertFalse(self.plan(self.slots((.1, 0), (.5, -2)), soc))
+        for key in ('price_known', 'demand_known', 'net_kw', 'import_price'):
+            rows=self.slots((.1, 0), (.5, -2))
+            del rows[0][key]
+            self.assertFalse(self.plan(rows))
+
+    def test_no_command_across_gap_or_unknown_export(self):
+        rows = self.slots((.3, 1), (.3, 0), (.55, -3))
+        rows[0]['export_price'] = None
+        self.assertEqual([x['mode'] for x in self.plan(rows[::2], 7)], [OFF])
+
+    def test_only_profitable_cycles(self):
+        for p, expected in ((.29, [OFF, OFF]), (.55, [GRID, HOME, OFF])):
+            cmds = self.plan(self.slots((.25, 0), (p, -3)), 6)
+            self.assertEqual([w['mode'] for w in cmds], expected)
+            if p == .55:
+                seconds = (datetime.fromisoformat(cmds[1]['end']) - datetime.fromisoformat(cmds[1]['start'])).total_seconds()
+                self.assertAlmostEqual(seconds * 3 / 3600, .25*2.5*.90)
+
+    def test_invalid_soc_integration(self):
+        for soc in (-1, 101, float('nan')):
+            r=replay_full_plan(soc=soc, isolated_cycles=True)[2]
+            self.assertFalse(any(w['mode'] != OFF for w in r.planned_battery_mode_windows))
+            self.assertEqual(r.battery_planner_engine_reason, 'missing_data')
+
+    def test_home_command_expires_before_worst_case_floor(self):
+        rows = self.slots((.55, -.5))
+        cmds = self.plan(rows, 6.1, reference=.26, continuing=HOME)
+        self.assertEqual(cmds[0]['mode'], HOME)
+        expiry = datetime.fromisoformat(cmds[0]['execute_until'])
+        self.assertLessEqual((expiry-self.start).total_seconds(), 3600*.1*ETA/3 + 1e-6)
+
+
+class ApxCapacityTest(unittest.TestCase):
+    start = StandbyTest.start
+    # Synthetic bounds for this test only; not inferred from the inverter name.
+    limits = dict(battery_dc_charge_limit_kw=4., battery_dc_discharge_limit_kw=6.)
+
+    def replay(self, soc, reserve=20, limits=None, age=0, instance=None):
+        return replay_full_plan(
+            timestamp=self.start.isoformat(), soc=soc, profit=.02, reserve=reserve,
+            max_charge=2.5, soc_step=1, tax_deduction=.12, isolated_cycles=True,
+            live_battery_replan=True, sample_at=self.start - timedelta(seconds=age),
+            legacy_options=limits, instance=instance)[2]
+
+    def test_disabling_discharge_retracts_running_order_without_losing_plan(self):
+        c = coordinator()
+        c.data = self.replay(50, limits=self.limits)
+        self.assertEqual(c.data.battery_strategy, HOME)
+        disabled = dict(self.limits, battery_max_discharge_kw=0.)
+        after = self.replay(50, limits=disabled, instance=c)
+        self.assertEqual(after.battery_planner_engine_reason, 'forecast_cost')
+        self.assertTrue(after.planned_battery_mode_windows)
+        self.assertEqual(after.battery_strategy, OFF)
+        for rows in (after.planned_battery_mode_windows, after.planned_battery_mode_schedule):
+            self.assertNotIn(HOME, [row['mode'] for row in rows])
+
+    def test_capacity_is_not_derated_twice(self):
+        for soc, reserve, usable, mode in (
+                (100, 20, 8, HOME), (99, 20, 7.9, HOME), (50, 20, 3, HOME),
+                (100, 60, 4, HOME), (50, 60, 0, OFF), (21, 20, .1, OFF),
+                (20, 20, 0, OFF), (19, 20, 0, OFF), (20, 0, 0, OFF)):
+            with self.subTest(soc=soc, reserve=reserve):
+                r = self.replay(soc, reserve, self.limits)
+                self.assertAlmostEqual(r.battery_total_energy_kwh, soc / 10)
+                self.assertAlmostEqual(r.battery_energy_available_for_discharge_kwh, usable)
+                self.assertEqual(r.battery_strategy, mode)
+                self.assertEqual(r.planned_battery_mode_schedule[0]['mode'], mode)
+                self.assertEqual(r.planned_battery_mode_schedule[-1]['mode'], OFF)
+
+    def test_no_bounds_no_commands_even_after_active_replan(self):
+        c = coordinator()
+        for previous in (None, self.replay(50, limits=self.limits)):
+            with self.subTest(running=previous is not None):
+                c.data = previous
+                r = self.replay(50, instance=c)
+                self.assertTrue(any(w['mode'] == HOME for w in r.planned_battery_mode_windows))
+                self.assertEqual(r.battery_strategy, OFF)
+                self.assertEqual([x['mode'] for x in r.planned_battery_mode_schedule], [OFF])
+                self.assertEqual(r.battery_planner_engine_reason, 'missing_battery_dc_limits')
+
+    def test_zero_on_either_configuration_field_disables_commands(self):
+        for charge, discharge in ((0, 0), (0, 6), (4, 0)):
+            with self.subTest(charge=charge, discharge=discharge):
+                result = self.replay(50, limits=dict(battery_dc_charge_limit_kw=charge,
+                                                     battery_dc_discharge_limit_kw=discharge))
+                self.assertEqual(result.battery_strategy, OFF)
+                self.assertTrue(result.planned_battery_mode_windows)
+                self.assertEqual(result.battery_planner_engine_reason, 'missing_battery_dc_limits')
+
+    def test_standby_without_proof_does_not_start_on_old_soc(self):
+        r = self.replay(50, limits=self.limits, age=13*3600)
+        self.assertEqual(r.battery_strategy, OFF)
+        self.assertEqual(r.battery_planner_engine_reason, 'waiting_for_battery_soc')
+
+    def test_no_power_bounds_do_not_use_forecast_as_safety_limit(self):
+        for price, net, mode, stock in ((.65, -2, HOME, 3.1), (-.2, 0, GRID, 6.)):
+            with self.subTest(mode=mode):
+                rows = EconomicTest().slots((price, net), (.2, -1))
+                now = rows[0]['start']
+                plan, why = dispatch(rows, now, stock, 10., 2., 2.5, 3., .02,
+                                     sample_at=now - timedelta(seconds=5), soc_step=1.)
+                self.assertEqual(plan[0]['mode'], mode)
+                self.assertTrue(all(w['execute_until'] == w['start'] for w in plan))
+                self.assertEqual(why, 'missing_battery_dc_limits')
+
+
+class GridWakeTest(unittest.TestCase):
+    start = StandbyTest.start.replace(hour=13, minute=0)
+
+    def setUp(self):
+        from types import SimpleNamespace
+        self.c = coordinator()
+        self.old = self.start - timedelta(hours=13)
+        self.mode = SimpleNamespace(state='Accu uit', attributes={},
+                                    last_changed=self.start - timedelta(hours=12))
+        self.c.hass = SimpleNamespace(data={}, states={'select.mode': self.mode})
+        self.options: dict[str, object] = dict(ApxCapacityTest.limits, battery_grid_cutoff_mode='select.mode')
+        self.c._soc_observation('sensor.soc', 21, self.old-timedelta(minutes=1), False, self.start)
+
+    def tick(self, elapsed, soc=20, changed=None, restored=False):
+        now = self.start + timedelta(seconds=elapsed)
+        sample = self.c._soc_observation('sensor.soc', soc, changed or self.old, restored, now)
+        self.c.data = replay_full_plan(timestamp=now.isoformat(), soc=soc, profit=.02,
+            reserve=20, max_charge=2.5, soc_step=1, tax_deduction=.12, isolated_cycles=True,
+            live_battery_replan=True, sample_at=sample, legacy_options=self.options, instance=self.c)[2]
+        return self.c.data
+
+    def test_cold_start_uses_available_soc_only_after_fault_clear(self):
+        for delta, expected in ((-60, GRID), (0, OFF), (60, OFF)):
+            with self.subTest(delta=delta):
+                self.setUp()
+                self.c._soc_seen = None
+                self.options.update(battery_dc_charge_limit_kw=6., battery_dc_discharge_limit_kw=6.,
+                                    battery_fault_sensor='sensor.fault')
+                self.c.hass.states['sensor.fault'] = Mock(
+                    state='0', attributes={}, last_changed=self.old + timedelta(seconds=delta))
+                self.assertEqual(self.tick(0).battery_strategy, expected)
+                self.assertIsNone(self.c._soc_seen[3])
+
+    def test_start_across_planned_quarters_keeps_original_deadline(self):
+        for elapsed in (840, 900, 1439):
+            if elapsed >= 900:
+                self.mode.state = 'Accu laden net'
+                self.mode.last_changed = self.start + timedelta(seconds=850)
+            result = self.tick(elapsed)
+            self.assertEqual(result.battery_strategy, GRID)
+            windows = result.planned_battery_mode_windows
+            active = [w for w in windows if w['execute_until'] != w['start']]
+            self.assertTrue(all(w['mode'] == GRID for w in active))
+            self.assertEqual(datetime.fromisoformat(active[-1]['execute_until']),
+                             self.start + timedelta(seconds=1440))
+        self.assertEqual(self.tick(1440).battery_strategy, OFF)
+
+    def test_no_extension_past_gap_or_unplanned_quarter(self):
+        for mode, gap in ((OFF, 0), (HOME, 0), (GRID, 1)):
+            with self.subTest(mode=mode, gap=gap):
+                self.setUp()
+                self.c.config_entry = Mock(data={}, options=self.options)
+                self.c._soc_observation('sensor.soc', 20, self.old, False, self.start)
+                def slot(offset, end, action):
+                    start = (self.start + timedelta(seconds=offset)).isoformat()
+                    return dict(start=start, end=(self.start + timedelta(seconds=end)).isoformat(),
+                                execute_until=start, mode=action, price=.15)
+                windows = [slot(0, 60, GRID), slot(60 + gap, 960, mode)]
+                reason = self.c._grid_wake(windows, 'waiting_for_battery_soc', self.start,
+                                          self.old, 20, 10, 2, (6., 6.), OFF, None)
+                self.assertEqual(reason, 'waiting_for_battery_soc')
+                self.assertTrue(all(w['execute_until'] == w['start'] for w in windows))
+
+    def test_grid_wakes_once_and_never_extends_without_new_soc(self):
+        deadline = (self.start + timedelta(seconds=600)).timestamp()
+        for elapsed in (0, 300, 500):
+            if elapsed:
+                self.mode.state = 'Accu laden net'
+                self.mode.last_changed = self.start + timedelta(seconds=60)
+            result = self.tick(elapsed, changed=self.old+timedelta(seconds=elapsed))
+            self.assertEqual(result.battery_strategy, GRID)
+            self.assertEqual(result.battery_planner_engine_reason, 'awaiting_start_feedback')
+            first = result.planned_battery_mode_windows[0]
+            self.assertEqual(datetime.fromisoformat(str(first['execute_until'])).timestamp(), deadline)
+        self.assertEqual(self.tick(600, changed=self.old+timedelta(seconds=500)).battery_strategy, OFF)
+        self.mode.state = 'Accu uit'
+        self.assertEqual(self.tick(1200, changed=self.old+timedelta(seconds=500)).battery_strategy, OFF)
+
+    def test_jump_replans_and_full_stops(self):
+        self.assertEqual(self.tick(0).battery_strategy, GRID)
+        self.mode.state = 'Accu laden net'
+        result = self.tick(500.2, 45, self.start + timedelta(seconds=500.2))
+        self.assertEqual(result.battery_soc_percent, 45)
+        self.assertEqual(result.battery_planner_engine_reason, 'forecast_cost')
+        self.assertEqual(result.battery_strategy, GRID)
+        self.assertEqual(self.tick(530, 100, self.start+timedelta(seconds=530)).battery_strategy, OFF)
+
+    def test_soc_events_refresh_on_real_change_not_formatting(self):
+        from test_household_flows import load_runtime
+        runtime, _, _ = load_runtime()
+        refresh = runtime._battery_source_requires_refresh
+        for old, new in (('20', '45'), ('82', '46'), ('52', '53'), ('90', '100'), ('20', 'unknown')):
+            with self.subTest(old=old, new=new):
+                self.assertTrue(refresh(old, new, (20.,)))
+        self.assertFalse(refresh('20', '20.0', (20.,)))
+        self.assertFalse(refresh('20', '45', ()))
+
+    def test_no_blind_start(self):
+        for case in ('no bounds', 'no cutoff', 'restored', 'wrong mode', 'fault'):
+            with self.subTest(case=case):
+                self.setUp()
+                if case == 'no bounds':
+                    self.options = dict(battery_grid_cutoff_mode='select.mode')
+                if case == 'no cutoff':
+                    self.options = dict(ApxCapacityTest.limits)
+                if case == 'wrong mode':
+                    self.mode.state = 'Accu ontladen'
+                if case == 'fault':
+                    self.options['battery_fault_sensor'] = 'sensor.fault'
+                    self.c.hass.states['sensor.fault'] = Mock(state='411', attributes={}, last_changed=self.old)
+                self.assertEqual(self.tick(0, restored=case == 'restored').battery_strategy, OFF)
+
+    def test_restart_does_not_repeat_a_start(self):
+        self.assertEqual(self.tick(0).battery_strategy, GRID)
+        self.c._store_battery_cycle_state_snapshot(self.start)
+        old, self.c = self.c, coordinator()
+        self.c.hass, self.c.config_entry = old.hass, old.config_entry
+        self.c._restore_recent_battery_cycle_state()
+        self.assertEqual(self.tick(1500).battery_strategy, OFF)
+
+
+class DischargeFeedbackTest(unittest.TestCase):
+    start = StandbyTest.start
+
+    def setUp(self):
+        from types import SimpleNamespace
+        self.c = coordinator()
+        self.c._soc_observation('sensor.soc', 51, self.start-timedelta(minutes=1), False, self.start)
+        self.states = {}
+        self.options: dict[str, object] = dict(ApxCapacityTest.limits)
+        for name, value, unit in [('fault', 0, None), ('running_status', 1, None),
+                                  ('discharge_power', 200, 'W'), ('discharged_energy', 120, 'kWh')]:
+            entity = 'sensor.' + name
+            self.options['battery_' + name + '_sensor'] = entity
+            self.states[entity] = SimpleNamespace(state=str(value), attributes={'unit_of_measurement': unit},
+                last_changed=self.start-timedelta(minutes=1), last_reported=self.start)
+        self.c.hass = SimpleNamespace(states=self.states)
+
+    def tick(self, seconds, soc=50, fresh=True, meter_fresh=True):
+        now = self.start + timedelta(seconds=seconds)
+        if fresh:
+            self.states['sensor.discharge_power'].last_reported = now
+        if meter_fresh:
+            self.states['sensor.discharged_energy'].last_reported = now
+        stamp = self.c._soc_observation('sensor.soc', soc, now, False, now)
+        self.c.data = replay_full_plan(timestamp=now.isoformat(), soc=soc, profit=.02,
+            reserve=20, soc_step=1, isolated_cycles=True, live_battery_replan=True,
+            sample_at=stamp, instance=self.c, legacy_options=self.options)[2]
+        return self.c.data
+
+    def test_running_low_load_bridges_soc_step_without_inventing_a_sample(self):
+        for seconds in range(0, 1830, 30):
+            data = self.tick(seconds)
+            self.assertEqual(data.battery_strategy, HOME, seconds)
+            self.assertEqual(data.planned_battery_mode_schedule[0]['mode'], HOME, seconds)
+            self.assertEqual(self.c._soc_seen[3], self.start)
+            if seconds >= 1440:
+                end = datetime.fromisoformat(data.planned_battery_mode_windows[0]['execute_until'])
+                self.assertLessEqual(end, self.start+timedelta(seconds=seconds+90))
+        self.assertEqual(self.tick(1830, soc=49).battery_strategy, HOME)
+
+    def delayed_meter_session(self):
+        meter = self.states['sensor.discharged_energy']
+        for seconds in range(0, 2130, 30):
+            if seconds == 900:
+                meter.state = '120.1'
+                meter.last_changed = meter.last_reported = self.start + timedelta(seconds=seconds)
+            self.tick(seconds, meter_fresh=False)
+        end = datetime.fromisoformat(self.c.data.planned_battery_mode_windows[0]['execute_until'])
+        return end
+
+    def test_duplicate_after_silence_cannot_release_elapsed_budget(self):
+        from copy import deepcopy
+        end = self.delayed_meter_session()
+        self.assertGreater(end, self.start + timedelta(seconds=2130))
+        self.assertLess(end, self.start + timedelta(seconds=2155))
+        baseline = deepcopy(self.c)
+        for seconds in (2130, 2140):
+            data = self.tick(seconds)
+            with self.subTest(seconds=seconds):
+                renewed = datetime.fromisoformat(data.planned_battery_mode_windows[0]['execute_until'])
+                self.assertLessEqual(renewed, end)
+        self.c = baseline
+        self.states = self.c.hass.states
+        meter = self.states['sensor.discharged_energy']
+        meter.state = '120.2'
+        meter.last_changed = end
+        self.assertEqual(self.tick((end-self.start).total_seconds()).battery_strategy, OFF)
+
+    def test_change_only_meter_credits_only_confirmed_elapsed_time(self):
+        meter = self.states['sensor.discharged_energy']
+        meter.last_reported = self.start - timedelta(minutes=1)
+        for seconds in range(0, 2190, 30):
+            if seconds == 900:
+                meter.state = '120.1'
+                meter.last_changed = meter.last_reported = self.start + timedelta(seconds=seconds)
+            data = self.tick(seconds, meter_fresh=False)
+            if seconds <= 1800:
+                self.assertEqual(data.battery_strategy, HOME, seconds)
+                self.assertEqual(self.c._soc_seen[3], self.start)
+            if seconds >= 2160:
+                self.assertEqual(data.battery_strategy, OFF, seconds)
+
+    def test_no_step_or_replayed_step_is_not_evidence(self):
+        for change in (False, True):
+            with self.subTest(change=change):
+                self.setUp()
+                for seconds in range(0, 1500, 30):
+                    if seconds == 900 and change:
+                        self.states['sensor.discharged_energy'].state = '120.1'
+                    data = self.tick(seconds, meter_fresh=False)
+                self.assertEqual(data.battery_strategy, OFF)
+
+    def test_no_extension_with_stalled_telemetry_or_after_expiry(self):
+        for seconds in range(0, 1500, 30):
+            self.assertEqual(self.tick(seconds).battery_strategy, HOME, seconds)
+        self.assertEqual(self.tick(1500, fresh=False).battery_strategy, OFF)
+        self.assertEqual(self.tick(1530).battery_strategy, OFF)
+
+
+    def test_bad_feedback_cannot_renew_expiring_command(self):
+        from copy import deepcopy
+        for seconds in range(0, 1470, 30):
+            self.assertEqual(self.tick(seconds).battery_strategy, HOME, seconds)
+        self.assertIsNotNone(self.c._discharge_trace)
+        baseline = self.c
+        for failure in ('status', 'stale_meter', 'meter_reset', 'meter_jump', 'meter_unit', 'power_unit',
+                        'restored', 'fault', 'missing', 'gap', 'restart', 'expired', 'control'):
+            with self.subTest(failure=failure):
+                self.c = deepcopy(baseline)
+                self.states = self.c.hass.states
+                meter = self.states['sensor.discharged_energy']
+                elapsed = 1470
+                if failure == 'status':
+                    self.states['sensor.running_status'].state = '0'
+                elif failure == 'stale_meter':
+                    meter.last_reported = self.start
+                elif failure == 'meter_reset':
+                    meter.state = '119'
+                elif failure == 'meter_jump':
+                    meter.state = '121'
+                elif failure == 'meter_unit':
+                    meter.attributes['unit_of_measurement'] = 'Wh'
+                elif failure == 'power_unit':
+                    self.states['sensor.discharge_power'].attributes['unit_of_measurement'] = 'kW'
+                elif failure == 'restored':
+                    meter.attributes['restored'] = True
+                elif failure == 'fault':
+                    self.states['sensor.fault'].state = '411'
+                elif failure == 'missing':
+                    del self.states['sensor.discharged_energy']
+                elif failure == 'gap':
+                    elapsed = 1500
+                elif failure == 'restart':
+                    self.c._discharge_trace = None
+                elif failure == 'expired':
+                    elapsed = 1530
+                self.assertEqual(self.tick(elapsed, meter_fresh=failure not in ('stale_meter', 'missing')).battery_strategy,
+                                 HOME if failure == 'control' else OFF)
+
+
+class IndependentStopTest(unittest.TestCase):
+    """Rolling APX simulation: actual stored energy is separate from sensor values."""
+
+    def run_load(self, offset=0., step=30, mode='alleen ontladen', freeze=False,
+                 spike=False, floor=2., power=True, restored=False, dc=.2, initial=50,
+                 hardware_cutoff=False):
+        from math import ceil, floor as truncate
+        from types import SimpleNamespace
+        case = DischargeFeedbackTest()
+        case.setUp()
+        c = case.c
+        c.config_entry = SimpleNamespace(data={}, options=case.options.copy())
+        if mode:
+            c.planner_entry.options['battery_home_cutoff_mode'] = 'select.mode'
+            case.states['select.mode'] = SimpleNamespace(state=mode, attributes={'restored': restored},
+                                                         last_changed=case.start)
+        meter = case.states['sensor.discharged_energy']
+        watts = case.states['sensor.discharge_power']
+        actual = initial / 10
+        prev = OFF
+        for elapsed in range(0, 86400, step):
+            now = case.start + timedelta(seconds=elapsed)
+            rate = 6. if spike and elapsed >= 1500 else dc
+            soc = initial if freeze else ceil(actual * 10 - 1e-8)
+            stamp = c._soc_observation('sensor.soc', soc, now, False, now)
+            if power:
+                watts.last_reported = now
+            watts.state = str(rate * 1000)
+            value = str(120 + truncate((initial / 10 - actual + offset)*10 + 1e-8)/10)
+            if value != meter.state:
+                meter.state = value
+                meter.last_changed = meter.last_reported = now
+            slot = dict(start=now, end=now+timedelta(minutes=15), price_known=True,
+                        demand_known=True, net_kw=-dc*ETA, import_price=.45)
+            rows, reason = dispatch([slot], now, soc/10, 10., floor, 2.5, 3., .02,
+                        continuing=prev, reference=.1, sample_at=stamp, soc_step=1., dc_limits=(6., 6.))
+            args = now, stamp, soc, 1., 10., floor, (6., 6.), 3., prev
+            reason = c._extend_discharge(rows, reason, *args)
+            c._standby_start(rows, reason, *args)
+            duration = (datetime.fromisoformat(rows[0]['execute_until']) - now).total_seconds()
+            self.assertGreaterEqual(duration, 0.)
+            if soc <= 20:
+                self.assertEqual(duration, 0.)
+            if duration:
+                self.assertEqual(rows[0]['mode'], HOME)
+            # Run the unprotected control as well: sampling is not a hardware limit.
+            spent = rate * min(step, duration) / 3600
+            if hardware_cutoff:
+                spent = min(spent, max(0., actual - floor))
+            actual -= spent
+            if duration <= step:
+                return round((elapsed+duration)/60, 3), round(actual*10, 4)
+            prev = HOME
+        self.fail('no stop within a day')
+
+    def test_hardware_cutoff_is_distinct_from_sampled_stop(self):
+        for load in (.2, 6.):
+            with self.subTest(dc=load):
+                raw_time, raw_soc = self.run_load(step=37, dc=load)
+                self.assertLess(raw_soc, 20.)
+                stop_time, soc = self.run_load(step=37, dc=load, hardware_cutoff=True)
+                self.assertEqual(soc, 20.)
+                self.assertEqual(raw_time, stop_time)
+                self.assertGreaterEqual(stop_time, 180 / load)
+                self.assertLessEqual(stop_time, 180 / load + 37 / 60)
+
+    def test_change_only_meter_reaches_floor_without_early_stop(self):
+        for phase in (0., .024, .05, .098):
+            with self.subTest(phase=phase):
+                self.assertEqual(self.run_load(phase), (900., 20.))
+
+    def test_no_protected_extension_without_confirmed_profile(self):
+        for change in (dict(mode=None), dict(mode='Accu uit'), dict(restored=True),
+                       dict(power=False), dict(step=56), dict(floor=2.1)):
+            with self.subTest(change=change):
+                self.assertLessEqual(self.run_load(**change)[0], 24.)
+        self.assertEqual(self.run_load(initial=21)[0], 0.)
+
+    def test_frozen_soc_cannot_run_indefinitely(self):
+        self.assertLessEqual(self.run_load(freeze=True)[0], 60.)
+        self.assertLess(self.run_load(freeze=True, spike=True)[0], 30.)
+
+    def test_rolling_session_needs_continuous_mode_and_feedback(self):
+        from types import SimpleNamespace
+        from copy import deepcopy
+        s = DischargeFeedbackTest()
+        s.setUp()
+        s.options['battery_home_cutoff_mode'] = 'select.mode'
+        s.states['select.mode'] = SimpleNamespace(state='alleen ontladen', attributes={}, last_changed=s.start)
+        s.tick(0)
+        original = deepcopy(s.states)
+        for loss in ('none', 'switch', 'restored', 'gap', 'missing', 'fault', 'power', 'meter', 'status'):
+            with self.subTest(loss=loss):
+                s.states.clear()
+                s.states.update(deepcopy(original))
+                s.c._discharge_trace = None
+                now = s.start + timedelta(seconds=30)
+                row = dict(mode=HOME, start=s.start.isoformat(), end=(now+timedelta(minutes=10)).isoformat(),
+                           execute_until=now.isoformat())
+                args = s.start, 50, 1., 10., 2., (6., 6.), 3.
+                s.c._extend_discharge([row], 'forecast_cost', s.start, *args, OFF)
+                if loss == 'gap':
+                    now += timedelta(seconds=30)
+                if loss != 'power':
+                    s.states['sensor.discharge_power'].last_reported = now
+                if loss == 'switch':
+                    s.states['select.mode'].last_changed = now
+                elif loss == 'restored':
+                    s.states['select.mode'].attributes['restored'] = True
+                elif loss == 'missing':
+                    s.states.pop('select.mode')
+                elif loss == 'fault':
+                    s.states['sensor.fault'].state = '1'
+                elif loss == 'meter':
+                    s.states['sensor.discharged_energy'].state = '119'
+                elif loss == 'status':
+                    s.states['sensor.running_status'].state = '0'
+                row['start'] = row['execute_until'] = now.isoformat()
+                s.c._extend_discharge([row], 'forecast_cost', now, *args, HOME)
+                self.assertEqual(row['execute_until'] != row['start'], loss == 'none')
+
+    def test_stop_before_opposite_command(self):
+        s = DischargeFeedbackTest()
+        s.setUp()
+        self.assertEqual(s.tick(0).battery_strategy, HOME)
+        now = s.start + timedelta(seconds=30)
+        stamp = s.c._soc_observation('sensor.soc', 20, now, False, now)
+        row = dict(mode=GRID, start=now.isoformat(), execute_until=(now+timedelta(minutes=10)).isoformat())
+        args = now, stamp, 20, 1., 10., 2., (6., 6.), 3.
+        s.c._standby_start([row], 'forecast_cost', *args, HOME)
+        self.assertEqual(row['execute_until'], row['start'])
+        row['execute_until'] = (now+timedelta(minutes=10)).isoformat()
+        s.c._standby_start([row], 'forecast_cost', *args, OFF)
+        self.assertEqual(row['execute_until'], row['start'])
+        for delay in (1, 299, 300):
+            at = now + timedelta(seconds=delay)
+            row.update(start=at.isoformat(), execute_until=(at + timedelta(minutes=10)).isoformat())
+            s.c._standby_start([row], 'forecast_cost', at, *args[1:], OFF)
+            self.assertEqual(row['execute_until'] != row['start'], delay == 300)
+
+    def test_stop_after_expired_charge_before_home(self):
+        s = DischargeFeedbackTest()
+        s.setUp()
+        from types import SimpleNamespace
+        s.c.config_entry = SimpleNamespace(data={}, options=s.options)
+        now = s.start
+        stamp = s.c._soc_observation('sensor.soc', 75, now, False, now)
+        for delta, mode in ((0, GRID), (605, HOME), (899, HOME), (900, HOME)):
+            at = now + timedelta(seconds=delta)
+            row = dict(mode=mode, start=at.isoformat(),
+                       execute_until=(at + timedelta(minutes=10)).isoformat())
+            s.c._standby_start([row], 'forecast_cost', at, stamp, 75, 1., 10., 2., (6., 6.), 3., OFF)
+            self.assertEqual(row['execute_until'] != row['start'], delta in (0, 900))
+
+
+class RecordedDispatchTest(unittest.TestCase):
+    def test_recorded_commands_match_forecast_and_physical_limits(self):
+        import json
+        from pathlib import Path
+        sources = 0
+        active = 0
+        for path in sorted(Path(__file__).with_name('fixtures').glob('battery_*.json')):
+            with self.subTest(snapshot=path.name):
+                raw = json.loads(path.read_text())
+                data = raw.get('attributes', raw.get('plan', raw))
+                if path.name == 'battery_2026_11_11_evening_gap.json':
+                    continue  # synthetic unit scenario, not an HA snapshot
+                data = {k: v['items'] if isinstance(v, dict) and 'items' in v else v
+                        for k, v in data.items()}
+                sources += 1
+                start = max(datetime.fromisoformat(data[key][0]['start']) for key in
+                            ('upcoming_energy_price_windows', 'estimated_hourly_home_demand'))
+                now, slots, result = replay_full_plan(
+                    fixture_data=data, timestamp=start.isoformat(), sample_at=start, soc=68, reserve=60,
+                    max_charge=2.5, profit=.02, isolated_cycles=True, live_battery_replan=True,
+                    legacy_options=dict(battery_dc_charge_limit_kw=2.5,
+                                        battery_dc_discharge_limit_kw=3 / ETA),
+                    snapshot_exports=bool(data.get('upcoming_export_price_windows')))
+                forecast = result.planned_battery_mode_windows
+                schedule = result.planned_battery_mode_schedule
+                self.assertTrue(forecast)
+                self.assertEqual(schedule[-1]['mode'], OFF)
+                self.assertEqual(datetime.fromisoformat(schedule[0]['at']), now)
+                cursor = now
+                draw = fill = 0.
+                expected = []
+                for w in forecast:
+                    begin, end, stop = (datetime.fromisoformat(w[k]) for k in ('start','end','execute_until'))
+                    self.assertEqual(begin, cursor)
+                    self.assertLess(begin, end)
+                    self.assertTrue(begin <= stop <= end)
+                    cursor = end
+                    if stop == begin:
+                        continue
+                    source = next(s for s in slots if s['start'] <= begin < s['end'])
+                    self.assertTrue(source['price_known'])
+                    self.assertLessEqual(end, source['end'])
+                    self.assertLessEqual(stop, now + timedelta(seconds=960))
+                    self.assertIn(w['mode'], (HOME, SUN, GRID))
+                    hours = (stop - begin).total_seconds() / 3600
+                    if w['mode'] == HOME:
+                        draw += hours * 3 / ETA
+                    else:
+                        fill += hours * 2.5 * ETA
+                    expected.append((begin,stop,w['mode']))
+                self.assertGreaterEqual(6.8 - draw, 6 - 1e-8)
+                self.assertLessEqual(6.8 + fill, 10 + 1e-8)
+                delivered = 0.
+                for a, b in zip(schedule, schedule[1:]):
+                    begin, end = (datetime.fromisoformat(t['at']) for t in (a,b))
+                    self.assertLess(begin, end)
+                    if a['mode'] == OFF:
+                        continue
+                    delivered += (end - begin).total_seconds()
+                    self.assertEqual((end - begin).total_seconds(), sum(
+                        (y-x).total_seconds() for x,y,m in expected if m == a['mode'] and begin <= x < y <= end))
+                self.assertEqual(delivered, sum((y-x).total_seconds() for x,y,_ in expected))
+                active += bool(delivered)
+        self.assertGreaterEqual(sources, 35)
+        self.assertGreater(active, 0)

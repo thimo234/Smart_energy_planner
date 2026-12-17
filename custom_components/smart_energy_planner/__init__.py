@@ -27,6 +27,12 @@ from .const import (
     CONF_EXPORT_PRICE_SENSOR,
     CONF_PLANNER_KIND,
     CONF_BATTERY_SOC_SENSOR,
+    CONF_BATTERY_FAULT_SENSOR,
+    CONF_BATTERY_GRID_CUTOFF_MODE,
+    CONF_BATTERY_HOME_CUTOFF_MODE,
+    CONF_BATTERY_RUNNING_STATUS_SENSOR,
+    CONF_BATTERY_DISCHARGE_POWER_SENSOR,
+    CONF_BATTERY_DISCHARGED_ENERGY_SENSOR,
     CONF_BATTERY_MIN_SOC_PERCENT,
     CONF_BATTERY_NO_CHARGE_MIN_SOC_PERCENT,
     CONF_PRICE_SENSOR,
@@ -159,20 +165,32 @@ async def _async_setup_planner(hass, entry, shared=None):
         tracked_entities.append(_entity_id(CONF_SOLCAST_TODAY_SENSOR))
         tracked_entities.append(_entity_id(CONF_SOLCAST_TOMORROW_SENSOR))
         tracked_entities.append(_entity_id(CONF_BATTERY_SOC_SENSOR))
+        tracked_entities.append(_entity_id(CONF_BATTERY_FAULT_SENSOR))
     if planner_kind == PLANNER_KIND_BATTERY:
         tracked_entities.append(_entity_id(CONF_TOTAL_ENERGY_SENSOR))
-        tracked_entities.append(_entity_id(CONF_DEMAND_FORECAST_SENSOR))
+        tracked_entities.extend((_entity_id(CONF_DEMAND_FORECAST_SENSOR), _entity_id(CONF_BATTERY_GRID_CUTOFF_MODE)))
     if isinstance(entry, HouseholdOverview):
         tracked_entities.extend([_entity_id(CONF_EXPORT_PRICE_SENSOR), _entity_id(CONF_SOLCAST_TODAY_SENSOR)])
     # Demand learning uses completed Recorder history, refreshed hourly. The
     # regular coordinator interval checks source health; avoid recomputing a
     # three-day forecast on every appliance meter tick. Prices still trigger it.
 
+    feedback_entities = tuple(_entity_id(k) for k in (
+        CONF_BATTERY_RUNNING_STATUS_SENSOR, CONF_BATTERY_DISCHARGE_POWER_SENSOR,
+        CONF_BATTERY_DISCHARGED_ENERGY_SENSOR)) if planner_kind == PLANNER_KIND_BATTERY else ()
+    if feedback_entities and all(feedback_entities):
+        tracked_entities.extend(feedback_entities)
+        tracked_entities.append(_entity_id(CONF_BATTERY_HOME_CUTOFF_MODE))
     tracked = [entity_id for entity_id in tracked_entities if entity_id]
     _LOGGER.info("Smart Energy Planner: tracking state changes for entities: %s", tracked)
 
     is_battery = planner_kind == PLANNER_KIND_BATTERY
     soc_entity = _entity_id(CONF_BATTERY_SOC_SENSOR) if is_battery else None
+    fault_entity = _entity_id(CONF_BATTERY_FAULT_SENSOR) if is_battery else None
+    feedback_enabled = bool(fault_entity and feedback_entities and all(feedback_entities))
+    urgent = {fault_entity, _entity_id(CONF_BATTERY_GRID_CUTOFF_MODE) if is_battery else None}
+    if feedback_enabled:
+        urgent.update((feedback_entities[0], _entity_id(CONF_BATTERY_HOME_CUTOFF_MODE)))
     soc_limits = ()
     if soc_entity:
         min_soc = float(merged.get(CONF_BATTERY_MIN_SOC_PERCENT, DEFAULT_BATTERY_MIN_SOC_PERCENT))
@@ -187,8 +205,8 @@ async def _async_setup_planner(hass, entry, shared=None):
         if is_battery:
             old = old_state.state if old_state is not None else None
             new = new_state.state if new_state is not None else None
-            if not _battery_source_requires_refresh(
-                old, new, soc_limits if entity_id == soc_entity else ()
+            if entity_id not in urgent and not _battery_source_requires_refresh(
+                old, new, soc_limits if entity_id == soc_entity else (),
             ):
                 return
         elif new_state is None and shared is None:
@@ -243,6 +261,9 @@ async def _async_setup_planner(hass, entry, shared=None):
             _LOGGER.info("Smart Energy Planner backup recovery: no data yet, triggering refresh")
             hass.async_create_task(coordinator.async_request_refresh())
             return
+        if feedback_enabled and getattr(data, 'battery_strategy', None) == 'ontladen':
+            hass.async_create_task(coordinator.async_request_refresh())
+            return
         errors = getattr(data, "source_errors", None)
         if errors:
             _LOGGER.info(
@@ -267,7 +288,7 @@ async def _async_setup_planner(hass, entry, shared=None):
 def _battery_source_requires_refresh(
     old: str | None, new: str | None, soc_limits: tuple[float, ...],
 ) -> bool:
-    """Leave ordinary changes for the poll; react to health and safety edges."""
+    """Replan on every numeric SOC change, but not repeated sensor reports."""
     if not soc_limits:
         missing = (None, STATE_UNKNOWN, STATE_UNAVAILABLE)
         return (old in missing) != (new in missing)
@@ -282,8 +303,7 @@ def _battery_source_requires_refresh(
     previous, current = soc(old), soc(new)
     if previous is None or current is None:
         return (previous is None) != (current is None)
-    return (previous < 100 <= current
-            or any(current <= limit < previous for limit in soc_limits))
+    return previous != current
 
 
 async def _async_setup_household(hass, entry):

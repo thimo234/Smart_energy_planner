@@ -24,6 +24,7 @@ from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 from homeassistant.util import dt as dt_util
 
+from .battery_dispatch import dispatch, OFF, SUN, GRID, HOME, ETA, STOP_GUARD
 from .battery_forecast import (
     align_price_responsive_demand_to_cheap_hours,
     build_energy_balance_slots,
@@ -66,9 +67,17 @@ from .const import (
     CONF_BATTERY_CAPACITY_KWH,
     CONF_BATTERY_MAX_CHARGE_KW,
     CONF_BATTERY_MAX_DISCHARGE_KW,
+    CONF_BATTERY_DC_CHARGE_LIMIT_KW,
+    CONF_BATTERY_DC_DISCHARGE_LIMIT_KW,
     CONF_BATTERY_MIN_SOC_PERCENT,
     CONF_BATTERY_MIN_PROFIT_PER_KWH,
     CONF_BATTERY_SOC_SENSOR,
+    CONF_BATTERY_FAULT_SENSOR,
+    CONF_BATTERY_GRID_CUTOFF_MODE,
+    CONF_BATTERY_HOME_CUTOFF_MODE,
+    CONF_BATTERY_RUNNING_STATUS_SENSOR,
+    CONF_BATTERY_DISCHARGE_POWER_SENSOR,
+    CONF_BATTERY_DISCHARGED_ENERGY_SENSOR,
     CONF_EXPORT_PRICE_SENSOR,
     CONF_PLANNER_KIND,
     CONF_PRICE_SENSOR,
@@ -235,6 +244,7 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
         if not isinstance(cycle_state, dict):
             return
 
+        self._grid_wake_used = cycle_state.get('grid_wake_used')
         self._window_receipts = window_receipts.restore(
             cycle_state.get('window_receipts'), dt_util.now(), _BATTERY_CYCLE_STATE_MAX_RESTORE_AGE)
         self._partial_pv_stock = cycle_state.get('partial_pv_stock')
@@ -357,6 +367,7 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
         bounded = getattr(self, '_bounded_grid_window', None)
         published, recipe = getattr(self, '_battery_plan_for_revalidation', ((), None))
         runtime_state[_BATTERY_CYCLE_STATE_KEY] = {
+            'grid_wake_used': getattr(self, '_grid_wake_used', None),
             "charge_session_started": bool(getattr(self, "_charge_session_started", False)),
             "charge_source": getattr(self, "_battery_charge_source", None),
             "grid_fill_end": grid_fill_end.isoformat() if grid_fill_end is not None else None,
@@ -411,6 +422,366 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                 state.setdefault(_BATTERY_CYCLE_STATE_KEY, {}).update(updates)
                 await self._async_persist_runtime_state(state)
         return result
+
+    def _extend_discharge(self, windows, reason, now, sample, soc, step, capacity,
+                          floor, limits, discharge, continuing):
+        """Bridge a coarse SOC step, never a start, reversal or a lost session.
+
+        The meter must count gross battery discharge in increments <= 0.1 kWh
+        with <= 60 s lag. Instantaneous W readings alone cannot bound spikes.
+        Default to full-power stop margins. Only the opted-in, observed HOME
+        profile may rely on independent hardware cutoff. Never retime SOC.
+        """
+        prior = getattr(self, '_discharge_trace', None)
+        self._discharge_trace = None
+        seen = getattr(self, '_soc_seen', None)
+        if (not windows or windows[0]['mode'] != HOME or not limits or not sample
+                or not seen or seen[3] != sample or seen[1] != soc
+                or getattr(self, '_wake_permit', None) or getattr(self, '_wake_stopping', None)
+                or reason not in ('forecast_cost', 'waiting_for_battery_soc')):
+            return reason
+        ids = tuple(self._config_entity_id(k) for k in (
+            CONF_BATTERY_RUNNING_STATUS_SENSOR, CONF_BATTERY_DISCHARGE_POWER_SENSOR,
+            CONF_BATTERY_DISCHARGED_ENERGY_SENSOR, CONF_BATTERY_FAULT_SENSOR))
+        if not all(ids) or len(set(ids)) != len(ids) or self._fault_block(sample, now):
+            return reason
+        t = now.timestamp()
+        age = t - sample.timestamp()
+        if not 0 <= age < 3600:
+            return reason
+        running, power, meter = (self.hass.states.get(entity) for entity in ids[:3])
+        for state in (running, power, meter):
+            changed = getattr(state, 'last_changed', None)
+            if (not isinstance(changed, datetime) or not changed.tzinfo
+                    or changed.timestamp() > t or state.attributes.get('restored')):
+                return reason
+        if (_coerce_float(running.state) != 1 or running.last_changed.timestamp() > sample.timestamp()
+                or power.attributes.get('unit_of_measurement') != 'W'
+                or meter.attributes.get('unit_of_measurement') != 'kWh'):
+            return reason
+        for state, max_age in ((power, 25), (meter, 3600)):
+            reported = getattr(state, 'last_reported', None)
+            if (not isinstance(reported, datetime) or not reported.tzinfo
+                    or not state.last_changed.timestamp() <= reported.timestamp() <= t
+                    or t - reported.timestamp() > max_age):
+                return reason
+        draw = max(limits[1], discharge / ETA)
+        watts = _coerce_float(power.state)
+        kwh = _coerce_float(meter.state)
+        if (watts is None or not 0 < watts <= draw * 1000 or kwh is None
+                or not isfinite(kwh) or kwh < 0):
+            return reason
+        # Explicit opt-in for one verified hardware profile. A requested HOME
+        # mode alone is not confirmation. A changed mode breaks continuity.
+        mode_id = self._config_entity_id(CONF_BATTERY_HOME_CUTOFF_MODE)
+        mode = self.hass.states.get(mode_id) if mode_id and mode_id.startswith('select.') else None
+        since = getattr(mode, 'last_changed', None)
+        protected = (capacity == 10. and floor == 2. and limits[1] == 6. and soc > 20
+                     and mode is not None and mode.state == 'alleen ontladen'
+                     and not mode.attributes.get('restored') and isinstance(since, datetime)
+                     and since.tzinfo is not None and since.timestamp() <= t)
+        profile = (mode_id, since.timestamp()) if protected else None
+        key = (ids, seen[0], sample.timestamp(), capacity, floor, draw, step, profile)
+        report = power.last_reported.timestamp()
+        meter_report = meter.last_reported.timestamp()
+        # A new SOC step may have zero software budget near the floor. Keep
+        # only a still-live, independently protected session across that step.
+        rollover = (protected and continuing == HOME and prior and prior[0][:2] == key[:2]
+                    and prior[0][3:] == key[3:] and prior[0][2] < key[2] and age <= 60)
+        if not rollover and (not prior or prior[0] != key or continuing != HOME):
+            if age <= 60 and windows[0]['execute_until'] != windows[0]['start']:
+                self._discharge_trace = (key, age, kwh, t, report, watts, kwh, 0., meter_report, meter_report)
+            return reason
+        (_, delay, base, last, prev_report, prev_w, prev_kwh, integral, prev_meter, confirmed) = prior
+        if (not 0 <= t-last <= 55 or report < prev_report or kwh < prev_kwh
+                or meter_report < prev_meter or (kwh > prev_kwh and (
+                    meter_report <= prev_meter or meter.last_changed.timestamp() <= prev_meter))):
+            return reason
+        if rollover:
+            delay, base, integral = age, kwh, 0.
+        else:
+            integral += max(prev_w, watts) * (t-last) / 3600000
+        delta = kwh - base
+        # A stuck counter or SOC must not extend operation indefinitely.
+        resolution = capacity * max(1., abs(step or 1.)) / 100
+        if abs(integral - delta) > .12 or max(integral, delta) > 2 * resolution + .001:
+            return reason
+        # After a reporting gap, identical replays cannot confirm the gap.
+        # Only a genuine increment can re-establish continuous reporting.
+        if kwh > prev_kwh:
+            confirmed = meter.last_changed.timestamp()
+        elif meter_report - confirmed <= 60:
+            confirmed = meter_report
+        self._discharge_trace = (key, delay, base, t, report, watts, kwh, integral,
+                                 meter_report, confirmed)
+        meter_age = t - confirmed
+        if protected:
+            # The independent inverter cutoff, not the coarse counter, guards
+            # the last SOC step. Neither stale source gets a fresh deadline.
+            until = t + min(90, 3600 - age, 3600 - meter_age)
+        else:
+            # Debit the entire unconfirmed interval at maximum draw, plus lag.
+            if meter_age > 60 and (delta <= 0 or meter.last_changed.timestamp() <= sample.timestamp() + delay):
+                return reason
+            spent = max(integral, delta + .11) / ETA + draw * (delay + 60 + meter_age) / 3600
+            left = capacity * soc / 100 - floor - resolution - spent
+            until = t + min(90, 3600 - age, left * 3600 / draw - STOP_GUARD)
+        if until <= t:
+            return reason
+        # Only lengthen the uninterrupted HOME prefix, not any later start.
+        extended = False
+        for window in windows:
+            start = datetime.fromisoformat(window['start']).timestamp()
+            if window['mode'] != HOME or start >= until:
+                break
+            end = min(until, datetime.fromisoformat(window['end']).timestamp())
+            if end > datetime.fromisoformat(window['execute_until']).timestamp():
+                window['execute_until'] = datetime.fromtimestamp(end, now.tzinfo).isoformat()
+                extended = True
+        return 'forecast_cost' if extended else reason
+
+    def _fault_block(self, sample, now):
+        """Zero clears the veto but cannot renew the SOC observation."""
+        entity = self._config_entity_id(CONF_BATTERY_FAULT_SENSOR)
+        if not entity:
+            return None
+        state = self.hass.states.get(entity)
+        changed = getattr(state, 'last_changed', None)
+        if (state is None or state.attributes.get('restored') or _coerce_float(state.state) != 0
+                or not isinstance(changed, datetime) or not changed.tzinfo
+                or changed.timestamp() > now.timestamp()):
+            return 'battery_fault_or_unknown'
+        if not isinstance(sample, datetime) or not sample.tzinfo or sample.timestamp() <= changed.timestamp():
+            return 'waiting_for_battery_soc'
+        return None
+
+    def _grid_wake(self, windows, reason, now, sample, soc, capacity, floor, limits, continuing, permit):
+        """Use the displayed SOC once while a protected inverter wakes up.
+
+        Only the confirmed APX profile can start from OFF with old telemetry.
+        Never date the reading forward or issue a second start after reload.
+        """
+        seen = getattr(self, '_soc_seen', None)
+        entity = self._config_entity_id(CONF_BATTERY_GRID_CUTOFF_MODE)
+        t = now.timestamp()
+        if (not entity or not entity.startswith('select.') or not limits or not windows
+                or windows[0]['mode'] != GRID or reason != 'waiting_for_battery_soc'
+                or capacity != 10 or floor != 2 or not seen or seen[1] != soc
+                or not 20 <= soc < 100 or (sample and t - sample.timestamp() < 1800)):
+            return reason
+        state = self.hass.states.get(entity)
+        changed = getattr(state, 'last_changed', None)
+        if (not isinstance(changed, datetime) or not changed.tzinfo or changed.timestamp() > t
+                or state.attributes.get('restored')):
+            return reason
+        # The optimizer splits even a single uninterrupted charge at price
+        # boundaries. Count only the contiguous part it actually selected.
+        prefix = []
+        end = t
+        for window in windows:
+            if window['mode'] != GRID or datetime.fromisoformat(window['start']).timestamp() != end:
+                break
+            end = datetime.fromisoformat(window['end']).timestamp()
+            prefix.append((window, end))
+            if end >= t + 600:
+                break
+        if end <= t:
+            return reason
+        profile = (entity, seen[0], soc, limits)
+        if permit:
+            prior, deadline, acknowledged = permit
+            if (prior != profile or continuing != GRID or t >= deadline
+                    or state.state not in ('Accu uit', 'Accu laden net')
+                    or (acknowledged and state.state == 'Accu uit')):
+                return reason
+            deadline = min(deadline, end)
+        else:
+            if (continuing != OFF or state.state != 'Accu uit' or t-changed.timestamp() < STOP_GUARD
+                    or getattr(self, '_grid_wake_used', None) == [seen[0], soc] or end-t < 360):
+                return reason
+            self._grid_wake_used = [seen[0], soc]
+            deadline = min(end, t + 600)
+        self._grid_wake_permit = (profile, deadline, state.state == 'Accu laden net')
+        for window, stop in prefix:
+            window['execute_until'] = datetime.fromtimestamp(min(stop, deadline), now.tzinfo).isoformat()
+            if stop >= deadline:
+                break
+        return 'awaiting_start_feedback'
+
+    def _standby_start(self, windows, reason, now, sample, soc, step, capacity, floor,
+                       limits, discharge, continuing):
+        """Keep the physical stop guard even after an OFF replan or expiry."""
+        t = now.timestamp()
+        last, stopped = getattr(self, '_last_direction', (OFF, 0.))
+        for begin, end, mode in getattr(self, '_released_intervals', ()):
+            if begin <= t and min(t, end) > stopped:
+                last, stopped = mode, min(t, end)
+        if continuing != OFF:
+            last, stopped = continuing, t
+        self._last_direction = last, stopped
+        self._released_intervals = ()
+        result = self._authorize_start(windows, reason, now, sample, soc, step, capacity,
+                                       floor, limits, discharge, continuing)
+        intervals = []
+        for w in windows:
+            if w['execute_until'] == w['start'] or w['mode'] == OFF:
+                continue
+            begin = datetime.fromisoformat(w['start']).timestamp()
+            end = datetime.fromisoformat(w['execute_until']).timestamp()
+            if last != OFF and (last == HOME) != (w['mode'] == HOME) and begin < stopped + STOP_GUARD:
+                self._grid_wake_permit = self._wake_permit = None
+                return self._hold_for_stop(windows)
+            intervals.append((begin, end, w['mode']))
+        self._released_intervals = intervals
+        return result
+
+    def _authorize_start(self, windows, reason, now, sample, soc, step, capacity, floor,
+                       limits, discharge, continuing):
+        """One short HOME command per proven observation, never a repeated probe.
+
+        The optional binary sensor must certify continuous physical isolation
+        since last_changed. A mode request or a zero-watt sample is not proof.
+        Without a qualified source and DC bounds the preview stays passive.
+        """
+        grid_permit = getattr(self, '_grid_wake_permit', None)
+        self._grid_wake_permit = None
+        permit = getattr(self, '_wake_permit', None)
+        self._wake_permit = None  # interrupted attempts cannot resume
+        t = now.timestamp()
+        # On cold start compare the order of the two HA states for a protected
+        # grid start only. This does not grant a fresh SOC or discharge budget.
+        fault_reference = sample
+        seen = getattr(self, '_soc_seen', None)
+        if (sample is None and seen and seen[1] == soc and not permit and windows
+                and windows[0]['mode'] == GRID and reason == 'waiting_for_battery_soc'
+                and self._config_entity_id(CONF_BATTERY_GRID_CUTOFF_MODE)):
+            fault_reference = seen[2]
+        block = self._fault_block(fault_reference, now) if windows or permit else None
+        if block:
+            if permit:
+                self._wake_stopping = (min(t, permit[2]), permit[0][1])
+            return self._hold_for_stop(windows, block)
+        stopping = getattr(self, '_wake_stopping', None)
+        if stopping:
+            stopped_at, entity = stopping
+            if t < stopped_at + STOP_GUARD or not self._isolation_times(entity, stopped_at, t):
+                return self._hold_for_stop(windows)
+            self._wake_stopping = None
+        result = self._evaluate_start(windows, reason, now, sample, soc, step, capacity,
+                                      floor, limits, discharge, continuing, permit)
+        if not permit and windows and windows[0]['mode'] == GRID:
+            return self._grid_wake(windows, result, now, sample, soc, capacity, floor,
+                                   limits, continuing, grid_permit)
+        if permit:
+            profile, _, deadline = permit
+            # The sensor independently publishes OFF at expiry, even without
+            # a coordinator refresh. A late SOC can otherwise reverse that OFF.
+            if (t >= deadline or continuing != HOME or not windows or windows[0]['mode'] != HOME
+                    or windows[0]['execute_until'] == windows[0]['start']):
+                self._wake_permit = None
+                self._wake_stopping = (min(t, deadline), profile[1])
+                return self._hold_for_stop(windows)
+        return result
+
+    @staticmethod
+    def _hold_for_stop(windows, reason='waiting_for_battery_stop'):
+        for window in windows:
+            window['execute_until'] = window['start']
+        return reason
+
+    def _isolation_times(self, entity, earliest, t):
+        proof = self.hass.states.get(entity)
+        if not proof or proof.state != 'on' or proof.attributes.get('restored'):
+            return None
+        since = getattr(proof, 'last_changed', None)
+        reported = getattr(proof, 'last_reported', None)
+        if (not isinstance(since, datetime) or not since.tzinfo
+                or not isinstance(reported, datetime) or not reported.tzinfo
+                or not earliest <= since.timestamp() <= reported.timestamp() <= t
+                or t - reported.timestamp() > 60):
+            return None
+        return since, reported
+
+    def _evaluate_start(self, windows, reason, now, sample, soc, step, capacity, floor,
+                        limits, discharge, continuing, permit):
+        if continuing == HOME and soc is not None and soc * capacity <= floor * 100:
+            return self._hold_for_stop(windows)
+        seen = getattr(self, '_soc_seen', None)
+        if not (sample and seen and seen[3] == sample and seen[1] == soc):
+            return reason
+        key = (seen[0], sample.timestamp())
+        if any(w['execute_until'] != w['start'] for w in windows):
+            self._used_wake_sample = key
+            return reason
+        if (reason != 'waiting_for_battery_soc' or not limits or not windows
+                or windows[0]['mode'] != HOME or not 1800 <= now.timestamp()-key[1] <= 86400):
+            return reason
+        entity = self._config.get('battery_isolated_sensor')
+        loss = self._config.get('battery_standby_loss_w')
+        if (not isinstance(entity, str) or not entity.startswith('binary_sensor.')
+                or isinstance(loss, bool) or not isinstance(loss, (int, float))
+                or not isfinite(loss) or loss <= 0):
+            return reason
+        profile = (key, entity, loss, limits, capacity, floor, discharge, step)
+        t = now.timestamp()
+        first = windows[0]
+        end = datetime.fromisoformat(first['end']).timestamp()
+        if getattr(self, '_used_wake_sample', None) == key:
+            if not permit or permit[0] != profile or continuing != HOME:
+                return reason
+            start, deadline = permit[1:]
+            if not start <= t < deadline:
+                return reason
+            deadline = min(deadline, end)
+        else:
+            if continuing != OFF or end - t < 360:
+                return reason
+            times = self._isolation_times(entity, key[1], t)
+            if not times:
+                return reason
+            since, reported = times
+            # Bound all time before isolation at full power, then idle loss,
+            # then a six-minute discharge and delayed stop at full power.
+            draw = max(limits[1], discharge / ETA)
+            uncertainty = capacity * max(1., abs(step or 0.)) / 100
+            unobserved = since.timestamp() - key[1] + (t - reported.timestamp())
+            drain = draw * (unobserved + 360 + STOP_GUARD) / 3600
+            drain += loss * (t-since.timestamp()) / 3600000
+            if capacity * soc / 100 - uncertainty - drain <= floor:
+                return reason
+            start, deadline = t, t + 360
+            self._used_wake_sample = key
+        self._wake_permit = (profile, start, deadline)
+        first['execute_until'] = datetime.fromtimestamp(deadline, now.tzinfo).isoformat()
+        return 'awaiting_start_feedback'
+
+    def _soc_observation(self, entity, percent, changed, restored, now):
+        """Only a numeric transition observed in this session grants a new budget."""
+        prior = getattr(self, '_soc_seen', None)
+        if (percent is None or restored or changed is None or changed.tzinfo is None
+                or changed.timestamp() > now.timestamp()):
+            self._soc_seen = None
+            return None
+        # Do not let a delayed packet reset the baseline, even across a gap.
+        if not hasattr(self, '_soc_high_water'):
+            self._soc_high_water = {}
+        stamp = changed.timestamp()
+        high = self._soc_high_water.get(entity)
+        if high is not None and stamp <= high:
+            if stamp == high and prior and prior[0] == entity and prior[1] == percent:
+                return prior[3]
+            self._soc_seen = None
+            return None
+        self._soc_high_water[entity] = stamp
+        sample = None
+        if prior and prior[0] == entity:
+            if percent == prior[1]:
+                sample = prior[3]
+            elif changed.timestamp() > prior[2].timestamp():
+                sample = changed
+                self._grid_wake_used = None
+        self._soc_seen = (entity, percent, changed, sample)
+        return sample
 
     async def _async_refresh_plan(self) -> PlannerResult:
         """Fetch data and calculate planner output."""
@@ -580,13 +951,15 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                 default=_coerce_float(solar_tomorrow_state.state, default=0.0) if solar_tomorrow_state else 0.0,
             )
             battery_soc_percent = _coerce_float(battery_soc_state.state if battery_soc_state else None)
-            # A rounded dashboard value or a cached pre-expiry report is not a
-            # new observation of the energy remaining after the outlet closed.
-            window_sample = (getattr(battery_soc_state, 'last_reported', None)
-                             or getattr(battery_soc_state, 'last_updated', None)) if (
-                battery_soc_percent is not None and 0 <= battery_soc_percent <= 100) else None
-            if battery_soc_percent is not None:
-                battery_soc_percent = max(0.0, min(100.0, battery_soc_percent))
+            # Standby may leave SOC unchanged overnight. Keep the forecast,
+            # but a repeated HA report alone must not extend an instruction.
+            if battery_soc_percent is None or not 0 <= battery_soc_percent <= 100:
+                battery_soc_percent = None
+            window_sample = self._soc_observation(
+                battery_soc_sensor, battery_soc_percent,
+                getattr(battery_soc_state, 'last_changed', None),
+                bool(battery_soc_state and battery_soc_state.attributes.get('restored')), now,
+            )
             solar_windows = extract_solar_windows(solar_state.attributes if solar_state else {})
             solar_windows.extend(
                 extract_solar_windows(solar_tomorrow_state.attributes if solar_tomorrow_state else {})
@@ -752,20 +1125,6 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                         or 1.0
                     )
 
-            self._exceptional_reserve_day = None
-            if planner_kind == PLANNER_KIND_BATTERY and price_state and battery_soc_percent is not None:
-                day_price = complete_daily_import_price(price_state.attributes, now)
-                if day_price is not None:
-                    from_quarter_states = quarter_hour_state_matches_tariff(
-                        price_state.attributes, now, price_state.state,
-                    )
-                    week_price = await self._async_reserve_week_price(
-                        price_sensor, now, from_quarter_states=from_quarter_states,
-                    )
-                    premium = float(self._config.get(CONF_BATTERY_RESERVE_DAY_PREMIUM_PERCENT,
-                                                     DEFAULT_BATTERY_RESERVE_DAY_PREMIUM_PERCENT))
-                    if reserve_price_gate(day_price, week_price, premium):
-                        self._exceptional_reserve_day = now.date()
             result = self._build_plan(
                 external_hourly_demand=external_demand,
                 planner_kind=planner_kind,
@@ -928,7 +1287,7 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
             price_resolution=str(self._config.get(CONF_PRICE_RESOLUTION, PRICE_RESOLUTION_HOURLY)),
             source_status=source_status,
             source_errors=source_errors,
-            battery_planner_engine="v2" if planner_kind == PLANNER_KIND_BATTERY else None,
+            battery_planner_engine="dispatch_v3" if planner_kind == PLANNER_KIND_BATTERY else None,
             battery_planner_engine_reason="missing_data" if planner_kind == PLANNER_KIND_BATTERY else "disabled",
             rationale=status.replace("_", " "),
         )
@@ -1449,50 +1808,6 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
         self._cancel_background_battery_search()
         self._published_battery_recipe = None
 
-    @callback
-    def _start_background_battery_search(self, planner, select_args) -> None:
-        incumbent = select_args.get('incumbent_recipe')
-        current_job = getattr(self, '_background_battery_job', None)
-        if current_job is not None:
-            if (incumbent == ('published_discharge_prefix',)
-                    and self._background_battery_incumbent != incumbent):
-                # The old search may still be unwinding in the executor.
-                # Only launch the replacement once it has released its slot.
-                current_job.set()
-            if current_job.is_set():
-                self._background_battery_replacement = (planner, select_args)
-            return
-        job = self._background_battery_job = Event()
-        self._background_battery_incumbent = incumbent
-
-        def search():
-            selected, reason = planner._select_battery_plan(
-                **select_args, diagnostics=set(), background_search=True, stop_requested=job.is_set)
-            if selected is not None and reason not in (
-                    'plan_retained', 'plan_retained_timeout', 'no_battery_action', 'no_battery_action_timeout'):
-                return selected[4]
-            return None
-
-        async def run():
-            try:
-                recipe = await self.hass.async_add_executor_job(search)
-            except Exception:
-                _LOGGER.exception('Background battery plan search failed')
-                return
-            finally:
-                owns_job = self._background_battery_job is job
-                if owns_job:
-                    self._background_battery_job = None
-                    replacement = getattr(self, '_background_battery_replacement', None)
-                    self._background_battery_replacement = None
-                    if replacement is not None:
-                        self._start_background_battery_search(*replacement)
-            if owns_job and recipe is not None and not job.is_set():
-                self._background_battery_proposal = recipe
-                await self.async_request_refresh()
-
-        self.hass.async_create_task(run())
-
     def _log_changed_battery_commands(self, previous, current, now, reason):
         """Record shortened or replaced future commands, not elapsed time."""
         if not previous or not _LOGGER.isEnabledFor(logging.INFO):
@@ -1512,7 +1827,7 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                     cursor = finish
             if cursor < end:
                 _LOGGER.info("Battery planner %s changed command %s (%s – %s): %s",
-                             self.planner_entry.entry_id, mode, command['start'], command['end'], reason)
+                             self.config_entry.entry_id, mode, command['start'], command['end'], reason)
 
     def _has_separate_export_tariff(self):
         source = self._config_entity_id(CONF_EXPORT_PRICE_SENSOR)
@@ -1546,13 +1861,14 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
         return False
 
     def _build_plan(self, **inputs) -> PlannerResult:
-        """Execute two cycles; calculate any later outlook on isolated state."""
+        """Publish exactly one dispatch from the current input snapshot."""
         live = inputs.pop('live_battery_replan', False)
         if inputs["planner_kind"] != PLANNER_KIND_BATTERY:
             return self._build_plan_for_horizon(**inputs)
 
         current = getattr(getattr(self, 'data', None), 'planned_battery_mode_windows', ())
-        if inputs["battery_soc_percent"] is None:
+        soc = inputs['battery_soc_percent']
+        if soc is None or not 0 <= soc <= 100:
             self._hold_window_commands(getattr(self, '_window_receipts', None), dt_util.now())
             self._invalidate_battery_replan()
             if live and current:
@@ -1567,422 +1883,17 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
             )
             return result
 
-        # Compare against the plan actually published when the refresh starts.
-        # A debounced request may run after the button handler has returned.
-        cycle_requested = getattr(self, '_manual_battery_refresh_pending', False)
-        inputs['manual_battery_refresh'] = cycle_requested
-        saved, recipe = getattr(self, '_battery_plan_for_revalidation', ((), None))
-        recovering_tariffs = getattr(self, '_battery_revalidation_waiting_for_tariffs', False)
-        use_saved = bool(saved) and (not current or recovering_tariffs)
-        if live and not cycle_requested:
-            proposal = getattr(self, '_background_battery_proposal', None)
-            self._background_battery_proposal = None
-            inputs['background_proposal'] = proposal
-            inputs['published_plan'] = saved if use_saved else current
-            inputs['incumbent_recipe'] = recipe if use_saved else getattr(self, '_published_battery_recipe', None)
-            if any(w.get('dynamic_reserve') for w in inputs['published_plan']):
-                inputs['published_plan'] = ()  # Revalidate against live inputs.
-            if proposal is None:
-                inputs['start_background_search'] = self._start_background_battery_search
-        if cycle_requested:
-            if live:
-                self._cancel_background_battery_search()
-            inputs['cycle_from'] = [w for w in getattr(getattr(self, 'data', None),
-                                                       'planned_battery_mode_windows', [])
-                                    if not w.get('dynamic_reserve')]
-            inputs['incumbent_recipe'] = getattr(self, '_published_battery_recipe', None)
+        self._invalidate_battery_replan()
         self._manual_battery_refresh_pending = False
-        now = dt_util.now()
-        capacity = float(self._config.get(CONF_BATTERY_CAPACITY_KWH, DEFAULT_BATTERY_CAPACITY_KWH))
-        sample_at = inputs.pop('window_sample_at', None)
-        step = inputs.pop('window_soc_step', None)
-        recent = window_receipts.recent_sample(sample_at, now, _BATTERY_CYCLE_STATE_MAX_RESTORE_AGE) if step else None
-        self._observe_window_energy(recent, capacity * inputs['battery_soc_percent'] / 100.,
-            float(self._config.get(CONF_BATTERY_MAX_CHARGE_KW, DEFAULT_BATTERY_MAX_CHARGE_KW)),
-            [self._config_entity_id(CONF_BATTERY_SOC_SENSOR), capacity],
-            step_kwh=capacity*step/100. if step else None, published_at=now)
-        tomorrow = now.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
-        horizon_end = tomorrow + timedelta(days=1)
-        # A published fill can start between refreshes. Preserve that commanded
-        # direction even if the measured net SOC still fell over an interval
-        # containing both discharge and charge. This is a safety latch only:
-        # observed_stock remains solely responsible for measured accounting.
-        previous_margin = getattr(self, "_battery_margin_state", None)
-        if previous_margin and inputs["battery_soc_percent"] < 100.0:
-            self._reconcile_elapsed_battery_phase(previous_margin, now,
-                inputs["battery_soc_percent"])
-        if (inputs["battery_soc_percent"] < 100.0 and self._has_grid_fill_latch()
-                and self._published_grid_fill_end(now) is None):
-            running, available_at = self._battery_block_context(now)
-            # A restored snapshot may lack block timing but still have the
-            # published execution history. A latch alone never proves continuity.
-            if (running is None and available_at <= instant(now)
-                    and not self._recover_grid_fill_timing(now, previous_margin)):
-                self._hold_battery_idle_until(instant(now) + MIN_BATTERY_PAUSE)
-        # Keep the economic look-ahead: later known tariffs are necessary to
-        # assess a charge cycle's profitability. Only the first two cycles are
-        # published as executable commands; the outlook is computed afterwards.
-        if inputs["battery_soc_percent"] >= 100.0:
-            self._battery_charge_source = None
-            if getattr(self, "_charge_session_started", False):
-                # Measured completion ends the preceding commitment before
-                # releasing its charge latch. Admit the next cycle afresh:
-                # only its own executable full refill can authorize floor zero.
-                capacity = float(self._config.get(CONF_BATTERY_CAPACITY_KWH, DEFAULT_BATTERY_CAPACITY_KWH))
-                minimum = float(self._config.get(CONF_BATTERY_MIN_SOC_PERCENT, DEFAULT_BATTERY_MIN_SOC_PERCENT))
-                reserve = max(minimum, min(100.0, float(self._config.get(
-                    CONF_BATTERY_NO_CHARGE_MIN_SOC_PERCENT, minimum))))
-                self._battery_cycle_discharge_floor_kwh = max(0.0, capacity * (reserve - minimum) / 100)
-            self._charge_session_started = False
-            self._discharge_session_started = True
-        previous_export_planning = getattr(self, "_cycle_export_planning", False)
-        self._cycle_export_planning = True
-        direction_undecided = (not getattr(self, "_charge_session_started", False)
-                               and not self._discharge_session_started)
-        retained_replay = []
-        try:
-            result = self._build_plan_for_horizon(**inputs, retained_replay=retained_replay)
-            retained_exact = live and not cycle_requested and result.battery_planner_engine_reason == 'plan_retained'
-            if direction_undecided and self._discharge_session_started and not retained_exact:
-                # A cold start can first establish discharge while selecting
-                # a refill sized for the pre-discharge free capacity. Replan
-                # once with that direction so the published refill reaches full.
-                retry = copy(self)
-                retry._store_battery_cycle_state_snapshot = lambda timestamp: None
-                replacement = retry._build_plan_for_horizon(**inputs)
-                if (replacement.battery_planner_engine_reason not in
-                        ('optimizer_error', 'no_valid_plan', 'missing_data', 'publication_mismatch')
-                        and (replacement.battery_planner_engine_reason != 'time_budget'
-                             or replacement.planned_battery_mode_windows)):
-                    result = replacement
-                    for key, value in vars(retry).items():
-                        if key != '_store_battery_cycle_state_snapshot':
-                            setattr(self, key, value)
-        finally:
-            self._cycle_export_planning = previous_export_planning
-        cutoff = (datetime.fromisoformat(result.planned_battery_mode_windows[-1]['end'])
-                  if retained_exact
-                  else self._two_cycle_end(result.planned_battery_mode_windows) or tomorrow)
-        full_replay = result.planned_battery_mode_windows
-        result.planned_battery_mode_windows = executable_windows(result.planned_battery_mode_windows, cutoff)
-        if cycle_requested:
-            self._battery_held_plan = result.planned_battery_mode_windows
-        elif (retained_exact and getattr(self, '_battery_held_plan', None)
-              and command_key(self._battery_held_plan, now) == command_key(result.planned_battery_mode_windows, now)):
-            self._battery_held_plan = result.planned_battery_mode_windows
-        elif result.battery_planner_engine_reason != 'manual_plan_selected':
-            self._battery_held_plan = None
-        result.planned_battery_mode_schedule = [w for w in result.planned_battery_mode_schedule
-                                               if instant(w["at"]) < instant(cutoff)]
-        result.planned_battery_mode_schedule.append({"at": cutoff.isoformat(), "mode": "accu_uit"})
-        midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
-        previous = getattr(self, '_battery_block_timing', {}).get('windows', ())
-        continuing_reserve = any(reserve_followup_in_cycle(w, midnight)
-                                 and instant(w['end']) > instant(now) for w in previous)
-        # The delivery-day HOME block remains the cycle anchor after the
-        # evening refill drops out of the published executable schedule.
-        pending_reserve_home = (
-            any(w['mode'] == 'ontladen' and reserve_followup_in_cycle(w, tomorrow)
-                and instant(w['end']) > instant(now) for w in previous)
-            and not any(w.get('dynamic_reserve') and instant(w['end']) > instant(now) for w in previous)
-        )
-        exceptional = getattr(self, '_exceptional_reserve_day', None) == now.date() and not self._has_grid_fill_latch()
-        if ((exceptional or continuing_reserve or pending_reserve_home)
-                # This post-optimizer overlay has no partial-PV stock validator.
-                and not getattr(self, '_partial_pv_stock', None)
-                and (getattr(self, '_published_battery_recipe', None) or (None,))[0] not in ('partial_solar', 'measured_home')
-                and not (getattr(self, '_battery_margin_state', None) or {}).get('unproven_home')
-                and not cycle_requested and not result.source_errors
-                and result.battery_planner_engine_reason not in
-                ('optimizer_error', 'no_valid_plan', 'missing_data', 'publication_mismatch',
-                 'manual_plan_selected')):
-            baseline = result.planned_battery_mode_windows
-            result = self._apply_exceptional_reserve(
-                result, inputs, now, min(tomorrow, cutoff),
-                night=midnight if continuing_reserve else tomorrow,
-                exceptional=exceptional and not (continuing_reserve or pending_reserve_home),
-            )
-            if result.planned_battery_mode_windows is not baseline:
-                cutoff = datetime.fromisoformat(result.planned_battery_mode_windows[-1]['end'])
-                if any(w['mode'] == 'laden_van_net' for w in baseline):
-                    # Reject stale bounds and recipes belonging to the replaced fill.
-                    self._bounded_grid_window = None
-                    self._bounded_grid_prefill_floor_kwh = None
-                    self._published_battery_recipe = None
-        prior_timing = getattr(self, '_battery_block_timing', {})
-        published = home_discharge_commitment(prior_timing, prior_timing.get('windows', ()), now)
-        if not prior_timing.get('home_discharge_commitment') and published and instant(published[2]) <= instant(now):
-            prior_timing = {**prior_timing, 'home_discharge_commitment': published}
-        commitment = home_discharge_commitment(prior_timing, result.planned_battery_mode_windows, now)
-        self._battery_block_timing = next_battery_timing_state(
-            result.planned_battery_mode_windows, now, self._battery_block_context(now))
-        self._battery_block_timing['home_discharge_commitment'] = commitment
-        # Stop evidence belongs to the published plan, even if the optimizer
-        # found no candidate and its trial state was discarded. Save it before
-        # the previous execution history is replaced by the new plan.
-        tick = instant(now)
-        if (self._has_grid_fill_latch()
-                and not any(battery_direction(w['mode'])
-                            and instant(w['start']) <= tick < instant(w['end'])
-                            for w in result.planned_battery_mode_windows)):
-            ended = self._published_grid_fill_end(now)
-            if ended is None:
-                # No trustworthy endpoint: start the idle countdown at the
-                # published stop instead of guessing how long it was off.
-                ended = tick
-            self._grid_fill_end = ended
-            self._hold_battery_idle_until(ended + MIN_BATTERY_PAUSE)
-
-        # These complete series are presentation inputs only. They are attached
-        # after all live decisions, summaries and persistent cycle state updates.
-        prices = inputs["battery_switch_windows"] or inputs["all_windows"]
-        waiting_for_tariffs = not any(w.price_known and instant(w.end) > instant(now) for w in prices)
-        separate_export = self._has_separate_export_tariff()
-        exports = inputs["all_export_windows"] or inputs["export_windows"] or ([] if separate_export else prices)
-        previous = saved if use_saved else current
-        if live and not cycle_requested:
-            waiting_for_tariffs |= self._has_command_tariff_gap(previous, prices, exports, now)
-        solar = inputs["all_solar_windows"]
-        demand = result.estimated_hourly_home_demand
-        slots = build_energy_balance_slots(
-            price_windows=prices, export_price_windows=exports, solar_windows=solar,
-            hourly_demand=demand, horizon_start=now, demand_safety_margin=0.0,
-            require_export_tariff=separate_export,
-        )
-        margin_state = getattr(self, "_battery_margin_state", None)
-        recipe = getattr(self, '_published_battery_recipe', None)
-        refill_floor = _refill_floor(recipe)
-        actions = []
-        if margin_state is not None or self._released_window_kwh(now) > 0.:
-            actions = execution_actions(
-                result.planned_battery_mode_windows, slots,
-                float(self._config.get(CONF_BATTERY_MAX_CHARGE_KW, DEFAULT_BATTERY_MAX_CHARGE_KW)),
-                float(self._config.get(CONF_BATTERY_MAX_DISCHARGE_KW, DEFAULT_BATTERY_MAX_DISCHARGE_KW)),
-                refill_floor=refill_floor, closing_kwh=_closing_kwh(recipe))
-        if margin_state is not None:
-            self._battery_margin_state = {**margin_state, "actions": actions}
-            if recipe and recipe[0] == 'partial_solar' and len(recipe) == 5:
-                # Record only the final executable PV segments. At the next SOC
-                # reading, settle their elapsed part independently of the recipe.
-                # Import/demand slots may span multiple native export prices.
-                # Keep their actual boundaries so cutting a slot never borrows
-                # a cheaper future tariff from a slot-wide average.
-                pending = []
-                for action in actions:
-                    if action['mode'] != 'laden_met_zonne_energie':
-                        continue
-                    start, end = map(datetime.fromisoformat, (action['start'], action['end']))
-                    for tariff in exports:
-                        left, right = max(start, tariff.start), min(end, tariff.end)
-                        if left < right:
-                            pending.append((left.isoformat(), right.isoformat(), action['solar_kw'], tariff.price))
-                if pending:
-                    receipt = getattr(self, '_partial_pv_stock', None) or dict(quantity=0., basis=0.,
-                        reserve=recipe[3], energy=result.battery_energy_available_kwh)
-                    self._partial_pv_stock = dict(receipt, pending=receipt.get('pending', []) + pending,
-                                                  reserve=max(recipe[3], receipt['reserve']))
+        self._battery_plan_for_revalidation = ((), None)
+        result = self._build_plan_for_horizon(**inputs)
         if live:
-            if not (waiting_for_tariffs and recovering_tariffs):
-                reason = ('waiting_for_tariffs' if waiting_for_tariffs
-                          else result.battery_planner_engine_reason or result.status)
-                self._log_changed_battery_commands(saved if use_saved else current,
-                                                   result.planned_battery_mode_windows, now, reason)
-            self._battery_revalidation_waiting_for_tariffs = waiting_for_tariffs
-        # Save only the final executable plan, not the optimizer's longer
-        # horizon or an empty result caused by a temporary source outage.
-        if cycle_requested or (not waiting_for_tariffs and result.battery_planner_engine_reason != 'missing_data'):
-            self._battery_plan_for_revalidation = (
-                [dict(window) for window in result.planned_battery_mode_windows],
-                getattr(self, '_published_battery_recipe', None),
-            )
-        self._publish_window_commands(now, result.planned_battery_mode_windows, actions,
-            float(self._config.get(CONF_BATTERY_MAX_DISCHARGE_KW, DEFAULT_BATTERY_MAX_DISCHARGE_KW)))
-        self._store_battery_cycle_state_snapshot(now)
-        for key in ("planned_solar_charge_windows", "planned_grid_charge_windows"):
-            setattr(result, key, [w for w in getattr(result, key)
-                                  if datetime.fromisoformat(w["end"]) <= cutoff])
-        grid_hours = sum(float(w.get('usable_hours', 0.0)) for w in result.planned_grid_charge_windows)
-        result.grid_charge_needed_until_sunset_kwh = round(
-            grid_hours * float(self._config.get(CONF_BATTERY_MAX_CHARGE_KW, DEFAULT_BATTERY_MAX_CHARGE_KW)), 3)
-        result.battery_charge_hours_needed_until_sunset = round(grid_hours, 3)
-        result.battery_charge_hours_needed_total = round(
-            grid_hours + sum(float(w.get('usable_hours', 0.0)) for w in result.planned_solar_charge_windows), 3)
-        for key, value in summarize_battery_cycles(
-            full_planned_mode_windows=result.planned_battery_mode_windows,
-            energy_balance_slots=slots, now=now,
-        ).items():
-            if hasattr(result, key):
-                setattr(result, key, value)
-        result.battery_simulated_remaining_kwh_after_discharge = round(max(
-            0.0, result.battery_energy_available_kwh
-            - result.current_relevant_battery_window_expected_demand_kwh), 3)
-        if (result.next_charge_opportunity_start is not None
-                and datetime.fromisoformat(result.next_charge_opportunity_start) >= cutoff):
-            result.next_charge_opportunity_start = None
-        capacity = result.battery_total_energy_kwh + result.battery_remaining_capacity_kwh
-        minimum = capacity * result.battery_min_soc_percent / 100.0
-        reserve = max(0.0, capacity * result.battery_no_charge_min_soc_percent / 100.0 - minimum)
-        # A partial refill can leave the generic preview in charging mode.
-        # Keep the scored continuation as estimates only for a matching, fresh prefix.
-        tail = []
-        if (
-            inputs["battery_soc_percent"] is not None
-            and cutoff is not None
-            and (_measured_refill(recipe) or (
-                recipe and len(recipe) == 5 and recipe[0] == 'partial_overnight_refill'
-                and recipe[3] == recipe[4] and recipe[3] >= reserve - 1e-9))
-            and result.planned_battery_mode_windows == executable_windows(full_replay, cutoff)
-        ):
-            replay = retained_replay if retained_exact else full_replay
-            tail = [w for w in replay if datetime.fromisoformat(str(w["start"])) >= cutoff]
-        if tail and result.estimated_battery_mode_windows:
-            first_estimate = datetime.fromisoformat(result.estimated_battery_mode_windows[0]['start'])
-            tail = executable_windows(tail, first_estimate)
-        if tail and datetime.fromisoformat(str(tail[0]["start"])) == cutoff:
-            result.estimated_battery_mode_windows = self._mark_preview(tail, slots) + list(
-                result.estimated_battery_mode_windows or []
-            )
-        else:
-            result.estimated_battery_mode_windows = self._estimate_unknown_price_plan(
-                slots=slots, now=now, actual_windows=result.planned_battery_mode_windows,
-                initial_energy=result.battery_energy_available_kwh, capacity=max(0.0, capacity-minimum),
-                max_charge=float(self._config.get(CONF_BATTERY_MAX_CHARGE_KW, DEFAULT_BATTERY_MAX_CHARGE_KW)),
-                max_discharge=float(self._config.get(CONF_BATTERY_MAX_DISCHARGE_KW, DEFAULT_BATTERY_MAX_DISCHARGE_KW)),
-                reserve=reserve, min_profit=result.battery_min_profit_per_kwh,
-                include_known_prices=True, preview_start=cutoff, refill_recipe=recipe,
-            ) if inputs["battery_soc_percent"] is not None else []
-        result.upcoming_energy_price_windows = self._serialize_price_windows(
-            inputs["all_windows"], horizon_start=now.replace(hour=0, minute=0, second=0, microsecond=0), horizon_end=horizon_end,
-        )
-        result.upcoming_export_price_windows = self._serialize_price_windows(
-            exports, horizon_start=now-timedelta(hours=1), horizon_end=horizon_end,
-        )
-        result.estimated_hourly_solar_forecast = self._serialize_solar_windows(
-            solar, horizon_start=now.replace(hour=0, minute=0, second=0, microsecond=0),
-            horizon_end=horizon_end,
-        )
-        result.estimated_hourly_home_demand = demand
-        return result
-
-    def _apply_exceptional_reserve(self, result, inputs, now, cutoff, *, night=None, exceptional=True):
-        tick, limit = instant(now), instant(cutoff)
-        if limit <= tick:
-            return result
-        # Compare forecast boundaries by instant, not by the repeated local
-        # wall clock. Leave the published commands in the original time zone.
-        source_prices = inputs['battery_switch_windows'] or inputs['all_windows']
-        prices = sorted((replace(w, start=instant(w.start), end=instant(w.end))
-                         for w in source_prices), key=lambda w: w.start)
-        solar = [replace(w, start=instant(w.start), end=instant(w.end))
-                 for w in inputs['all_solar_windows']]
-        demand = []
-        for row in result.estimated_hourly_home_demand:
-            try:
-                demand.append({**row, 'start': instant(row['start']), 'end': instant(row['end'])})
-            except (KeyError, AttributeError, ValueError):
-                continue
-        separate_export = self._has_separate_export_tariff()
-        source_exports = (inputs.get('all_export_windows') or inputs.get('export_windows')
-                          or ([] if separate_export else source_prices))
-        exports = sorted((replace(w, start=instant(w.start), end=instant(w.end))
-                          for w in source_exports), key=lambda w: w.start)
-        slots = build_energy_balance_slots(
-            price_windows=prices, export_price_windows=exports, solar_windows=solar,
-            hourly_demand=demand, horizon_start=tick, demand_safety_margin=0.0,
-            require_export_tariff=separate_export,
-        )
-        capacity = result.battery_total_energy_kwh + result.battery_remaining_capacity_kwh
-        minimum = capacity * result.battery_min_soc_percent / 100
-        reserve = max(0., capacity * result.battery_no_charge_min_soc_percent / 100 - minimum)
-        config = self._config
-        baseline = result.planned_battery_mode_windows
-        prior = getattr(self, '_battery_block_timing', {})
-        settings = dict(now=now, initial=result.battery_energy_available_kwh, reserve=reserve,
-                        capacity=capacity-minimum,
-                        max_charge=float(config.get(CONF_BATTERY_MAX_CHARGE_KW, DEFAULT_BATTERY_MAX_CHARGE_KW)),
-                        max_discharge=float(config.get(CONF_BATTERY_MAX_DISCHARGE_KW, DEFAULT_BATTERY_MAX_DISCHARGE_KW)),
-                        minimum_profit=result.battery_min_profit_per_kwh, timing=self._battery_block_context(now),
-                        grid_cost=getattr(self, '_battery_grid_charge_price', None), previous=prior.get('windows', ()))
-        windows = dynamic_reserve_windows(
-            slots, baseline, import_tariffs=prices, cutoff=limit, exceptional_day=True, **settings,
-        ) if exceptional else baseline
-        combined = None
-        if night is not None:
-            peak = []
-            if exceptional:
-                # The night tariff band is not the peak boundary. Keep the
-                # peak before midnight and before any earlier baseline fill.
-                active = [w for w in baseline if w['mode'] != 'accu_uit']
-                night_start = reserve_night_start(night)
-                night_end = instant(night.replace(hour=7))
-                first_night_grid = next((instant(w['start']) for w in active
-                                         if w['mode'] == 'laden_van_net'
-                                         and night_start <= instant(w['start']) < night_end),
-                                        instant(night))
-                peak_end = min(instant(night), first_night_grid)
-                later = [w for w in active if instant(w['start']) >= peak_end]
-                earlier = [w for w in active if instant(w['start']) < peak_end]
-                # Only one ordinary overnight pair competes with the peak;
-                # never treat subsequent or unrelated orders as that pair.
-                later_commands = command_key(later, now)
-                later_modes = tuple(mode for _, _, (mode, _) in later_commands)
-                if (all(w['mode'] == 'ontladen' and instant(w['end']) <= peak_end for w in earlier)
-                        and not any(w.get('standby') for w in later)
-                        and later_modes in ((), ('laden_van_net',), ('laden_van_net', 'ontladen'))
-                        and all((night_start <= start < night_end if mode == 'laden_van_net'
-                                 else instant(night) <= start < end <= instant(night + timedelta(days=1)))
-                                for start, end, (mode, _) in later_commands)
-                        and peak_end > tick):
-                    peak = dynamic_reserve_windows(slots, earlier, import_tariffs=prices, cutoff=peak_end,
-                                                   exceptional_day=True, **settings)
-                    if (windows is baseline and later and any(w.get('dynamic_reserve') for w in peak)):
-                        # Unknown or unprofitable night tariffs must not block
-                        # today's independently profitable reserve exception.
-                        score = dict(now=now, initial=settings['initial'], capacity=settings['capacity'],
-                                     max_charge=settings['max_charge'], max_discharge=settings['max_discharge'],
-                                     allow_export=False)
-                        for solar_factor in (1., .75):
-                            before = evaluate_battery_plan(slots, baseline, **score, solar_factor=solar_factor,
-                                                           bounded_grid_fill=True, discharge_floor=reserve)
-                            after = evaluate_battery_plan(slots, peak, **score, solar_factor=solar_factor)
-                            if (before is None or before.completed_grid_fill or after is None
-                                    or after.cost >= before.cost - 1e-9):
-                                break
-                        else:
-                            windows = peak
-            if peak or not exceptional:
-                combined = reserve_followup_windows(slots, baseline, peak, night=night, **settings)
-        if combined is not None:
-            windows = combined
-        if windows is baseline:
-            return result
-        if combined is not None or not any(w['mode'] == 'laden_van_net' for w in windows):
-            result.planned_solar_charge_windows = []
-            result.planned_grid_charge_windows = [dict(w) for w in windows if w['mode'] == 'laden_van_net']
-            result.next_charge_opportunity_start = next(
-                (w['start'] for w in result.planned_grid_charge_windows), None)
-        cutoff = datetime.fromisoformat(windows[-1]['end'])
-        result.planned_battery_mode_windows = _serialize_mode_windows(windows)
-        # Exceptional windows are already ordered by instant; ISO wall-clock
-        # strings are not chronological through the repeated autumn hour.
-        schedule = [{'at': now.isoformat(), 'mode': 'accu_uit'}]
-        for window in windows:
-            transition = {'at': window['start'], 'mode': window['mode']}
-            if instant(transition['at']) == instant(schedule[-1]['at']):
-                schedule[-1] = transition
-            elif transition['mode'] != schedule[-1]['mode']:
-                schedule.append(transition)
-        if schedule[-1]['mode'] != 'accu_uit':
-            schedule.append({'at': cutoff.isoformat(), 'mode': 'accu_uit'})
-        result.planned_battery_mode_schedule = schedule
-        if combined is not None:
-            result.battery_strategy = schedule[0]['mode']
-        if any(w.get('dynamic_reserve') and instant(w['start']) <= instant(now) < instant(w['end'])
-               for w in windows):
-            result.battery_strategy = 'ontladen'
-            result.battery_reserved_energy_kwh = 0.
-            result.battery_energy_available_for_discharge_kwh = result.battery_energy_available_kwh
-            result.battery_exportable_energy_kwh = 0.
+            self._log_changed_battery_commands(current, result.planned_battery_mode_windows,
+                                               dt_util.now(), result.battery_planner_engine_reason)
+            if getattr(getattr(self, 'data', None), 'battery_strategy', None) != result.battery_strategy:
+                _LOGGER.info('Battery dispatch %s: SOC %.2f%%, mode %s, reason %s',
+                             self.config_entry.entry_id, inputs['battery_soc_percent'],
+                             result.battery_strategy, result.battery_planner_engine_reason)
         return result
 
     def _build_plan_for_horizon(
@@ -2018,14 +1929,10 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
         background_proposal=None,
         start_background_search=None,
         retained_replay=None,
+        window_sample_at=None,
+        window_soc_step=None,
     ) -> PlannerResult:
         now = dt_util.now()
-        # A non-live replan may omit the incumbent from the search, but not
-        # from accounting: its purchase evidence may have gone missing.
-        saved = getattr(self, '_battery_plan_for_revalidation', None)
-        proof_recipe = incumbent_recipe or getattr(self, '_published_battery_recipe', None) or (saved and saved[1])
-        if planner_kind == PLANNER_KIND_BATTERY:
-            self._published_battery_recipe = None
         if not windows:
             fallback_price = current_price if current_price is not None else 0.0
             fallback_window = PlannerWindow(
@@ -2289,14 +2196,7 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
         )
         battery_energy_available_kwh = max(0.0, battery_total_energy_kwh - minimum_battery_reserve_kwh)
         battery_remaining_capacity_kwh = max(0.0, battery_capacity - battery_total_energy_kwh)
-        usable_battery_capacity_kwh = max(0.0, battery_capacity - minimum_battery_reserve_kwh)
-        remaining_usable_capacity_kwh = max(0.0, usable_battery_capacity_kwh - battery_energy_available_kwh)
-        if planner_kind == PLANNER_KIND_BATTERY and battery_soc_percent is not None:
-            self._partial_pv_stock = observed_partial_pv(getattr(self, '_partial_pv_stock', None),
-                                                         now, battery_energy_available_kwh)
-            max_charge = self._grid_fill_tail_rate(now, battery_soc_percent, battery_energy_available_kwh,
-                                                   max_charge)
-        target_battery_full_by_sunset = battery_enabled and remaining_usable_capacity_kwh > 0
+        target_battery_full_by_sunset = False
         energy_balance_slots = build_energy_balance_slots(
             price_windows=battery_switch_windows or all_windows,
             export_price_windows=all_export_windows or export_windows,
@@ -2306,58 +2206,58 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
             horizon_start=now,
             demand_safety_margin=0.0,
         )
-        battery_planner = self
-        if battery_soc_percent is None:
-            battery_planner = copy(self)
-            battery_planner._store_battery_cycle_state_snapshot = lambda timestamp: None
-        source_args = dict(
-            slots=energy_balance_slots,
-            now=now,
-            usable_capacity_kwh=usable_battery_capacity_kwh,
-            current_remaining_capacity_kwh=remaining_usable_capacity_kwh,
-            max_charge_kw=max_charge,
-            max_discharge_kw=max_discharge,
-            battery_min_profit=battery_min_profit,
-            charge_safety_margin=0.0,
-            no_charge_reserve_kwh=no_charge_reserve_kwh,
+        engine = 'dispatch_v3'
+        # Do not reprice closing inventory as cheap intervals elapse. A new
+        # published horizon resets the reference; a lower tariff always wins.
+        published = [w for w in all_windows if w.price_known and w.price is not None and isfinite(w.price)]
+        horizon = max((w.end.timestamp() for w in published), default=None)
+        reference = min((w.price for w in published), default=None)
+        old_end, old_price = getattr(self, '_dispatch_reference', (None, None))
+        if reference is not None and horizon == old_end and old_price is not None:
+            reference = min(reference, old_price)
+        self._dispatch_reference = horizon, reference
+        previous = getattr(self, 'data', None)
+        continuing = OFF
+        if previous is not None and getattr(previous, 'battery_planner_engine', None) == engine:
+            for w in previous.planned_battery_mode_windows:
+                if (datetime.fromisoformat(w['start']).timestamp() <= now.timestamp()
+                        < datetime.fromisoformat(w.get('execute_until', w['start'])).timestamp()):
+                    continuing = w['mode']
+                    break
+        # Zero is the explicit preview-only setting for unverified hardware.
+        limits = (
+            self._config.get(CONF_BATTERY_DC_CHARGE_LIMIT_KW, 0),
+            self._config.get(CONF_BATTERY_DC_DISCHARGE_LIMIT_KW, 0),
         )
-        engine = "v2" if planner_kind == PLANNER_KIND_BATTERY else None
-        engine_reason = "disabled"
-        diagnostics: set[str] = set()
-        selected = None
-        if battery_enabled and engine:
-            if battery_soc_percent is not None:
-                self._reconcile_home_proof(proof_recipe, now, battery_energy_available_kwh,
-                                           no_charge_reserve_kwh, battery_min_profit)
-            battery_planner = copy(battery_planner)
-            draft_state = vars(battery_planner).copy()
-            battery_planner._store_battery_cycle_state_snapshot = lambda timestamp: None
-            select_args = dict(
-                source_args=source_args,
-                manual_refresh=manual_battery_refresh, cycle_from=cycle_from,
-                incumbent_recipe=incumbent_recipe,
-                slots=energy_balance_slots, now=now, initial_usable_energy_kwh=battery_energy_available_kwh,
-                usable_capacity_kwh=usable_battery_capacity_kwh, battery_soc_percent=battery_soc_percent,
-                average_price=average_price,
-                average_export_price=export_price_average if export_price_average is not None else average_price,
-                max_charge_kw=max_charge, max_discharge_kw=max_discharge,
-                no_charge_reserve_kwh=no_charge_reserve_kwh, battery_min_profit=battery_min_profit,
-                published_plan=published_plan or (),
-            )
-            # Keep the observed, pre-selection state for the detached worker.
-            worker = copy(battery_planner) if start_background_search is not None else None
-            selected, engine_reason = battery_planner._select_battery_plan(
-                **select_args, diagnostics=diagnostics, background_proposal=background_proposal,
-                retained_replay=retained_replay)
-            if worker is not None:
-                search_args = select_args
-                if selected is not None and selected[4] == ('published_discharge_prefix',):
-                    # The discarded refill is no longer a search constraint.
-                    worker._bounded_grid_window = None
-                    worker._bounded_grid_prefill_floor_kwh = None
-                    search_args = dict(select_args, published_plan=selected[2], incumbent_recipe=selected[4])
-                start_background_search(worker, search_args)
-        planned_solar_charge_windows, planned_grid_charge_windows = selected[:2] if selected is not None else ([], [])
+        dc_limits = None if 0 in limits else limits
+        full_planned_mode_windows, engine_reason = dispatch(
+            energy_balance_slots, now, battery_total_energy_kwh if battery_soc_percent is not None else None,
+            battery_capacity, battery_capacity * battery_no_charge_min_soc_percent / 100,
+            max_charge, max_discharge, battery_min_profit, continuing=continuing, reference=reference,
+            sample_at=window_sample_at, soc_step=window_soc_step, dc_limits=dc_limits,
+        ) if battery_enabled else ([], 'not_applicable')
+        engine_reason = self._extend_discharge(
+            full_planned_mode_windows, engine_reason, now, window_sample_at, battery_soc_percent,
+            window_soc_step, battery_capacity, battery_capacity * battery_no_charge_min_soc_percent / 100,
+            dc_limits, max_discharge, continuing,
+        )
+        engine_reason = self._standby_start(
+            full_planned_mode_windows, engine_reason, now, window_sample_at, battery_soc_percent,
+            window_soc_step, battery_capacity, battery_capacity * battery_no_charge_min_soc_percent / 100,
+            dc_limits, max_discharge, continuing,
+        )
+        diagnostics = [] if not battery_enabled or engine_reason == 'forecast_cost' else [engine_reason]
+        if diagnostics and engine_reason not in ('waiting_for_battery_soc', 'awaiting_start_feedback', 'waiting_for_battery_stop'):
+            source_errors = [*source_errors, engine_reason]
+        planned_current_mode = OFF
+        if full_planned_mode_windows:
+            first = full_planned_mode_windows[0]
+            if first['execute_until'] != first['start']:
+                planned_current_mode = first['mode']
+        self._charge_session_started = planned_current_mode in (SUN, GRID)
+        self._discharge_session_started = planned_current_mode == HOME
+        planned_solar_charge_windows = [w for w in full_planned_mode_windows if w['mode'] == SUN]
+        planned_grid_charge_windows = [w for w in full_planned_mode_windows if w['mode'] == GRID]
         next_planned_solar_charge_start = min(
             (
                 window_start
@@ -2386,24 +2286,10 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
             sum_remaining_home_demand_until(estimated_hourly_home_demand, now, next_charge_opportunity),
             3,
         )
-        active_no_charge_reserve_kwh = reserve_without_charge_opportunity(
-            slots=energy_balance_slots,
-            charge_windows=[*planned_solar_charge_windows, *planned_grid_charge_windows],
-            after=now,
-            reserve_kwh=no_charge_reserve_kwh,
-        )
-        bounded_grid_fill = (selected is not None
-                             and selected[4][0] in ('partial_overnight_refill', 'bounded_grid_continuation', 'measured_home'))
-        refill_floor = _refill_floor(selected[4]) if bounded_grid_fill else None
-        closing_kwh = _closing_kwh(selected[4]) if selected is not None else 0.
-        # Replay the same protected wait if no purchase won.
-        guarded_wait = (selected is not None and selected[4][0] == 'reserve_only'
-                        and (draft_state.get('_battery_margin_state') or {}).get('unproven_home', False))
-        if bounded_grid_fill:
-            active_no_charge_reserve_kwh = no_charge_reserve_kwh
+        active_no_charge_reserve_kwh = no_charge_reserve_kwh
         battery_reserved_energy_kwh = min(battery_energy_available_kwh, active_no_charge_reserve_kwh)
         battery_energy_available_for_discharge_kwh = max(0.0, battery_energy_available_kwh - battery_reserved_energy_kwh)
-        battery_exportable_energy_kwh = battery_energy_available_for_discharge_kwh
+        battery_exportable_energy_kwh = 0.
         battery_room_needed_for_solar_kwh = 0.0
         next_high_price_window = (
             self._find_next_high_price_window(
@@ -2413,136 +2299,7 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
             if price_signal_available
             else None
         )
-        # A selected refill can still be rejected by the physical cycle
-        # simulation. Such a discarded command must not release the reserve.
-        retained = selected is not None and len(selected) == 6
-        full_planned_mode_windows, planned_current_mode = [], "accu_uit"
-        if retained:
-            full_planned_mode_windows = selected[2]
-            planned_current_mode = battery_planner._apply_retained_battery_plan(
-                full_planned_mode_windows, select_args, bounded_grid_fill=bounded_grid_fill,
-                refill_floor=refill_floor, closing_kwh=closing_kwh)
-        for reserve_pass in range(2 if selected is not None and not retained else 0):
-            assert selected is not None
-            full_planned_mode_windows, planned_current_mode = battery_planner._build_mode_windows_from_hourly_plan(
-                slots=energy_balance_slots,
-                now=now,
-                planned_solar_charge_windows=planned_solar_charge_windows,
-                planned_grid_charge_windows=planned_grid_charge_windows,
-                initial_usable_energy_kwh=battery_energy_available_kwh,
-                no_charge_reserve_kwh=no_charge_reserve_kwh,
-                battery_min_profit=battery_min_profit,
-                usable_capacity_kwh=usable_battery_capacity_kwh,
-                battery_soc_percent=battery_soc_percent,
-                average_price=average_price,
-                average_export_price=export_price_average if export_price_average is not None else average_price,
-                max_charge_kw=max_charge,
-                max_discharge_kw=max_discharge,
-                grid_prefill=selected[3],
-                bounded_grid_fill=bounded_grid_fill or guarded_wait,
-                bounded_discharge_floor=battery_energy_available_kwh if guarded_wait else refill_floor,
-                closing_kwh=closing_kwh, continuous_home=_continuous_home(selected[4]),
-                prefill_discharge_floor=(
-                    battery_energy_available_kwh if selected[4][0] == 'night_topup'
-                    else selected[4][4] if bounded_grid_fill and len(selected[4]) == 5 else None
-                ),
-            )
-            if selected[4][0] == 'active_home_replay':
-                full_planned_mode_windows = executable_windows(full_planned_mode_windows, selected[4][1])
-            has_executable_charge = any(w["mode"] in ("laden_van_net", "laden_met_zonne_energie")
-                                        for w in full_planned_mode_windows)
-            if has_executable_charge or not (planned_solar_charge_windows or planned_grid_charge_windows):
-                break
-            planned_solar_charge_windows = []
-            planned_grid_charge_windows = []
-            next_charge_opportunity = None
-            active_no_charge_reserve_kwh = max(0.0, no_charge_reserve_kwh)
-            battery_reserved_energy_kwh = min(battery_energy_available_kwh, active_no_charge_reserve_kwh)
-            battery_energy_available_for_discharge_kwh = max(0.0, battery_energy_available_kwh - battery_reserved_energy_kwh)
-            battery_exportable_energy_kwh = battery_energy_available_for_discharge_kwh
-            home_demand_until_next_charge_kwh = round(
-                sum_remaining_home_demand_until(estimated_hourly_home_demand, now, None), 3,
-            )
-        if selected is not None:
-            published = (full_planned_mode_windows if retained else
-                         battery_planner._executable_battery_windows(full_planned_mode_windows, now))
-            if published != selected[2]:
-                # Never publish or persist a different simulation from the one vetted by v2.
-                _LOGGER.warning("Battery final replay differed from the validated commands; publishing idle")
-                selected, engine_reason = None, 'publication_mismatch'
-                diagnostics.add(engine_reason)
-                full_planned_mode_windows, planned_current_mode = [], 'accu_uit'
-                planned_grid_charge_windows, planned_solar_charge_windows = [], []
-                next_planned_grid_charge_start = next_planned_solar_charge_start = None
-                next_charge_opportunity = None
-                battery_reserved_energy_kwh = min(battery_energy_available_kwh, no_charge_reserve_kwh)
-                battery_energy_available_for_discharge_kwh = battery_exportable_energy_kwh = max(
-                    0., battery_energy_available_kwh - battery_reserved_energy_kwh)
-                home_demand_until_next_charge_kwh = round(
-                    sum_remaining_home_demand_until(estimated_hourly_home_demand, now, None), 3)
-            else:
-                # Commit changes from simulation, not stale coordinator state
-                # captured before the worker was scheduled.
-                for key, value in vars(battery_planner).items():
-                    if (key != '_store_battery_cycle_state_snapshot'
-                            and (key not in draft_state or draft_state[key] is not value)):
-                        setattr(self, key, value)
-                if (draft_state.get('_battery_margin_state') or {}).get('unproven_home'):
-                    self._battery_margin_state['unproven_home'] = True
-                if selected[4][0] == 'measured_home':
-                    # Zero would mark a committed full discharge on refresh,
-                    # even when this refill protects an older, positive floor.
-                    self._battery_cycle_discharge_floor_kwh = refill_floor
-                self._published_battery_recipe = selected[4]
-                self._store_battery_cycle_state_snapshot(now)
-        battery_planner = self
-        if planner_kind == PLANNER_KIND_BATTERY and battery_soc_percent is None:
-            full_planned_mode_windows = []
-            planned_current_mode = "accu_uit"
-        elif planner_kind == PLANNER_KIND_BATTERY:
-            # Keep the energy-limited durations from the simulation. Extending
-            # short gaps or converting future charges based on today's SOC
-            # changes the energy balance without recalculating it.
-            planned_current_mode = normalize_full_battery_charge_mode(
-                mode=planned_current_mode,
-                usable_energy_kwh=battery_energy_available_kwh,
-                usable_capacity_kwh=usable_battery_capacity_kwh,
-            )
-            planned_current_mode = _mode_at_time(full_planned_mode_windows, now) or planned_current_mode
-
-        estimated_mode_windows = battery_planner._estimate_unknown_price_plan(
-            slots=energy_balance_slots, now=now, actual_windows=retained_replay or full_planned_mode_windows,
-            initial_energy=battery_energy_available_kwh, capacity=usable_battery_capacity_kwh,
-            max_charge=max_charge, max_discharge=max_discharge,
-            reserve=no_charge_reserve_kwh, min_profit=battery_min_profit, refill_recipe=selected[4],
-        ) if selected is not None else []
-
-        # Publish the capacity-limited windows actually simulated, including
-        # later solar cycles that start with energy left in the battery.
-        def actual_charge_windows(windows, mode):
-            actual = []
-            for window in windows:
-                for command in full_planned_mode_windows:
-                    if command["mode"] != mode:
-                        continue
-                    start = max(datetime.fromisoformat(window["start"]), datetime.fromisoformat(command["start"]))
-                    end = min(datetime.fromisoformat(window["end"]), datetime.fromisoformat(command["end"]))
-                    if end <= start:
-                        continue
-                    energy = 0.0
-                    for slot in energy_balance_slots:
-                        hours = max(0.0, (min(end, slot["end"]) - max(start, slot["start"])).total_seconds() / 3600)
-                        rate = max_charge if mode == "laden_van_net" else min(
-                            max_charge, chargeable_solar_kwh(slot) / max(float(slot["hours"]), 1e-9),
-                        )
-                        energy += hours * rate
-                    actual.append({**window, "start": start.isoformat(), "end": end.isoformat(),
-                                   "usable_hours": round((end - start).total_seconds() / 3600, 3),
-                                   "charge_kwh": round(energy, 6)})
-            return actual
-
-        planned_solar_charge_windows = actual_charge_windows(planned_solar_charge_windows, "laden_met_zonne_energie")
-        planned_grid_charge_windows = actual_charge_windows(planned_grid_charge_windows, "laden_van_net")
+        estimated_mode_windows = []
         grid_charge_needed_until_sunset = round(
             sum(float(window.get("usable_hours", 0.0)) * max_charge for window in planned_grid_charge_windows),
             3,
@@ -2608,58 +2365,20 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
         if planner_kind == PLANNER_KIND_BATTERY and non_heating_daily_average_kwh > 0:
             rationale_parts.append("estimated home demand is derived from total self-used energy history")
 
-        battery_strategy = "accu_uit"
-        if battery_enabled:
-            if battery_soc_percent is None:
-                rationale_parts.append("battery state of charge is unavailable, so battery control stays idle")
-            else:
-                battery_strategy = planned_current_mode
-                if battery_strategy == "laden_met_zonne_energie":
-                    score += 12
-                    rationale_parts.append(
-                        "battery is in the selected contiguous solar charge block built from the cheapest productive hours"
-                    )
-                elif battery_strategy == "laden_van_net":
-                    score += 8
-                    rationale_parts.append(
-                        "grid charging uses a profitable price window before later demand, accounting for planned solar charging"
-                    )
-                elif battery_strategy == "ontladen":
-                    score += 8
-                    rationale_parts.append(
-                        "battery discharges after solar production no longer covers the expected hourly demand"
-                    )
-                elif battery_strategy == "ontladen_naar_net":
-                    score += 6
-                    rationale_parts.append(
-                        "battery has enough energy to cover expected own demand before the next charge block, so export is allowed but optional"
-                    )
-                elif battery_total_energy_kwh <= minimum_battery_reserve_kwh and battery_soc_percent is not None:
-                    rationale_parts.append(
-                        f"battery stays above the configured minimum reserve of {battery_min_soc_percent:.0f}%"
-                    )
-                elif active_no_charge_reserve_kwh > 0 and battery_energy_available_for_discharge_kwh <= 0:
-                    rationale_parts.append(
-                        f"battery keeps a {battery_no_charge_min_soc_percent:.0f}% reserve because no profitable charge window or solar surplus is forecast"
-                    )
-                else:
-                    rationale_parts.append(
-                        "battery is idle because the current hour is outside the planned charge and discharge phases"
-                    )
-
-        schedule_windows = full_planned_mode_windows
-        if retained:
-            # The scheduler honors starts, not ends. Make any implicit gaps
-            # idle without changing the exact retained window list.
-            schedule_windows = []
-            for previous, window in zip([None, *full_planned_mode_windows], full_planned_mode_windows):
-                if previous is not None and instant(previous['end']) < instant(window['start']):
-                    schedule_windows.append({'start': previous['end'], 'mode': 'accu_uit'})
-                schedule_windows.append(window)
-        planned_battery_mode_schedule = build_battery_mode_schedule(
-            planning_start=planning_start,
-            full_planned_mode_windows=schedule_windows,
-        )
+        battery_strategy = planned_current_mode
+        rationale_parts.append(f"Battery dispatch: {battery_strategy} ({engine_reason}); "
+                               f"90% round trip, {battery_no_charge_min_soc_percent:g}% protected reserve")
+        # Only publish authorized commands as transitions. The separate
+        # forecast windows retain the full horizon for the dashboard.
+        planned_battery_mode_schedule = [dict(at=now.isoformat(), mode=OFF)]
+        for command in full_planned_mode_windows:
+            if command['mode'] == OFF or command['execute_until'] == command['start']:
+                continue
+            if planned_battery_mode_schedule[-1]['at'] == command['start']:
+                planned_battery_mode_schedule.pop()
+            if not planned_battery_mode_schedule or planned_battery_mode_schedule[-1]['mode'] != command['mode']:
+                planned_battery_mode_schedule.append(dict(at=command['start'], mode=command['mode']))
+            planned_battery_mode_schedule.append(dict(at=command['execute_until'], mode=OFF))
         planned_battery_mode_windows = _serialize_mode_windows(full_planned_mode_windows)
 
         rationale = ". ".join(rationale_parts) if rationale_parts else "planner inputs are balanced"
@@ -3166,1123 +2885,6 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
             current_mode=mode, last_charge_mode=mode, active_charge_phase_mode=phase_mode)
         self._battery_cycle_state_initialized = True
         return mode
-
-    def _select_battery_plan(self, *, source_args, diagnostics, manual_refresh=False,
-                             cycle_from=None, incumbent_recipe=None, published_plan=(),
-                             background_proposal=None, background_search=False, retained_replay=None,
-                             stop_requested=lambda: False, **plan):
-        """Search from observed state without persisting rejected trial state."""
-        if (plan['battery_soc_percent'] is None or not plan['slots']
-                or min(plan['max_charge_kw'], plan['max_discharge_kw']) <= 0):
-            return None, 'missing_data'
-        capacity = plan['usable_capacity_kwh']
-        initial = plan['initial_usable_energy_kwh']
-        # A partial PV charge does not lock direction or inherit a full-cycle
-        # discharge waiver. Release it before deciding which plans to try.
-        was_charging = getattr(self, '_charge_session_started', False)
-        self._release_solar_charge_hold(plan['no_charge_reserve_kwh'])
-        continuing = getattr(self, '_charge_session_started', False)
-        now = plan['now']
-        bounded = getattr(self, '_bounded_grid_window', None)
-        bounded_active = bounded is not None and bounded[0] <= instant(now) < bounded[1]
-        bounded_prefill = getattr(self, '_bounded_grid_prefill_floor_kwh', None) if bounded else None
-        bounded_pending = bounded is not None and instant(now) < bounded[0]
-        bounded_done = bounded is not None and (instant(now) >= bounded[1]
-                                               or (bounded_active and initial >= capacity - .005))
-        self._grid_fill_end = (self._published_grid_fill_end(now) if continuing
-            and getattr(self, '_battery_charge_source', None) == 'laden_van_net' else None)
-        # An ended grid fill can release energy above reserve at any partial
-        # SOC. Leave the normal full-SOC cycle handling unchanged.
-        compare_grid_extension = (
-            continuing and plan['battery_soc_percent'] < 100.
-            and initial < capacity - .005
-            and self._grid_fill_end is not None
-        )
-        if was_charging and not continuing and initial < capacity - .005:
-            self._battery_cycle_discharge_floor_kwh = plan['no_charge_reserve_kwh']
-        # Do not restart a released, reserve-bound PV fill on residual sunlight
-        # alone. A new executable full PV refill can still be admitted.
-        released_solar_fill = (not continuing and initial < capacity - .005
-                               and getattr(self, '_battery_charge_source', None) == 'laden_met_zonne_energie'
-                               and getattr(self, '_battery_cycle_discharge_floor_kwh', 0.) == plan['no_charge_reserve_kwh'])
-        reserve = min(initial, plan['no_charge_reserve_kwh'])
-        unrestricted = ('grid', None)
-        assessed = []
-        solar_proofs = {}  # Recipe-local evidence, never a historical grid lot.
-
-        def record_partial_solar_proof(variant, basis):
-            solar_proofs[id(variant)] = basis
-
-        committed_full = (getattr(self, '_battery_cycle_discharge_floor_kwh', None) == 0.
-                          and getattr(self, '_discharge_session_started', False)
-                          and not getattr(self, '_charge_session_started', False)
-                          and not getattr(self, '_battery_solar_reserve_relaxation', False))
-        keep_full_boundary = committed_full and initial > .005
-        timing = getattr(self, '_battery_block_timing', {})
-        active_home_end = None
-        if not continuing and not keep_full_boundary and initial > reserve + .005:
-            tick = instant(now)
-            active_home_end = next((instant(w['end']) for w in timing.get('windows', ())
-                if w['mode'] == 'ontladen' and not w.get('standby')
-                and instant(w['start']) <= tick < instant(w['end'])), None)
-
-        target, night = night_topup_target(plan['slots'], plan['now'], initial, capacity, plan['max_charge_kw'])
-
-        # Searches regenerate source choices with today's admission rules.
-        # The source recipe proves a particular plan. Measured PV inventory
-        # below is independent of that plan and constrains all new commands.
-        def recipe_of(variant):
-            return variant[2] if len(variant) == 3 else (variant[0],)
-
-        def dispatch_recipe(variant):
-            # Both the optimizer's replay and the normal search construct a
-            # stop-buying baseline. Its measured discharge belongs to the
-            # existing refill, but it is not itself a new purchase candidate.
-            if (variant[0] == 'finish_partial_grid_fill' and (bounded_active or bounded_done)
-                    and _refill_floor(fixed_recipe) is not None):
-                return fixed_recipe
-            return recipe_of(variant)
-
-        def adjusted_floor(variant):
-            return _refill_floor(dispatch_recipe(variant))
-
-        solar_fallback = ('grid', frozenset(), ('grid', 'without_grid')) if target and night else None
-        # The night top-up already has a separately validated solar fallback.
-        # Only unblock a reserve-bound discharge cycle whose next opportunity
-        # is surplus, with no preceding household deficit to end the cycle.
-        first_flow = next((s for s in plan['slots'] if s['end'] > now and
-                           (chargeable_solar_kwh(s) > 1e-6 or s['net_solar_kwh'] < -1e-6)), None)
-        # Re-admit only the still-active suffix of a certified partial source.
-        # An unrelated solar plateau still needs a new, complete refill.
-        active_partial = (incumbent_recipe is not None and incumbent_recipe[:1] == ('partial_solar',)
-                          and len(incumbent_recipe) == 5
-                          and all(isinstance(incumbent_recipe[i], datetime) for i in (1, 4))
-                          and all(type(v) in (int, float) and isfinite(v) for v in incumbent_recipe[2:4])
-                          and incumbent_recipe[3] >= 0
-                          and instant(incumbent_recipe[4]) <= instant(now) < instant(incumbent_recipe[1])
-                          and any(w['mode'] == 'laden_met_zonne_energie'
-                                  and instant(w['start']) <= instant(now) < instant(w['end'])
-                                  for w in published_plan))
-        try_partial_solar = (not solar_fallback and not continuing and not bounded_pending
-                             and not bounded_active and not keep_full_boundary
-                             and (not released_solar_fill or active_partial)
-                             and getattr(self, '_discharge_session_started', False)
-                             and initial > reserve + .005 and first_flow is not None
-                             and chargeable_solar_kwh(first_flow) > 1e-6)
-
-        def matching_floor(baseline):
-            # Keep existing stock, not unused grid purchases, to match the
-            # no-purchase plan. The optimizer still checks both weather replays.
-            row = next((row for row in reversed(assessed) if row[0][0] == baseline), None)
-            if row is None or initial <= plan['no_charge_reserve_kwh'] + .005:
-                return None
-            score = evaluate_battery_plan(windows=row[6], slots=plan['slots'], now=now,
-                initial=initial, capacity=capacity, max_charge=plan['max_charge_kw'],
-                max_discharge=plan['max_discharge_kw'], allow_export=self._cycle_export_enabled,
-                discharge_floor=0. if committed_full else reserve)
-            if score is not None and score.end <= initial:
-                # Waiting may spend part of a household waiver. A refill cannot
-                # inherit that draw: keep the entire opening lot below the new
-                # purchase so its measured basis is still provable on replan.
-                grant = home_remainder(getattr(self, '_battery_margin_state', None), now,
-                                       initial, plan['no_charge_reserve_kwh'])
-                floor = max(score.end, reserve + grant['quantity']) if grant else score.end
-                if floor > reserve + .005:
-                    return floor
-            return None
-
-        projected_stock_cache = {}
-
-        def projected_stock(start):
-            row = next((row for row in reversed(assessed) if row[0][0] == 'reserve_only'), None)
-            if row is None:
-                return None
-            # The display stops at the cycle boundary; the simulated commands
-            # also include any executable discharge after midnight.
-            prefix = executable_windows([w for w in row[6] if w['mode'] in
-                ('ontladen', 'ontladen_naar_net') and not w.get('standby')], start)
-            key = tuple((w['mode'], w['start'], w['end']) for w in prefix)
-            if key not in projected_stock_cache:
-                score = evaluate_battery_plan(windows=prefix,
-                    slots=plan['slots'], now=now, initial=initial, capacity=capacity,
-                    max_charge=plan['max_charge_kw'], max_discharge=plan['max_discharge_kw'],
-                    allow_export=self._cycle_export_enabled, discharge_floor=reserve)
-                projected_stock_cache[key] = None if score is None else max(0., score.end - reserve)
-            return projected_stock_cache[key]
-
-        def measured_topup(terminal_floor):
-            # Keep the no-purchase plan's terminal stock. The separate prefill
-            # floor prevents spending opening stock to make room for this buy.
-            offers = self._overnight_grid_refills(plan['slots'], now, capacity - initial,
-                plan['max_charge_kw'], margin=plan['battery_min_profit'])
-            if offers:
-                block = offers[0]
-                yield 'partial_overnight_refill', block, ('partial_overnight_refill',
-                    instant(block['start']), instant(block['end']), terminal_floor, initial)
-
-        def measured_bands(*, paired=False):
-            stock = observed_stock(getattr(self, '_battery_margin_state', None), now,
-                initial, reserve, plan['battery_min_profit'])
-            # A higher-priced closing adjustment or purchase need not veto
-            # the preceding measured refill. Leave it in place, protected
-            # by both the physical floor and the recorded FIFO boundaries.
-            # A fully measured opening can also reach the physical reserve.
-            if (paired and stock.lots and not any(stock.unattributed)
-                    and all(price is not None for _, price in stock.lots)
-                    and abs(sum(q for q, _ in stock.lots) - (initial - reserve)) < 1e-6):
-                yield reserve, 0., max(price for _, price in stock.lots)
-            closings = [0.]
-            if len(stock.lots) > 1 and (not unproven_home or stock.unattributed[-1]):
-                quantity, price = stock.lots[-1]
-                # A purchase that is profitable only tomorrow can stay held
-                # during a paired refill. Do not shorten a standalone draw.
-                if price is not None and (paired or stock.unattributed[-1] or not any(
-                        slot.get('price_known', True) and float(slot['net_solar_kwh']) < -1e-9
-                        and float(slot['import_price']) + 1e-9 >= price + plan['battery_min_profit']
-                        for slot in plan['slots'])):
-                    if paired or stock.unattributed[-1]:
-                        # One adjustment may span several observations. Keep
-                        # all of it out of the measured household purchase.
-                        for i in range(len(stock.lots) - 2, -1, -1):
-                            q, cost = stock.lots[i]
-                            if cost != price or (not paired and not stock.unattributed[i]):
-                                break
-                            quantity += q
-                    closings.insert(0, quantity)
-            for closing in closings:
-                for floor in stock.home_refill_floors(closing):
-                    costs = stock.refill_costs(floor, closing)
-                    if costs:
-                        yield floor, closing, max(costs)
-
-        def refill_bands():
-            if (not keep_full_boundary and not unproven_home and initial > reserve + .005
-                    and not getattr(self, '_battery_require_profitable_cycle', False)):
-                yield from sorted(measured_bands(paired=True), key=lambda row: row[2])[:2]
-
-        def refills_for_band(held, closing, basis):
-            # A cheap band can be consumed before the refill even if
-            # the lots surrounding it cannot earn their margin yet.
-            for block, _ in self._joint_overnight_grid_refills(plan, held, measured_basis=basis):
-                yield 'partial_overnight_refill', block, (
-                    'partial_overnight_refill', instant(block['start']), instant(block['end']),
-                    held, held, closing)
-
-        def measured_refills():
-            # Try both draw depths before spending the bounded search on
-            # different charging times for the same depth.
-            bands = [refills_for_band(*band) for band in sorted(refill_bands())]
-            for choices in zip_longest(*bands):
-                yield from (choice for choice in choices if choice is not None)
-
-        def candidates(recipe=None):
-            if bounded_done:
-                yield 'finish_partial_grid_fill', None
-                return
-            if bounded_active and bounded is not None:
-                yield 'finish_partial_grid_fill', None
-                # An interim SOC already includes part of the purchase. Keep
-                # the opening stock protected, not the new SOC as a whole.
-                floor = adjusted_floor(fixed_variant) or matching_floor('finish_partial_grid_fill')
-                # Retry the live fill with a freshly sized discharge, not the
-                # published discharge that assumed energy we haven't received.
-                # A longer variant starts now and is admitted by the same
-                # two-weather profitability and inventory checks as the old end.
-                tick = instant(now)
-                # A prefill floor ties this window to an already approved
-                # discharge/refill pair; don't resize that separate recipe.
-                limit = tick if bounded_prefill is not None else tick + timedelta(
-                    hours=max(0., capacity - initial) / plan['max_charge_kw'])
-                cursor, ends = tick, []
-                for slot in plan['slots']:
-                    end = instant(slot['end'])
-                    if end <= cursor:
-                        continue
-                    if (cursor >= limit or instant(slot['start']) > cursor
-                            or not slot.get('price_known', True)):
-                        break
-                    cursor = min(end, limit)
-                    if cursor > bounded[1]:
-                        ends.append(cursor)
-                # Rounded SOC can leave less headroom than the old end assumes.
-                full_at = tick + timedelta(hours=(capacity - initial) / plan['max_charge_kw'])
-                excess = (bounded[1] - full_at).total_seconds() * plan['max_charge_kw'] / 3600
-                rounded = 0. < excess <= capacity * .01 + 1e-9
-                repairs = [full_at if rounded else bounded[1], *reversed(ends)]
-                # The first valid repair wins. When still below reserve, try
-                # the demand-sized purchase starting now before a shorter
-                # discharge at the old end. Never promote a tolerance tail.
-                held = plan['no_charge_reserve_kwh']
-                if recipe is None and ends and initial < held and (floor or 0.) <= held:
-                    refills = self._partial_overnight_grid_refills(plan, capacity - held, initial - held)
-                    preferred = next((instant(w['end']) for w in refills if instant(w['start']) == tick), None)
-                    if preferred in ends:
-                        repairs.remove(preferred)
-                        repairs.insert(0, preferred)
-                for end in repairs:
-                    if recipe is not None and end != recipe[2]:
-                        continue
-                    window = bounded[0], end
-                    key = ('bounded_grid_continuation', *window)
-                    if bounded_prefill is not None:
-                        yield 'bounded_grid_continuation', window, (*key, floor or reserve, bounded_prefill)
-                        # If rounding leaves an unpriced tail, protect all
-                        # measured energy and sell only the remaining buy.
-                        if rounded and initial > (floor or reserve) + 1e-9:
-                            yield 'bounded_grid_continuation', window, (*key, initial, bounded_prefill)
-                    else:
-                        if floor is not None:
-                            yield 'bounded_grid_continuation', window, (*key, floor)
-                        yield 'bounded_grid_continuation', window, key
-                return
-            if compare_grid_extension:
-                yield 'finish_partial_grid_fill', None
-                if instant(self._grid_fill_end) == instant(now):
-                    yield 'economic_grid_extension', None
-                return
-            if continuing:
-                # A measured commitment cannot be replaced by a new cycle.
-                yield 'continuation', None
-                return
-            # Prove the time-sensitive top-up before a reserve-only trial can
-            # consume the search budget. Publication checks apply to both.
-            if target and night and (recipe is None or recipe[0] == 'night_topup'):
-                start, end, pv_energy = target
-                solar_slots = [s for s in plan['slots'] if instant(start) <= instant(s['start'])
-                               and instant(s['end']) <= instant(end)]
-                solar = next(self._full_solar_refill_blocks(
-                    solar_slots + [s for s in plan['slots'] if instant(s['start']) >= instant(end)],
-                    now, pv_energy, plan['max_charge_kw'], plan['battery_min_profit']), [])
-                if solar and instant(solar[-1]['end']) <= instant(end):
-                    amount = capacity - initial - pv_energy
-                    blocks = self._shortfall_grid_blocks(night, now, amount, plan['max_charge_kw'])
-                    for block in blocks:
-                        key = ('night_topup', instant(block['start']))
-                        if recipe is None or recipe == key:
-                            yield 'night_topup', (solar, block), key
-            if solar_fallback is not None and recipe in (None, recipe_of(solar_fallback)):
-                yield solar_fallback
-            # Try one partial, solar-only source before a reserve-only simulation
-            # can exhaust the deadline. Never displace a committed charge.
-            if try_partial_solar and recipe in (None, ('partial_solar',)):
-                block = self._partial_solar_block(plan['slots'], now, capacity - initial,
-                                                  plan['max_charge_kw'])
-                if block:
-                    yield 'partial_solar', block
-                elif (recipe is None and first_flow is not None
-                      and instant(first_flow['start']) <= instant(now)):
-                    # A surplus that can finish the measured headroom is not a
-                    # partial source. Try it before grid trials exhaust the search
-                    # budget; it still needs the ordinary full-PV admission proof.
-                    full = next(self._full_solar_refill_blocks(plan['slots'], now,
-                        capacity - initial, plan['max_charge_kw'], plan['battery_min_profit']), None)
-                    if full and instant(full[0]['start']) == instant(now):
-                        yield 'solar', full, ('solar', 'free', instant(now))
-            # Offline and manual replans need not pass the incumbent to the
-            # optimizer. Do not spend recovery trials on a scheduled cycle:
-            # even a losing extra trial can crowd out a refill.
-            saved = getattr(self, '_battery_plan_for_revalidation', None)
-            previous = published_plan or (saved[0] if saved else ())
-            # A published measured discharge has no refill to crowd out. Let
-            # the worker compare other proven slices of the same metered stock.
-            compare_measured = (background_search and incumbent_recipe
-                and incumbent_recipe[0] == 'measured_home'
-                and not any(battery_direction(w['mode']) == 'charge' for w in previous))
-            if ((recipe is not None or compare_measured or not command_key(previous, now))
-                    and not bounded_pending and not keep_full_boundary and initial > reserve + .005
-                    and not getattr(self, '_battery_require_profitable_cycle', False)
-                    and (recipe is None or recipe[0] == 'measured_home')):
-                for floor, closing, _ in measured_bands():
-                    key = ('measured_home', floor, closing) if closing else ('measured_home', floor)
-                    for choice in (key, (*key, 'continuous')):
-                        if recipe is None or choice == recipe:
-                            yield 'measured_home', None, choice
-            if recipe is None and not solar_fallback and not bounded_pending and not keep_full_boundary:
-                running, _ = self._battery_block_context(now)
-                if released_solar_fill and running and running[0] == 'charge':
-                    # Do not let reserve/grid searches consume the remaining
-                    # sunlight. Re-admit this fill from measured SOC; no latch.
-                    block = next(self._full_solar_refill_blocks(plan['slots'], now, capacity - initial,
-                        plan['max_charge_kw'], plan['battery_min_profit']), None)
-                    if block and instant(block[0]['start']) == instant(now):
-                        yield 'solar', block, ('solar', 'free', instant(now))
-                elif (not released_solar_fill and .005 < initial < plan['no_charge_reserve_kwh'] - .005
-                      and first_flow is not None and first_flow['net_solar_kwh'] < 0):
-                    # A household drain to minimum requires a full-capacity
-                    # solar refill. Rank complete blocks by foregone export,
-                    # not start time, before the combinatorial grid search.
-                    blocks = self._full_solar_refill_blocks(plan['slots'], now, capacity,
-                        plan['max_charge_kw'], plan['battery_min_profit'])
-                    best = min(blocks, key=lambda b: sum(w['charge_kwh'] * w['price'] for w in b),
-                               default=None)
-                    if best:
-                        yield 'solar', best, ('solar', 'capacity', instant(best[0]['start']))
-            yield 'reserve_only', None
-
-            # At reserve without a discharge latch, preserve the normal full
-            # grid trial before spending the budget on bounded alternatives.
-            grid_first = (initial <= reserve + .005 and not bounded_pending
-                          and not getattr(self, '_discharge_session_started', False))
-            if grid_first:
-                yield unrestricted
-            partial_with_matching_stock = []
-            if not keep_full_boundary:
-                floor = None
-                tried_matching_stock = False
-                full = iter(self._overnight_grid_refills(plan['slots'], now, capacity - reserve,
-                            plan['max_charge_kw'], margin=plan['battery_min_profit'])) if (
-                                initial > reserve + .005 or bounded_pending) and (
-                                recipe is None or recipe[0] == 'contiguous_grid_refill') else iter(())
-                partial = iter(self._partial_overnight_grid_refills(
-                    plan, capacity - plan['no_charge_reserve_kwh'], initial - plan['no_charge_reserve_kwh'],
-                    projected_stock=projected_stock)) if (
-                    recipe is None or recipe[0] == 'partial_overnight_refill') else iter(())
-                # Revalidate a pending fill against actual inputs regardless of date.
-                if recipe is None and bounded_pending:
-                    # Timing can shorten the opening draw and therefore the
-                    # actual refill. Reprice the pair from current stock rather
-                    # than discarding it when its nominal end no longer matches.
-                    if _measured_refill(incumbent_recipe):
-                        yield from measured_refills()
-                    start, end = bounded
-                    amount = (end - start).total_seconds() / 3600 * plan['max_charge_kw']
-                    for block in self._contiguous_grid_extension(
-                            plan['slots'], start, amount, plan['max_charge_kw']):
-                        if instant(block['start']) != start or instant(block['end']) != end:
-                            continue
-                        if bounded_prefill is not None:
-                            yield 'partial_overnight_refill', block, ('partial_overnight_refill', start, end,
-                                matching_floor('reserve_only') or reserve, bounded_prefill)
-                            continue
-                        yield 'partial_overnight_refill', block, ('partial_overnight_refill', start, end)
-                        if (floor := matching_floor('reserve_only')) is not None:
-                            yield 'partial_overnight_refill', block, ('partial_overnight_refill', start, end, floor)
-                # A future automatic block is a comparison plan, not an active
-                # charge limit. Try the measured fill before the wider search.
-                if recipe is None and bounded_pending and background_search:
-                    yield from measured_topup(matching_floor('reserve_only') or reserve)
-                compare_topup = recipe is None and initial > reserve + .005 and not bounded_pending
-                if compare_topup:
-                    floor = matching_floor('reserve_only')
-                    # If waiting cannot use the opening stock, try this before
-                    # spending the foreground deadline on discharge-first plans.
-                    if floor is not None and floor >= initial - .005:
-                        yield from measured_topup(floor)
-                # Give the highest-ranked full refill priority over joint proposals.
-                if (first_full := next(full, None)) is not None:
-                    yield 'contiguous_grid_refill', first_full, ('contiguous_grid_refill', instant(first_full['start']))
-                # Preserve the cheapest existing matched-stock proposal under
-                # the deadline before spending it on the broader joint search.
-                first_partial = next(partial, None) if recipe is None and not bounded_pending else None
-                measured = measured_refills() if compare_topup else iter(())
-                prioritized_partial_keys = set()
-                if first_partial is not None:
-                    tried_matching_stock = True
-                    first_key = ('partial_overnight_refill', instant(first_partial['start']),
-                                 instant(first_partial['end']))
-                    if floor is not None:
-                        yield 'partial_overnight_refill', first_partial, (*first_key, floor)
-                        # Try one block per measured depth before more variants
-                        # at the same matched-stock floor.
-                        yield from islice(measured, 2)
-                        remaining_partial = list(partial)
-                        for block in remaining_partial:
-                            key = ('partial_overnight_refill', instant(block['start']), instant(block['end']))
-                            prioritized_partial_keys.add(key)
-                            yield 'partial_overnight_refill', block, (*key, floor)
-                        partial = iter(remaining_partial)
-                if compare_topup:
-                    terminal_floor = floor or reserve
-                    yield from measured
-                    for block, prefill_floor in self._joint_overnight_grid_refills(plan, terminal_floor):
-                        yield 'partial_overnight_refill', block, (
-                            'partial_overnight_refill', instant(block['start']), instant(block['end']),
-                            terminal_floor, prefill_floor)
-                    if terminal_floor < initial - .005:
-                        yield from measured_topup(terminal_floor)
-                if first_partial is not None:
-                    yield 'partial_overnight_refill', first_partial, first_key
-                while True:
-                    complete, bounded_fill = next(full, None), next(partial, None)
-                    if complete is None and bounded_fill is None:
-                        break
-                    if complete is not None:
-                        yield 'contiguous_grid_refill', complete, ('contiguous_grid_refill', instant(complete['start']))
-                    if bounded_fill is not None:
-                        key = ('partial_overnight_refill', instant(bounded_fill['start']), instant(bounded_fill['end']))
-                        if bounded_pending and bounded_prefill is not None and key[1] == bounded[0]:
-                            continue
-                        if recipe is None:
-                            if not tried_matching_stock:
-                                tried_matching_stock = True
-                                floor = matching_floor('reserve_only')
-                                if floor is not None:
-                                    yield 'partial_overnight_refill', bounded_fill, (*key, floor)
-                            elif floor is not None and key not in prioritized_partial_keys:
-                                partial_with_matching_stock.append((bounded_fill, (*key, floor)))
-                        if recipe is None or key == recipe:
-                            yield 'partial_overnight_refill', bounded_fill, key
-            if not grid_first:
-                yield unrestricted
-            # Below reserve, a fragmented purchase can lose energy when the
-            # command timing enforces pauses. Try a contiguous full refill
-            # through the same source admission and executable profit checks.
-            if (initial < plan['no_charge_reserve_kwh'] - .005
-                    and (recipe is None or recipe[:2] == ('grid', 'contiguous'))):
-                slots = plan['slots']
-                power = plan['max_charge_kw']
-                options = []
-                if power > 0 and capacity > initial:
-                    # Rank blocks with enough later discharge capacity before
-                    # cheaper blocks that would leave purchased energy unused.
-                    # This optimistic screen only orders the two trials; the
-                    # executable replay still decides whether either pays.
-                    outlet_starts, outlet_ends, outlet_kwh = [], [], [0.]
-                    for slot in slots:
-                        if not slot.get('price_known', True):
-                            continue
-                        limit = plan['max_discharge_kw'] * float(slot['hours'])
-                        demand = max(0., -float(slot['net_solar_kwh']))
-                        if self._cycle_export_enabled and float(slot['export_price']) > 0.:
-                            demand = limit
-                        if (usable := min(demand, limit)) > 1e-9:
-                            outlet_starts.append(instant(slot['start']))
-                            outlet_ends.append(instant(slot['end']))
-                            outlet_kwh.append(outlet_kwh[-1] + usable)
-                    last_outlet = outlet_ends[-1] if outlet_ends else instant(now)
-                    usable_above_reserve = capacity - plan['no_charge_reserve_kwh']
-                    duration = timedelta(hours=(capacity - initial) / power)
-                    for slot in slots:
-                        start = max(now, slot['start'])
-                        key = ('grid', 'contiguous', instant(start))
-                        if (slot['end'] <= now or key[2] + duration >= last_outlet
-                                or (recipe is not None and key != recipe)):
-                            continue
-                        block = self._contiguous_grid_extension(slots, start, capacity - initial, power)
-                        if block:
-                            end = instant(block[0]['end'])
-                            outlet = bisect_right(outlet_ends, end)
-                            later_kwh = outlet_kwh[-1] - outlet_kwh[outlet]
-                            if outlet < len(outlet_starts) and outlet_starts[outlet] < end:
-                                elapsed_fraction = ((end - outlet_starts[outlet])
-                                                    / (outlet_ends[outlet] - outlet_starts[outlet]))
-                                later_kwh -= elapsed_fraction * (outlet_kwh[outlet + 1] - outlet_kwh[outlet])
-                            options.append((later_kwh + .005 < usable_above_reserve, block[0]['price'], key, end))
-                for _, _, key, end in sorted(options)[:2]:
-                    yield 'grid', frozenset(s['start'] for s in slots
-                        if instant(s['end']) > key[2] and instant(s['start']) < end), key
-            # Keep additional matched trials behind the existing grid trial.
-            for bounded_fill, key in partial_with_matching_stock:
-                yield 'partial_overnight_refill', bounded_fill, key
-            if recipe in (('grid', 'skip_first'), ('grid', 'without_grid')):
-                simulate(unrestricted)
-            grid = next((row[2] for row in assessed if row[0] == unrestricted), [])
-            if grid:
-                if solar_fallback is None:
-                    yield 'grid', frozenset(), ('grid', 'without_grid')
-                start = datetime.fromisoformat(grid[0]['start'])
-                yield ('grid', frozenset(s['start'] for s in plan['slots'] if s['start'] > start),
-                       ('grid', 'skip_first'))
-            eligible = [s for s in plan['slots'] if s['end'] > plan['now'] and s.get('price_known', True)]
-            prices = sorted({float(s['import_price']) for s in eligible})
-            if len(prices) > 1:
-                cap = prices[(len(prices) - 1) // 3]
-                yield ('grid', frozenset(s['start'] for s in eligible if s['import_price'] <= cap),
-                       ('grid', 'cheap_third'))
-            if recipe is not None and recipe[0] != 'solar':
-                return
-            # Interleave full PV refill targets so one size cannot starve the others.
-            targets = {'capacity': capacity, 'free': capacity - initial, 'reserve': capacity - reserve}
-            starts = plan['slots']
-            if recipe is None:
-                sized = {size: basis for basis, size in reversed(targets.items())}
-            else:
-                _, basis, start = recipe
-                sized = {targets[basis]: basis}
-                # Only the suffix at the original start (clipped at now) is
-                # relevant. Later slots are still needed for the profit check.
-                starts = [slot for slot in starts if instant(slot['end']) > start]
-            generators = [(basis, self._full_solar_refill_blocks(
-                starts, now, size, plan['max_charge_kw'], plan['battery_min_profit']))
-                for size, basis in sorted(sized.items(), reverse=True) if size > .005]
-            while generators:
-                for basis, generate in tuple(generators):
-                    block = next(generate, None)
-                    if block is None:
-                        generators.remove((basis, generate))
-                    else:
-                        start = instant(block[0]['start'])
-                        if recipe is not None and start > recipe[2]:
-                            return
-                        yield 'solar', block, ('solar', basis, start)
-
-        def replay_incumbent():
-            if incumbent_recipe is None:
-                return None
-            recipe = incumbent_recipe[:1] if incumbent_recipe[0] == 'partial_solar' else incumbent_recipe
-            if recipe[0] in ('partial_overnight_refill', 'bounded_grid_continuation'):
-                # Recompute the reserve comparison during the normal search.
-                return None
-            if recipe[0] == 'solar':
-                recipe = (*recipe[:2], max(instant(now), recipe[2]))
-            return next((variant for variant in candidates(recipe) if recipe_of(variant) == recipe), None)
-
-        def replay_recipe(recipe, *, proposal=False):
-            if recipe is None:
-                return None
-            if recipe[0] == 'partial_solar':
-                recipe = recipe[:1]
-            if recipe[0] == 'active_home_replay':
-                return ('active_home_replay', None) if active_home_end == recipe[1] else None
-            if recipe[0] == 'solar':
-                recipe = (*recipe[:2], max(instant(now), recipe[2]))
-            if recipe[0] in ('partial_overnight_refill', 'bounded_grid_continuation') and len(recipe) > 2:
-                start, end = recipe[1:3]
-                if bounded_active and start <= instant(now) and (
-                        recipe[0] == 'bounded_grid_continuation' or bounded == (start, end)):
-                    # Respect the already-running direction and recompute its
-                    # reserve comparison from current SOC.
-                    return next((v for v in candidates(recipe) if len(v) == 3
-                                 and v[0] == 'bounded_grid_continuation' and len(v[2]) == len(recipe)),
-                                ('bounded_grid_continuation', bounded) if bounded == (start, end) else None)
-                if recipe[0] == 'partial_overnight_refill' and not continuing:
-                    if bounded_pending and bounded != (start, end):
-                        # Rebuild the proposed fill with the current headroom,
-                        # prices and no-buy floor. Never relax a running block.
-                        tick = instant(now)
-                        if not proposal or end <= tick:
-                            return None
-                        if _measured_refill(recipe):
-                            return next((v for v in measured_refills() if v[2] == recipe), None)
-                        if start < tick:
-                            # The worker may have selected an immediate start.
-                            # No energy has been bought while awaiting publication.
-                            recipe = (recipe[0], tick, tick + (end - start), *recipe[3:])
-                        floor = matching_floor('reserve_only') or reserve
-                        return next((v for v in measured_topup(floor) if v[2] == recipe), None)
-                    if start < instant(now):
-                        return None
-                    amount = (end - start).total_seconds() / 3600 * plan['max_charge_kw']
-                    blocks = self._contiguous_grid_extension(plan['slots'], start, amount, plan['max_charge_kw'])
-                    if blocks and instant(blocks[0]['end']) == end:
-                        if len(recipe) >= 6:
-                            if _measured_refill(recipe) and any(
-                                    (floor, closing) == (recipe[3], recipe[5])
-                                    for floor, closing, _ in refill_bands()):
-                                return 'partial_overnight_refill', blocks[0], recipe
-                            return None
-                        if len(recipe) > 3 and abs((matching_floor('reserve_only') or reserve) - recipe[3]) > .005:
-                            return None
-                        return 'partial_overnight_refill', blocks[0], recipe
-                return None
-            candidate = next((v for v in candidates(recipe) if recipe_of(v) == recipe), None)
-            if (candidate is None and continuing and recipe[0] in
-                    ('grid', 'contiguous_grid_refill', 'night_topup', 'solar')):
-                return next((v for v in candidates() if v[0] == 'continuation'), None)
-            return candidate
-
-        def simulate(variant):
-            windows = simulate_commands(variant)
-            if unproven_home and windows and any(battery_direction(w['mode']) == 'discharge' for w in windows):
-                # Never replace lost proof with a FIFO sale. A bounded household
-                # purchase can still stand alone if it protects the entire opening
-                # balance, or if the increase above its floor is already metered.
-                recipe = dispatch_recipe(variant)
-                if recipe[0] != 'measured_home':
-                    floor = adjusted_floor(variant)
-                    if (len(recipe) != 4 or floor is None or not reserve < floor <= initial + 1e-9
-                            or getattr(self, '_battery_require_profitable_cycle', False)
-                            or any(w['mode'] not in ('accu_uit', 'laden_van_net', 'ontladen') for w in windows)):
-                        return None
-                    stock = observed_stock(getattr(self, '_battery_margin_state', None), now,
-                        initial, reserve, plan['battery_min_profit'])
-                    costs = stock.refill_costs(floor)
-                    if costs is None or (not costs and not any(w['mode'] == 'laden_van_net' for w in windows)):
-                        return None
-            return windows
-
-        def simulate_commands(variant):
-            kind, value = variant[:2]
-            if variant is fixed_variant:
-                return fixed_windows
-            if variant is discharge_prefix_variant:
-                return discharge_prefix_windows
-            grid_prefill = None
-            bounded_fill = kind in ('partial_overnight_refill', 'bounded_grid_continuation', 'measured_home')
-            bounded_floor = adjusted_floor(variant)
-            recipe = recipe_of(variant)
-            prefill_floor = recipe[4] if len(recipe) == 5 else None
-            trial = copy(self)
-            trial._store_battery_cycle_state_snapshot = lambda timestamp: None
-            if getattr(trial, '_battery_solar_reserve_relaxation', False):
-                trial._battery_solar_reserve_relaxation = False
-                trial._battery_cycle_discharge_floor_kwh = plan['no_charge_reserve_kwh']
-            trial._full_arbitrage_intervals = []
-            if kind == 'finish_partial_grid_fill':
-                # The no-more-purchases comparison can sell the measured
-                # portion of this same refill, not the protected opening stock.
-                bounded_fill = bounded_floor is not None
-                # Releasing direction is not completion at full SOC and must
-                # not inherit a previous refill's permission to use reserve.
-                trial._charge_session_started = False
-                trial._discharge_session_started = True
-                trial._battery_charge_source = None
-                trial._grid_fill_end = None
-                trial._battery_cycle_discharge_floor_kwh = plan['no_charge_reserve_kwh']
-                solar, purchased = [], []
-            elif kind == 'economic_grid_extension':
-                extension = self._contiguous_grid_extension(
-                    plan['slots'], now, capacity - initial, plan['max_charge_kw'])
-                if not extension:
-                    return None
-                trial._battery_cycle_discharge_floor_kwh = plan['no_charge_reserve_kwh']
-                solar, purchased = [], extension
-            elif kind in ('solar', 'partial_solar'):
-                solar, purchased = value, []
-                if kind == 'partial_solar':
-                    trial._battery_cycle_discharge_floor_kwh = plan['no_charge_reserve_kwh']
-            elif kind == 'night_topup':
-                solar, block = value
-                purchased = [block]
-                # This top-up was sized against opening stock, before the first charge.
-                prefill_floor = initial
-                trial._battery_cycle_discharge_floor_kwh = plan['no_charge_reserve_kwh']
-            elif kind in ('reserve_only', 'active_home_replay', 'measured_home'):
-                solar, purchased = [], []
-                if kind == 'reserve_only' and unproven_home:
-                    # Compare against waiting, not a sale of unproven stock,
-                    # for both the matching floor and the savings replays.
-                    bounded_fill, bounded_floor = True, initial
-                if getattr(trial, '_battery_cycle_discharge_floor_kwh', None) != 0.0:
-                    trial._battery_cycle_discharge_floor_kwh = plan['no_charge_reserve_kwh']
-            elif kind in ('contiguous_grid_refill', 'partial_overnight_refill'):
-                solar, purchased = [], [value]
-                trial._battery_cycle_discharge_floor_kwh = plan['no_charge_reserve_kwh']
-            elif kind == 'bounded_grid_continuation':
-                start, end = max(instant(now), value[0]), value[1]
-                amount = (end - start).total_seconds() / 3600 * plan['max_charge_kw']
-                purchased = self._contiguous_grid_extension(plan['slots'], start, amount, plan['max_charge_kw'])
-                if not purchased or amount > capacity - initial + 1e-9:
-                    return None
-                solar = []
-                if bounded_active:
-                    trial._charge_session_started = True
-                    trial._discharge_session_started = False
-                    trial._battery_charge_source = 'laden_van_net'
-                trial._battery_cycle_discharge_floor_kwh = plan['no_charge_reserve_kwh']
-            else:
-                if value is not None:
-                    trial._optimizer_grid_starts = value
-                solar, purchased = trial._plan_bound_charge_windows(**source_args)
-                if (purchased and not solar and not continuing
-                        and sum(float(w['charge_kwh']) for w in purchased)
-                            < source_args['current_remaining_capacity_kwh'] - .005):
-                    if variant != unrestricted:
-                        return None
-                    solar, purchased = [], []
-                    trial._full_arbitrage_intervals = []
-                    trial._battery_solar_reserve_relaxation = False
-                    trial._battery_cycle_discharge_floor_kwh = plan['no_charge_reserve_kwh']
-            admitted = copy(trial)
-            if keep_full_boundary:
-                admitted._battery_cycle_discharge_floor_kwh = 0.
-                trial._battery_cycle_discharge_floor_kwh = 0.
-            windows = trial._build_mode_windows_from_hourly_plan(
-                **plan, planned_solar_charge_windows=solar, planned_grid_charge_windows=purchased,
-                bounded_grid_fill=bounded_fill, bounded_discharge_floor=bounded_floor,
-                prefill_discharge_floor=prefill_floor, closing_kwh=_closing_kwh(recipe),
-                continuous_home=_continuous_home(recipe))[0]
-            if kind == 'measured_home' and (not any(w['mode'] == 'ontladen' and not w.get('standby') for w in windows)
-                    or any(w['mode'] not in ('accu_uit', 'ontladen') for w in windows)):
-                return None
-            if kind == 'active_home_replay':
-                if active_home_end is None:
-                    return None
-                windows = executable_windows(windows, active_home_end)
-            if kind in ('contiguous_grid_refill', 'partial_overnight_refill'):
-                # Block timing can remove a short discharge that the source
-                # simulation counted. Size the refill from surviving commands.
-                start = datetime.fromisoformat(value['start'])
-                before = executable_windows(windows, start)
-                if not bounded_fill and not bounded_pending and not any(
-                        w['mode'] == 'ontladen' and not w.get('standby')
-                        for w in before):
-                    return None
-                stock = evaluate_battery_plan(
-                    windows=before, slots=plan['slots'], now=now, initial=initial, capacity=capacity,
-                    max_charge=plan['max_charge_kw'], max_discharge=plan['max_discharge_kw'],
-                    allow_export=self._cycle_export_enabled, discharge_floor=bounded_floor or reserve)
-                if stock is None:
-                    return None
-                amount = capacity - stock.end
-                if bounded_fill:
-                    amount = float(value['charge_kwh'])
-                    if stock.end + amount > capacity + 1e-9:
-                        if not _measured_refill(recipe):
-                            return None
-                        # The evening load can leave less room than forecast.
-                        amount = capacity - stock.end
-                if amount <= 0 or plan['max_charge_kw'] <= 0:
-                    return None
-                purchased = self._contiguous_grid_extension(plan['slots'], start, amount, plan['max_charge_kw'])
-                if not purchased or instant(purchased[0]['end']) > instant(value['end']):
-                    return None
-                grid_prefill = instant(start), stock.end
-                trial = copy(admitted)
-                windows = trial._build_mode_windows_from_hourly_plan(
-                    **plan, planned_solar_charge_windows=[], planned_grid_charge_windows=purchased,
-                    grid_prefill=grid_prefill, bounded_grid_fill=bounded_fill,
-                    bounded_discharge_floor=bounded_floor, prefill_discharge_floor=prefill_floor,
-                    closing_kwh=_closing_kwh(recipe))[0]
-            if (solar or purchased) and not any(w['mode'] in ('laden_van_net', 'laden_met_zonne_energie')
-                                                for w in windows):
-                if bounded_fill or (variant != unrestricted and not continuing):
-                    return None
-                # A rejected refill cannot release the reserve or allow export.
-                solar, purchased = [], []
-                admitted._full_arbitrage_intervals = []
-                admitted._battery_solar_reserve_relaxation = False
-                admitted._battery_cycle_discharge_floor_kwh = 0. if keep_full_boundary else plan['no_charge_reserve_kwh']
-                trial = copy(admitted)
-                windows = trial._build_mode_windows_from_hourly_plan(
-                    **plan, planned_solar_charge_windows=[], planned_grid_charge_windows=[])[0]
-            executable = self._executable_battery_windows(windows, plan['now'])
-            if kind in ('contiguous_grid_refill', 'partial_overnight_refill'):
-                first_charge = next((w for w in executable if w['mode'] == 'laden_van_net'), None)
-                if first_charge is None or not any(
-                        w['mode'] == 'ontladen' and not w.get('standby')
-                        and instant(w['start']) >= instant(first_charge['end']) for w in windows):
-                    return None
-            if kind == 'economic_grid_extension' and not any(
-                    w['mode'] == 'laden_van_net' and instant(w['start']) == instant(now)
-                    for w in executable):
-                return None
-            refill_backed = bool(solar or purchased) and trial._battery_cycle_discharge_floor_kwh == 0.
-            assessed.append((variant, solar, purchased, admitted, executable, refill_backed, windows, grid_prefill))
-            return executable
-
-        fixed_recipe: tuple = incumbent_recipe or ('published_commands',)
-        fixed_kind = fixed_recipe[0]
-        released_grid_fill = compare_grid_extension and not bounded_active
-        # A discharge-only suffix sells measured stock. It cannot prove a
-        # second purchase, and must still respect the original refill floor.
-        saved_floor = _refill_floor(fixed_recipe)
-        unproven_home = (getattr(self, '_battery_margin_state', None) or {}).get('unproven_home')
-        refill_tail = (saved_floor is not None and saved_floor > plan['no_charge_reserve_kwh']
-                       and not any(battery_direction(w['mode']) == 'charge' and instant(w['end']) > instant(now)
-                                   for w in published_plan))
-        if released_grid_fill or refill_tail:
-            fixed_kind = 'finish_partial_grid_fill'
-        elif self._has_grid_fill_latch() and fixed_kind not in (
-                'partial_overnight_refill', 'bounded_grid_continuation', 'night_topup'):
-            fixed_kind = 'continuation'
-        unproven_solar = (fixed_recipe[0] == 'published_commands' and initial < capacity - .005
-                          and (released_solar_fill or any(w['mode'] == 'laden_met_zonne_energie'
-                               and instant(w['end']) <= instant(now) for w in published_plan)))
-        partial_tail = ((fixed_recipe[0] == 'partial_solar' or unproven_solar) and not any(
-            battery_direction(w['mode']) == 'charge' and instant(w['end']) > instant(now)
-            for w in published_plan))
-        if partial_tail:
-            fixed_kind = 'published_solar_discharge'
-        fixed_variant = (fixed_kind, None, fixed_recipe)
-        fixed_windows = []
-        discharge_prefix_recipe = ('published_discharge_prefix',)
-        discharge_prefix_variant = (discharge_prefix_recipe[0], None, discharge_prefix_recipe)
-        discharge_prefix_windows = []
-
-        def commands_pass_timing(windows):
-            checked = enforce_battery_block_timing(windows, now=now,
-                context=self._battery_block_context(now))
-            if command_key(checked, now, include_standby=True) != command_key(windows, now, include_standby=True):
-                diagnostics.add('published_command_timing')
-                return False
-            return True
-
-        def revalidate_commands():
-            tick = instant(now)
-            for window in published_plan:
-                start, end = instant(window['start']), instant(window['end'])
-                if end > tick:
-                    fixed_windows.append({**window, 'start': now.isoformat(),
-                        'usable_hours': (end - tick).total_seconds() / 3600}
-                        if start < tick else dict(window))
-            if not fixed_windows:
-                return None
-            if fixed_recipe[0] == 'measured_home':
-                # A saved duration is not proof of a purchase. Reject stale or
-                # unrecognised inventory rather than falling back to FIFO.
-                if (not refill_tail or continuing or keep_full_boundary
-                        or not observed_stock(getattr(self, '_battery_margin_state', None), now,
-                            initial, reserve, plan['battery_min_profit']).refill_costs(saved_floor, _closing_kwh(fixed_recipe))
-                        or getattr(self, '_battery_require_profitable_cycle', False)
-                        or initial <= saved_floor + 1e-9
-                        or any(w['mode'] not in ('accu_uit', 'ontladen') for w in fixed_windows)):
-                    return None
-            if (fixed_kind == 'partial_solar' and len(fixed_recipe) == 5
-                    and isinstance(fixed_recipe[4], datetime) and instant(fixed_recipe[4]) < tick
-                    and not active_partial):
-                # An inactive elapsed source cannot authorize a different charge.
-                return None
-            if partial_tail and (continuing or getattr(self, '_battery_charge_source', None) != 'laden_met_zonne_energie'
-                    or len(fixed_recipe) != 5 or not isinstance(fixed_recipe[1], datetime)
-                    or not isinstance(fixed_recipe[4], datetime)
-                    or not instant(fixed_recipe[4]) < instant(fixed_recipe[1]) <= tick
-                    or not all(type(v) in (int, float) and isfinite(v) for v in fixed_recipe[2:4]) or fixed_recipe[3] < 0):
-                diagnostics.add('partial_solar_tail_unproven')
-                return None
-            first = next((w for w in fixed_windows if battery_direction(w['mode'])), None)
-            if released_grid_fill and first and battery_direction(first['mode']) == 'charge':
-                # Restarting an ended partial fill needs the normal admission
-                # check. It cannot inherit the prior charge commitment.
-                return None
-            return fixed_variant if commands_pass_timing(fixed_windows) else None
-
-        def resize_published_home(limit):
-            # The optimizer has verified a single household block (possibly
-            # split across tariffs). Keep the original recipe and lot floor.
-            shortened = []
-            for window in fixed_windows:
-                start, end = instant(window['start']), instant(window['end'])
-                if start >= limit:
-                    break
-                if end > limit:
-                    local_end = limit.astimezone(now.tzinfo) if now.tzinfo else limit
-                    window = dict(window, end=local_end.isoformat(),
-                                  usable_hours=(limit - start).total_seconds() / 3600)
-                shortened.append(window)
-            if not commands_pass_timing(shortened):
-                return None
-            fixed_windows[:] = shortened
-            return fixed_variant
-
-        def revalidate_discharge_prefix():
-            if continuing or self._has_grid_fill_latch():
-                return None
-            # Only retain commands before the first charge, never a discharge
-            # whose energy or reserve release depended on the rejected refill.
-            first_charge = next((i for i, w in enumerate(fixed_windows)
-                                 if battery_direction(w['mode']) == 'charge'), None)
-            if first_charge is None or fixed_windows[first_charge]['mode'] != 'laden_van_net':
-                return None
-            prefix = fixed_windows[:first_charge]
-            while prefix and prefix[-1]['mode'] == 'accu_uit':
-                prefix.pop()
-            if not any(battery_direction(w['mode']) == 'discharge' and not w.get('standby') for w in prefix):
-                return None
-            discharge_prefix_windows.extend(prefix)
-            return discharge_prefix_variant if commands_pass_timing(discharge_prefix_windows) else None
-
-        acquired_pv = getattr(self, '_partial_pv_stock', None)
-        if acquired_pv:
-            stock = observed_stock(getattr(self, '_battery_margin_state', None), now,
-                initial, 0., plan['battery_min_profit'])
-            costs = [cost for qty, cost in stock.lots if qty > 1e-9 and cost is not None]
-            costs.extend(cost for cost in (stock.held_cost, getattr(self, '_battery_grid_charge_price', None))
-                         if cost is not None)
-            acquired_pv = dict(acquired_pv, grid_basis=max(costs, default=None))
-
-        def opening_lots(stock, floor, recipe):
-            if not _measured_refill(recipe):
-                return None
-            closing = _closing_kwh(recipe)
-            if (not closing and abs(floor - stock.reserve) < 1e-9
-                    and not any(stock.unattributed)
-                    and all(price is not None for _, price in stock.lots)
-                    and abs(sum(q for q, _ in stock.lots) - (initial - floor)) < 1e-6):
-                return tuple(stock.lots)
-            return stock.refill_lots(floor, closing)
-
-        def scoring_policy(variant):
-            need_full_solar = released_solar_fill and not (active_partial and variant[0] == 'partial_solar')
-            if variant is fixed_variant or variant is discharge_prefix_variant:
-                independent_discharge = (variant is discharge_prefix_variant
-                                         or fixed_kind == discharge_prefix_recipe[0] or partial_tail or refill_tail)
-                held = plan['no_charge_reserve_kwh'] if fixed_recipe[0] in (
-                    'partial_overnight_refill', 'bounded_grid_continuation', 'measured_home') else 0.
-                stock = observed_stock(getattr(self, '_battery_margin_state', None), now,
-                    initial, held, plan['battery_min_profit'])
-                costs = [price for quantity, price in stock.lots if quantity > 1e-9 and price is not None]
-                basis = getattr(self, '_battery_grid_charge_price', None) if initial > .01 else None
-                if basis is not None:
-                    costs.append(basis)
-                windows = fixed_windows if variant is fixed_variant else discharge_prefix_windows
-                has_charge = any(battery_direction(w['mode']) == 'charge' for w in windows)
-                fallback_reserve = max(plan['no_charge_reserve_kwh'], adjusted_floor(variant) or 0.)
-                if partial_tail:
-                    # No new purchase: check both destination tariffs against the admitted
-                    # PV basis AND existing historical costs. Never record PV as a grid lot.
-                    costs.append(fixed_recipe[2])
-                    fallback_reserve = max(fallback_reserve, fixed_recipe[3])
-                history = dict(basis=max(costs, default=None), require_home_outlet=partial_tail)
-                if ((held or fixed_recipe[0] == 'measured_home') and adjusted_floor(variant)
-                        and held < fallback_reserve <= initial + 1e-9
-                        and not getattr(self, '_battery_require_profitable_cycle', False)):
-                    refill = stock.refill_lots(fallback_reserve, _closing_kwh(fixed_recipe))
-                    if refill:
-                        history['home_basis'] = max(price for _, price in refill)
-                        if fixed_recipe[0] == 'measured_home':
-                            history['refill_lots'] = refill
-                    elif (refill == () and fixed_kind == 'partial_overnight_refill'
-                          and abs(initial - fallback_reserve) <= 1e-9):
-                        # No purchase measured yet. Only a simulated import above
-                        # this protected floor may start a new household basis.
-                        history['pending_refill'] = True
-                return {'fixed_history': history,
-                        'opening_lots': opening_lots(stock, fallback_reserve, fixed_recipe),
-                        **({'discharge_floor': fallback_reserve, 'committed_full': False}
-                           if independent_discharge else {}),
-                        'require_solar_completion': need_full_solar,
-                        'fallback_reserve': fallback_reserve,
-                        'allow_refill_backed_discharge': has_charge
-                            and getattr(self, '_battery_cycle_discharge_floor_kwh', None) == 0.
-                            and not getattr(self, '_battery_solar_reserve_relaxation', False)}
-            if variant[0] == 'measured_home':
-                floor = adjusted_floor(variant)
-                stock = observed_stock(getattr(self, '_battery_margin_state', None), now,
-                    initial, reserve, plan['battery_min_profit'])
-                refill = stock.refill_lots(floor, _closing_kwh(recipe_of(variant)))
-                basis = max(price for _, price in refill)
-                return dict(fixed_history=dict(basis=basis, home_basis=basis, refill_lots=refill),
-                            allow_refill_backed_discharge=False, committed_full=False,
-                            fallback_reserve=floor, discharge_floor=floor)
-            pv_reserve_cost = None
-            if (variant[0] == 'solar' and assessed[-1][5] and initial < plan['no_charge_reserve_kwh'] - .005):
-                stock = observed_stock(getattr(self, '_battery_margin_state', None), now,
-                    initial, 0., plan['battery_min_profit'])
-                costs = [cost for quantity, cost in stock.lots if quantity > 1e-9 and cost is not None]
-                costs.extend(cost for cost in (stock.held_cost, getattr(self, '_battery_grid_charge_price', None))
-                             if cost is not None)
-                pv_reserve_cost = max(costs, default=0.)
-            # Rounding of a measured SOC can invalidate the exact discharge
-            # end. Recheck the rebuilt home-only tail against the same purchases.
-            history = None
-            held = plan['no_charge_reserve_kwh']
-            fallback_reserve = adjusted_floor(variant) or held
-            if (bounded_active and variant[0] == 'bounded_grid_continuation'
-                    and held < fallback_reserve < initial
-                    and not getattr(self, '_battery_require_profitable_cycle', False)
-                    and all(w['mode'] in ('laden_van_net', 'ontladen', 'accu_uit') for w in assessed[-1][6])):
-                stock = observed_stock(getattr(self, '_battery_margin_state', None), now,
-                    initial, held, plan['battery_min_profit'])
-                refill = stock.refill_costs(fallback_reserve)
-                if refill:
-                    history = dict(basis=max(refill), home_basis=max(refill))
-            # The protected lots are not available to cover tomorrow's
-            # demand. Score the actual refill against that demand first.
-            policy = {}
-            if _measured_refill(recipe_of(variant)):
-                stock = observed_stock(getattr(self, '_battery_margin_state', None), now,
-                    initial, held, plan['battery_min_profit'])
-                policy = dict(protect_opening_stock=True,
-                              opening_lots=opening_lots(stock, fallback_reserve, recipe_of(variant)))
-            return {**policy, 'pv_reserve_cost': pv_reserve_cost, 'fixed_history': history,
-                    'check_solar_reversal': bool(try_partial_solar and initial > reserve + .005
-                        and getattr(self, '_discharge_session_started', False)),
-                    'allow_refill_backed_discharge': assessed[-1][5],
-                    'require_solar_completion': need_full_solar,
-                    'profit_outlook': assessed[-1][6],
-                    'fallback_reserve': fallback_reserve}
-
-        published_source = None
-
-        def replay_published():
-            nonlocal published_source
-            published_source = replay_recipe(incumbent_recipe)
-            return published_source
-
-        try:
-            selected, reason = optimize_battery_plan(candidates=candidates(), simulate=simulate,
-                settings=dict(slots=plan['slots'], now=plan['now'], initial=initial, capacity=capacity,
-                              max_charge=plan['max_charge_kw'], max_discharge=plan['max_discharge_kw'],
-                              allow_export=self._cycle_export_enabled, fallback_reserve=plan['no_charge_reserve_kwh'],
-                              committed_full=committed_full, acquired_pv=acquired_pv, minimum_profit=plan['battery_min_profit'],
-                              # A running discharge without a known positive floor
-                              # cannot promise to retain the old surplus.
-                              protect_opening_stock=(not getattr(self, '_discharge_session_started', False)
-                                  or (getattr(self, '_battery_cycle_discharge_floor_kwh', None) or 0.) > 0.),
-                              soc_uncertainty=(getattr(self, '_window_receipts', None) or {}).get('half_step', 0.),
-                              released_home_kwh=self._released_window_kwh(now) if not continuing
-                              and not getattr(self, '_battery_require_profitable_cycle', False)
-                              else 0.),
-                rejection_reasons=diagnostics,
-                candidate_settings=scoring_policy,
-                feedback=getattr(self, '_battery_plan_feedback', ()), topup_target=target,
-                manual_refresh=manual_refresh, cycle_from=cycle_from,
-                validate_first_continuation=(self._has_grid_fill_latch()
-                    and bounded is None and not compare_grid_extension
-                    and self._battery_block_context(now)[0] is not None),
-                deadline_fallback=solar_fallback if not continuing else None,
-                active_home_discharge_end=active_home_end,
-                held_plan=getattr(self, '_battery_held_plan', None), replay_incumbent=replay_incumbent,
-                published_plan=published_plan,
-                validate_published=revalidate_commands,
-                resize_published_home=resize_published_home if refill_tail else None,
-                validate_discharge_prefix=revalidate_discharge_prefix,
-                record_partial_solar_proof=record_partial_solar_proof,
-                replay_published=replay_published if incumbent_recipe else None,
-                replay_baseline='finish_partial_grid_fill' if bounded_active else 'reserve_only',
-                repair_active_bounded_fill=bounded_active,
-                replay_proposal=(lambda: replay_recipe(background_proposal, proposal=True)) if background_proposal else None,
-                background_search=background_search, stop_requested=stop_requested)
-            if selected is None:
-                if diagnostics:
-                    _LOGGER.warning("No executable v2 plan (%s): %s", reason, ', '.join(sorted(diagnostics)))
-                return None, reason
-            if selected is discharge_prefix_variant:
-                self._bounded_grid_window = None
-                self._bounded_grid_prefill_floor_kwh = None
-                return ([], [], discharge_prefix_windows, None, discharge_prefix_recipe, True), reason
-            def certified_recipe(variant, windows):
-                charges = [w for w in windows if w['mode'] == 'laden_met_zonne_energie']
-                return ('partial_solar', instant(charges[-1]['end']), solar_proofs[id(variant)],
-                        plan['no_charge_reserve_kwh'], instant(charges[0]['start']))
-
-            if selected is fixed_variant:
-                solar = [w for w in fixed_windows if w['mode'] == 'laden_met_zonne_energie']
-                purchased = [w for w in fixed_windows if w['mode'] == 'laden_van_net']
-                if released_grid_fill:
-                    self._charge_session_started = False
-                    self._discharge_session_started = True
-                    self._battery_charge_source = None
-                    self._grid_fill_end = None
-                    self._battery_cycle_discharge_floor_kwh = plan['no_charge_reserve_kwh']
-                if solar and id(selected) in solar_proofs:
-                    fixed_recipe = certified_recipe(selected, fixed_windows)
-                # Only this refresh's source replay can prove the fixed prefix.
-                # Never borrow an outlook from another trial or the previous plan.
-                if (retained_replay is not None and published_source is not None
-                        and _measured_refill(fixed_recipe) and recipe_of(published_source) == fixed_recipe):
-                    for variant, _, _, _, commands, _, outlook, _ in assessed:
-                        if (variant is published_source and command_key(commands, now, include_standby=True)
-                                == command_key(fixed_windows, now, include_standby=True)):
-                            retained_replay.extend(outlook)
-                            break
-                return (solar, purchased, fixed_windows, None, fixed_recipe, True), reason
-            _, solar, purchased, admitted, executable, _, _, grid_prefill = next(
-                row for row in assessed if row[0] is selected)
-            if selected[0] in ('partial_overnight_refill', 'bounded_grid_continuation'):
-                grid = [w for w in executable if w['mode'] == 'laden_van_net']
-                self._bounded_grid_window = (instant(grid[0]['start']), instant(grid[-1]['end']))
-                selected_recipe = recipe_of(selected)
-                self._bounded_grid_prefill_floor_kwh = selected_recipe[4] if len(selected_recipe) == 5 else None
-            else:
-                self._bounded_grid_window = None
-                self._bounded_grid_prefill_floor_kwh = None
-            # Commit only selected source permissions, never speculative future SOC.
-            for attr in ('_full_arbitrage_intervals', '_battery_cycle_discharge_floor_kwh',
-                         '_battery_solar_reserve_relaxation', '_charge_session_started',
-                         '_discharge_session_started', '_battery_charge_source', '_grid_fill_end'):
-                if hasattr(admitted, attr):
-                    setattr(self, attr, getattr(admitted, attr))
-            recipe = (('active_home_replay', active_home_end) if selected[0] == 'active_home_replay'
-                      else dispatch_recipe(selected))
-            if id(selected) in solar_proofs:
-                recipe = certified_recipe(selected, executable)
-            return (solar, purchased, executable, grid_prefill, recipe), (
-                'active_charge' if continuing and reason == 'battery_cost_and_cloud_risk' else reason)
-        except Exception:
-            _LOGGER.exception("Battery optimization failed; no new battery commands")
-            return None, 'optimizer_error'
 
     def _has_grid_fill_latch(self):
         return (getattr(self, '_charge_session_started', False)
@@ -7632,6 +6234,8 @@ def _serialize_mode_windows(windows: list[dict[str, str | datetime | float]]) ->
             "end": end.isoformat() if isinstance(end, datetime) else str(end),
             "mode": str(mode),
         }
+        if window.get("execute_until") is not None:
+            serialized_window["execute_until"] = str(window["execute_until"])
         price = _coerce_float(window.get("price"))
         if price is not None:
             serialized_window["price"] = round(price, 6)

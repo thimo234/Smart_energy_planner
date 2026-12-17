@@ -63,7 +63,7 @@ def replay_full_plan(snapshot="2026_09_17", timestamp="2026-09-17T12:33:32+02:00
                      solar_margin=0, tax_deduction=.10, estimate_tomorrow=False, isolated_cycles=False,
                      snapshot_exports=False, external_demand=None, demand_margin=0,
                      optimizer_v2=False, optimizer_solar_only=False, fixture_data=None, legacy_options=None,
-                     live_battery_replan=False):
+                     live_battery_replan=False, sample_at=None, soc_step=None):
     """Exercise final sensor scheduling with the already computed demand input."""
     data = fixture_data if fixture_data is not None else json.loads(
         (Path(__file__).parent / f"fixtures/battery_{snapshot}.json").read_text())
@@ -117,6 +117,8 @@ def replay_full_plan(snapshot="2026_09_17", timestamp="2026-09-17T12:33:32+02:00
             non_heating_daily_average_kwh=20, hourly_demand_table={}, demand_adjustment_factor=1,
             battery_soc_percent=soc,
             price_resolution="quarter_hourly", source_status={"price_sensor": "ok"}, source_errors=[],
+            **({"window_sample_at": sample_at} if sample_at is not None else {}),
+            **({"window_soc_step": soc_step} if soc_step is not None else {}),
             **({"live_battery_replan": True} if live_battery_replan else {}),
         )
     return now, slots, result

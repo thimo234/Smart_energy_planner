@@ -446,6 +446,11 @@ class BatteryStrategySensor(BatteryPlannerSensor):
 
     @property
     def extra_state_attributes(self):
+        if not getattr(self.coordinator, "last_update_success", True) or not self.available:
+            return {"status": "refresh_failed", "planned_battery_mode_windows": [], "planned_battery_mode_schedule": []}
+        if self._command_revoked():
+            return {"status": self._stop_status, "planned_battery_mode_windows": [],
+                    "planned_battery_mode_schedule": [dict(at=self._stopped_at, mode="accu_uit")]}
         keys = ('price_sensor', 'export_price_sensor', 'solcast_today_sensor',
                 'solcast_tomorrow_sensor', 'solar_energy_sensor', 'total_energy_sensor', 'demand_forecast_sensor',
                 'battery_soc_sensor')
@@ -477,11 +482,86 @@ class BatteryStrategySensor(BatteryPlannerSensor):
         super().__init__(coordinator, entry, "battery_strategy", "Battery Strategy", "battery_strategy")
         self._boundary_unsub: Callable[[], None] | None = None
         self._boundary_generation = 0
+        self._revoked_plan = None
+        self._stopped_at = None
 
     async def async_added_to_hass(self) -> None:
         await super().async_added_to_hass()
         self.async_on_remove(self._cancel_boundary)
+        source = _configured_source_entity(self.coordinator, 'battery_soc_sensor')
+        if isinstance(source, str) and source:
+            from homeassistant.helpers.event import async_track_state_change_event
+            self.async_on_remove(async_track_state_change_event(self.hass, [source], self._soc_changed))
+        fault = _configured_source_entity(self.coordinator, 'battery_fault_sensor')
+        if isinstance(fault, str) and fault:
+            from homeassistant.helpers.event import async_track_state_change_event
+            self.async_on_remove(async_track_state_change_event(self.hass, [fault], self._fault_changed))
         self._schedule_boundary()
+
+    @callback
+    def _fault_changed(self, event) -> None:
+        if self.available and self._revoked_plan is not self.coordinator.data:
+            if self._fault_veto(event.data.get('new_state')):
+                self._cancel_boundary()
+                self.async_write_ha_state()
+
+    def _fault_veto(self, state) -> bool:
+        now = dt_util.now().astimezone(timezone.utc)
+        changed = getattr(state, 'last_changed', None)
+        try:
+            if (state and not state.attributes.get('restored') and float(state.state) == 0
+                    and isinstance(changed, datetime) and changed.tzinfo and changed <= now):
+                return False
+        except (ValueError, TypeError):
+            pass
+        self._stop_status = 'battery_fault_or_unknown'
+        self._revoked_plan = self.coordinator.data
+        self._stopped_at = now.isoformat()
+        return True
+
+    @callback
+    def _soc_changed(self, event) -> None:
+        # Do not wait for a debounced replan or an existing execution deadline.
+        if self.available and self._revoked_plan is not self.coordinator.data:
+            if self._stop_at_limit(event.data.get('new_state')):
+                self._cancel_boundary()
+                self.async_write_ha_state()
+
+    def _stop_at_limit(self, state) -> bool:
+        data = self.coordinator.data
+        now = dt_util.now().astimezone(timezone.utc)
+        first = next((mode for _, end, mode in self._authorized_windows() if end > now), None)
+        charging = first in ('laden_van_net', 'laden_met_zonne_energie')
+        if not charging and first not in ('ontladen', 'ontladen_naar_net'):
+            return False
+        try:
+            if state and not state.attributes.get('restored'):
+                readings = (float(state.state), float(data.battery_soc_percent))
+                floor = max(float(getattr(data, key, 0) or 0) for key in (
+                    'battery_min_soc_percent', 'battery_no_charge_min_soc_percent'))
+                if (all(0 <= v < 100 for v in readings) if charging
+                        else all(floor < v <= 100 for v in readings)):
+                    return False
+        except (ValueError, TypeError):
+            pass  # An invalid SOC cannot authorize a command.
+        self._stop_status = 'battery_charge_stopped' if charging else 'battery_discharge_stopped'
+        self._revoked_plan = data
+        self._stopped_at = now.isoformat()
+        return True
+
+    def _command_revoked(self) -> bool:
+        if not self.available:
+            return False
+        if self._revoked_plan is self.coordinator.data:
+            return True
+        fault = _configured_source_entity(self.coordinator, 'battery_fault_sensor')
+        if isinstance(fault, str) and fault and getattr(self, 'hass', None):
+            if self._fault_veto(self.hass.states.get(fault)):
+                return True
+        source = _configured_source_entity(self.coordinator, 'battery_soc_sensor')
+        if isinstance(source, str) and source and getattr(self, 'hass', None):
+            return self._stop_at_limit(self.hass.states.get(source))
+        return False
 
     @callback
     def _cancel_boundary(self) -> None:
@@ -490,10 +570,19 @@ class BatteryStrategySensor(BatteryPlannerSensor):
             self._boundary_unsub()
             self._boundary_unsub = None
 
+    @property
+    def available(self):
+        # An unavailable state would leave the last inverter command active.
+        return self.coordinator.data is not None
+
     def _execution_windows(self) -> Iterator[tuple[datetime, datetime, str]]:
+        if not self._command_revoked():
+            yield from self._authorized_windows()
+
+    def _authorized_windows(self) -> Iterator[tuple[datetime, datetime, str]]:
         """Yield only executable, known-price commands, not the graph forecast."""
         data = self.coordinator.data
-        if getattr(data, "battery_soc_percent", None) is None:
+        if not getattr(self.coordinator, "last_update_success", True) or getattr(data, "battery_soc_percent", None) is None:
             return
         for window in data.planned_battery_mode_windows:
             mode = window.get("mode")
@@ -501,6 +590,11 @@ class BatteryStrategySensor(BatteryPlannerSensor):
                 continue
             start = _parse_datetime(window.get("start"))
             end = _parse_datetime(window.get("end"))
+            if getattr(data, "battery_planner_engine", None) == "dispatch_v3":
+                expiry = _parse_datetime(window.get("execute_until"))
+                if expiry is None or end is None:
+                    continue
+                end = min(end, expiry)
             if start is None or end is None:
                 continue
             start, end = start.astimezone(timezone.utc), end.astimezone(timezone.utc)

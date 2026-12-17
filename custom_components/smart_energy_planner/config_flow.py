@@ -65,12 +65,20 @@ from .const import (
     CONF_BATTERY_CAPACITY_KWH,
     CONF_BATTERY_MAX_CHARGE_KW,
     CONF_BATTERY_MAX_DISCHARGE_KW,
+    CONF_BATTERY_DC_CHARGE_LIMIT_KW,
+    CONF_BATTERY_DC_DISCHARGE_LIMIT_KW,
     CONF_BATTERY_MIN_SOC_PERCENT,
     CONF_BATTERY_NO_CHARGE_MIN_SOC_PERCENT,
     CONF_BATTERY_MIN_PROFIT_PER_KWH,
     CONF_BATTERY_RESERVE_DAY_PREMIUM_PERCENT,
     DEFAULT_BATTERY_RESERVE_DAY_PREMIUM_PERCENT,
     CONF_BATTERY_SOC_SENSOR,
+    CONF_BATTERY_FAULT_SENSOR,
+    CONF_BATTERY_GRID_CUTOFF_MODE,
+    CONF_BATTERY_HOME_CUTOFF_MODE,
+    CONF_BATTERY_RUNNING_STATUS_SENSOR,
+    CONF_BATTERY_DISCHARGE_POWER_SENSOR,
+    CONF_BATTERY_DISCHARGED_ENERGY_SENSOR,
     CONF_EXPORT_PRICE_SENSOR,
     CONF_EXPORT_PRICE_TAX_DEDUCTION,
     DEFAULT_EXPORT_PRICE_TAX_DEDUCTION,
@@ -252,6 +260,30 @@ def _build_battery_schema(hass: HomeAssistant, user_input: dict[str, Any] | None
             ): _entity_selector(
                 _filter_battery_soc_sensors(hass), current_value=user_input.get(CONF_BATTERY_SOC_SENSOR)
             ),
+            vol.Optional(
+                CONF_BATTERY_GRID_CUTOFF_MODE,
+                **({'default': user_input[CONF_BATTERY_GRID_CUTOFF_MODE]} if user_input.get(CONF_BATTERY_GRID_CUTOFF_MODE) else {}),
+            ): selector.EntitySelector(selector.EntitySelectorConfig(domain='select')),
+            vol.Optional(
+                CONF_BATTERY_HOME_CUTOFF_MODE,
+                **({'default': user_input[CONF_BATTERY_HOME_CUTOFF_MODE]} if user_input.get(CONF_BATTERY_HOME_CUTOFF_MODE) else {}),
+            ): selector.EntitySelector(selector.EntitySelectorConfig(domain='select')),
+            vol.Optional(
+                CONF_BATTERY_RUNNING_STATUS_SENSOR,
+                **({'default': user_input[CONF_BATTERY_RUNNING_STATUS_SENSOR]} if user_input.get(CONF_BATTERY_RUNNING_STATUS_SENSOR) else {}),
+            ): selector.EntitySelector(selector.EntitySelectorConfig(domain='sensor')),
+            vol.Optional(
+                CONF_BATTERY_DISCHARGE_POWER_SENSOR,
+                **({'default': user_input[CONF_BATTERY_DISCHARGE_POWER_SENSOR]} if user_input.get(CONF_BATTERY_DISCHARGE_POWER_SENSOR) else {}),
+            ): selector.EntitySelector(selector.EntitySelectorConfig(domain='sensor')),
+            vol.Optional(
+                CONF_BATTERY_DISCHARGED_ENERGY_SENSOR,
+                **({'default': user_input[CONF_BATTERY_DISCHARGED_ENERGY_SENSOR]} if user_input.get(CONF_BATTERY_DISCHARGED_ENERGY_SENSOR) else {}),
+            ): selector.EntitySelector(selector.EntitySelectorConfig(domain='sensor')),
+            vol.Optional(
+                CONF_BATTERY_FAULT_SENSOR,
+                **({'default': user_input[CONF_BATTERY_FAULT_SENSOR]} if user_input.get(CONF_BATTERY_FAULT_SENSOR) else {}),
+            ): selector.EntitySelector(selector.EntitySelectorConfig(domain='sensor')),
             vol.Required(
                 CONF_PRICE_RESOLUTION,
                 default=user_input.get(CONF_PRICE_RESOLUTION, DEFAULT_PRICE_RESOLUTION),
@@ -307,6 +339,18 @@ def _build_battery_schema(hass: HomeAssistant, user_input: dict[str, Any] | None
                 default=user_input.get(CONF_BATTERY_MAX_CHARGE_KW, DEFAULT_BATTERY_MAX_CHARGE_KW),
             ): selector.NumberSelector(
                 selector.NumberSelectorConfig(min=0, max=50, step=0.1, mode=selector.NumberSelectorMode.BOX)
+            ),
+            vol.Required(
+                CONF_BATTERY_DC_CHARGE_LIMIT_KW,
+                default=user_input.get(CONF_BATTERY_DC_CHARGE_LIMIT_KW, 0),
+            ): selector.NumberSelector(
+                selector.NumberSelectorConfig(min=0, step=0.01, mode=selector.NumberSelectorMode.BOX)
+            ),
+            vol.Required(
+                CONF_BATTERY_DC_DISCHARGE_LIMIT_KW,
+                default=user_input.get(CONF_BATTERY_DC_DISCHARGE_LIMIT_KW, 0),
+            ): selector.NumberSelector(
+                selector.NumberSelectorConfig(min=0, step=0.01, mode=selector.NumberSelectorMode.BOX)
             ),
             vol.Required(
                 CONF_BATTERY_MAX_DISCHARGE_KW,

@@ -925,6 +925,8 @@ def build_energy_balance_slots(
                 "solar_kwh": round(solar_kwh, 3),
                 "demand_kwh": round(demand_kwh, 3),
                 "net_solar_kwh": net_solar_kwh,
+                "demand_known": demand_known,
+                "net_kw": (solar_kwh - demand_kwh) / slot_hours,
             }
         )
 
