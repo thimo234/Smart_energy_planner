@@ -168,7 +168,9 @@ async def _async_setup_planner(hass, entry, shared=None):
         tracked_entities.append(_entity_id(CONF_BATTERY_FAULT_SENSOR))
     if planner_kind == PLANNER_KIND_BATTERY:
         tracked_entities.append(_entity_id(CONF_TOTAL_ENERGY_SENSOR))
-        tracked_entities.extend((_entity_id(CONF_DEMAND_FORECAST_SENSOR), _entity_id(CONF_BATTERY_GRID_CUTOFF_MODE)))
+        tracked_entities.extend((_entity_id(CONF_DEMAND_FORECAST_SENSOR),
+                                 _entity_id(CONF_BATTERY_GRID_CUTOFF_MODE),
+                                 _entity_id(CONF_BATTERY_HOME_CUTOFF_MODE)))
     if isinstance(entry, HouseholdOverview):
         tracked_entities.extend([_entity_id(CONF_EXPORT_PRICE_SENSOR), _entity_id(CONF_SOLCAST_TODAY_SENSOR)])
     # Demand learning uses completed Recorder history, refreshed hourly. The
@@ -180,17 +182,19 @@ async def _async_setup_planner(hass, entry, shared=None):
         CONF_BATTERY_DISCHARGED_ENERGY_SENSOR)) if planner_kind == PLANNER_KIND_BATTERY else ()
     if feedback_entities and all(feedback_entities):
         tracked_entities.extend(feedback_entities)
-        tracked_entities.append(_entity_id(CONF_BATTERY_HOME_CUTOFF_MODE))
-    tracked = [entity_id for entity_id in tracked_entities if entity_id]
+    # A single Growatt selector can cover both directions.
+    tracked = list(dict.fromkeys(entity_id for entity_id in tracked_entities if entity_id))
     _LOGGER.info("Smart Energy Planner: tracking state changes for entities: %s", tracked)
 
     is_battery = planner_kind == PLANNER_KIND_BATTERY
     soc_entity = _entity_id(CONF_BATTERY_SOC_SENSOR) if is_battery else None
     fault_entity = _entity_id(CONF_BATTERY_FAULT_SENSOR) if is_battery else None
     feedback_enabled = bool(fault_entity and feedback_entities and all(feedback_entities))
-    urgent = {fault_entity, _entity_id(CONF_BATTERY_GRID_CUTOFF_MODE) if is_battery else None}
+    urgent = {fault_entity}
+    if is_battery:
+        urgent.update((_entity_id(CONF_BATTERY_GRID_CUTOFF_MODE), _entity_id(CONF_BATTERY_HOME_CUTOFF_MODE)))
     if feedback_enabled:
-        urgent.update((feedback_entities[0], _entity_id(CONF_BATTERY_HOME_CUTOFF_MODE)))
+        urgent.add(feedback_entities[0])
     soc_limits = ()
     if soc_entity:
         min_soc = float(merged.get(CONF_BATTERY_MIN_SOC_PERCENT, DEFAULT_BATTERY_MIN_SOC_PERCENT))

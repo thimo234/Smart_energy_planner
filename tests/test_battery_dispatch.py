@@ -573,6 +573,42 @@ class HomeStandbyTest(unittest.TestCase):
         self.assertEqual(expiry.battery_strategy, OFF)
         self.assertEqual(expiry.battery_planner_engine_reason, 'battery_start_budget_spent')
 
+    def test_standby_reports_both_missing_settings_before_start(self):
+        self.options.clear()
+        result = self.tick()
+        self.assertEqual(result.battery_strategy, OFF)
+        self.assertEqual(result.battery_planner_engine_reason, 'missing_battery_dc_limits')
+        self.assertCountEqual(result.battery_plan_rejection_reasons,
+                              ['missing_battery_dc_limits', 'missing_battery_home_cutoff'])
+
+    def test_home_mode_recovers_without_soc_change(self):
+        for state, reason in [('unavailable', 'battery_home_mode_unavailable'),
+                              ('unknown', 'battery_home_mode_unavailable'),
+                              ('Accu laden net', 'battery_home_mode_not_off')]:
+            with self.subTest(state=state):
+                self.setUp()
+                # A cold observation just before reconnect, not a new SOC transition.
+                self.old = self.start - timedelta(seconds=30)
+                self.mode.state = state
+                result = self.tick()
+                self.assertEqual(result.battery_strategy, OFF)
+                self.assertEqual(result.battery_planner_engine_reason, reason)
+                self.mode.state = 'Accu uit'
+                self.mode.last_changed = self.start
+                retry = self.start + timedelta(seconds=300)
+                for elapsed in (1, 299):
+                    waiting = self.tick(elapsed)
+                    self.assertEqual(waiting.battery_strategy, OFF)
+                    self.assertEqual(waiting.battery_planner_engine_reason, 'battery_home_settling')
+                    self.assertEqual(waiting.planned_battery_mode_windows[0]['recheck_at'], retry.isoformat())
+                self.assertEqual(self.tick(300).battery_strategy, HOME)
+
+    def test_long_unobserved_run_is_not_a_missing_soc(self):
+        self.mode.last_changed = self.start - timedelta(minutes=10)
+        result = self.tick()
+        self.assertEqual(result.battery_strategy, OFF)
+        self.assertEqual(result.battery_planner_engine_reason, 'battery_home_energy_uncertain')
+
     def test_known_soc_identifies_missing_standby_settings(self):
         self.options.pop('battery_home_cutoff_mode')
         for reason in ('missing_battery_home_cutoff', 'missing_battery_dc_limits'):

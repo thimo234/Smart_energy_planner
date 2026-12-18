@@ -505,6 +505,22 @@ class RuntimeContractTest(unittest.IsolatedAsyncioTestCase):
                 self.assertIs(added.call_args.args[0][0]._feedback,
                               hass.data[DOMAIN]['battery']._plan_feedback)
 
+    async def test_home_selector_refresh_without_power_feedback(self):
+        runtime, _, events = load_runtime()
+        battery = entry('battery', 'battery', price_sensor='sensor.price',
+                        battery_home_cutoff_mode='select.home', battery_soc_sensor='sensor.soc')
+        battery.async_on_unload = Mock()
+        tasks = []
+        hass = NS(data={}, state='starting', bus=NS(async_listen_once=Mock()),
+                  async_create_task=tasks.append)
+        await runtime._async_setup_planner(hass, battery)
+        tracked, changed = events.async_track_state_change_event.call_args.args[1:3]
+        self.assertIn('select.home', tracked)
+        changed(NS(data={'entity_id': 'select.home', 'old_state': NS(state='Accu uit'),
+                         'new_state': NS(state='alleen ontladen')}))
+        self.assertEqual(len(tasks), 1)
+        await tasks.pop()
+
     async def test_battery_source_ticks_wait_but_safety_and_recovery_refresh(self):
         runtime, _, events = load_runtime()
         battery = entry('battery', 'battery', price_sensor='sensor.price',

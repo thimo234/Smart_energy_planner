@@ -144,7 +144,11 @@ class SmartEnergyPlannerCard extends HTMLElement {
     const messages = {
       waiting_for_fault_recovery_soc: 'Accu blijft uit na een storing. Wacht op een nieuwe accustand na herstel.',
       scheduled_standby: 'Accu staat uit volgens plan. Bij het volgende venster beoordeelt de planner de start opnieuw.',
-      missing_battery_home_cutoff: 'Start uit stand-by geblokkeerd: de beveiligde modus voor ontladen is niet ingesteld.',
+      missing_battery_home_cutoff: 'Beveiligde modus voor ontladen ontbreekt. Kies de Growatt-modus alleen als de omvormer ook zonder Home Assistant zelfstandig bij 20% stopt.',
+      battery_home_mode_unavailable: 'De Growatt-modus is niet bereikbaar. Controleer de gekoppelde schakelaar.',
+      battery_home_mode_not_off: 'De Growatt-modus staat niet op ‘Accu uit’. Geen nieuwe ontlaadstart.',
+      battery_home_settling: 'Na terugkeer op ‘Accu uit’ wacht de planner vijf minuten en beoordeelt de start dan opnieuw.',
+      battery_home_energy_uncertain: 'Geen veilige ontlaadstart: de laatste accustand biedt onvoldoende zekerheid over de resterende reserve.',
       battery_start_budget_spent: 'Geen nieuwe startpoging: de vorige accustand is al gebruikt. Wacht op terugmelding van de omvormer.',
       waiting_for_battery_soc: 'Accu wacht op een actuele accustand. De voorspelling is nog geen opdracht.',
       missing_battery_dc_limits: 'Accu geblokkeerd: de vermogensgrenzen aan de accuzijde ontbreken.',
@@ -157,8 +161,15 @@ class SmartEnergyPlannerCard extends HTMLElement {
         ? 'Start vrijgegeven. De planner wacht op een nieuwe accustand.'
         : 'De planner wacht op een nieuwe accustand.',
     };
-    return Object.hasOwn(messages, reason)
-      ? `<div class="dispatch-notice" role="status">${messages[reason]}</div>` : '';
+    if (!Object.hasOwn(messages, reason)) return '';
+    const details = plannerState.attributes?.battery_plan_rejection_reasons;
+    const notices = [messages[reason]];
+    if (reason === 'missing_battery_dc_limits' && Array.isArray(details)) {
+      for (const key of ['missing_battery_home_cutoff', 'battery_home_mode_unavailable']) {
+        if (details.includes(key)) notices.push(messages[key]);
+      }
+    }
+    return `<div class="dispatch-notice" role="status">${notices.join(' ')}</div>`;
   }
 
   plannerEngineNotice(plannerState) {

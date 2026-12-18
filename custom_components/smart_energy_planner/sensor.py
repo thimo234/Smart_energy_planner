@@ -608,6 +608,12 @@ class BatteryStrategySensor(BatteryPlannerSensor):
         if (getattr(data, "battery_planner_engine", None) != "dispatch_v3"
                 or not self.coordinator.last_update_success or self._command_revoked()):
             return None
+        recheck = None
+        if (getattr(data, "battery_planner_engine_reason", None) == "battery_home_settling"
+                and data.planned_battery_mode_windows):
+            at = _parse_datetime(data.planned_battery_mode_windows[0].get("recheck_at"))
+            if at and at > now:
+                recheck = at.astimezone(timezone.utc)
         previous = None
         for window in data.planned_battery_mode_windows:
             mode = window.get("mode")
@@ -620,8 +626,9 @@ class BatteryStrategySensor(BatteryPlannerSensor):
             end = _parse_datetime(window.get("end"))
             if (start and end and now < start < end
                     and _parse_datetime(window.get("execute_until")) == start):
-                return start.astimezone(timezone.utc)
-        return None
+                start = start.astimezone(timezone.utc)
+                return min(start, recheck) if recheck else start
+        return recheck
 
     @callback
     def _schedule_boundary(self, now: datetime | None = None) -> None:

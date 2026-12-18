@@ -364,6 +364,22 @@ class BatteryStrategyBoundaryTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.writes, ['accu_uit'])
         self.coordinator.async_request_refresh.assert_not_called()
 
+    async def test_reconnect_rechecks_once_after_guard_without_granting_a_start(self):
+        self.entity.hass = Mock()
+        self.data.battery_planner_engine = 'dispatch_v3'
+        self.data.battery_planner_engine_reason = 'battery_home_settling'
+        retry = self.now + timedelta(minutes=5)
+        self.data.planned_battery_mode_windows = [dict(
+            start=self.now.isoformat(), end=(retry + timedelta(minutes=10)).isoformat(),
+            mode='ontladen', execute_until=self.now.isoformat(), recheck_at=retry.isoformat())]
+        await self.entity.async_added_to_hass()
+        self.track.assert_called_once()
+        self.assertEqual(self.track.call_args.args[2], retry)
+        self.fire_at(retry.isoformat())
+        self.assertEqual(self.writes, ['accu_uit'])
+        self.coordinator.async_request_refresh.assert_called_once_with()
+        self.track.assert_called_once()
+
     async def test_preview_requests_replan_without_grant_or_duplicate_timer(self):
         self.entity.hass = Mock()
         self.data.battery_planner_engine = 'dispatch_v3'

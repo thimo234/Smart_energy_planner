@@ -250,6 +250,10 @@ for (const [reason, expected] of [
   ['scheduled_standby', /uit volgens plan/],
   ['waiting_for_fault_recovery_soc', /na een storing/],
   ['missing_battery_home_cutoff', /modus voor ontladen/],
+  ['battery_home_mode_unavailable', /niet bereikbaar/],
+  ['battery_home_mode_not_off', /niet op/],
+  ['battery_home_settling', /vijf minuten/],
+  ['battery_home_energy_uncertain', /reserve/],
   ['battery_start_budget_spent', /startpoging/],
   ['waiting_for_battery_soc', /actuele accustand/],
   ['missing_battery_dc_limits', /vermogensgrenzen/],
@@ -263,6 +267,13 @@ for (const [reason, expected] of [
   if (expected) assert.match(cleanCard.innerHTML, expected);
   else assert.doesNotMatch(cleanCard.innerHTML, /class="dispatch-notice"|bad\(\)/);
 }
+
+const missing = cleanCard.dispatchNotice({attributes: {
+  battery_planner_engine:'dispatch_v3', battery_planner_engine_reason:'missing_battery_dc_limits',
+  battery_plan_rejection_reasons:['missing_battery_dc_limits','missing_battery_home_cutoff','<script>bad()</script>', 'constructor'],
+}});
+assert.match(missing, /vermogensgrenzen.*Growatt-modus.*20%/);
+assert.doesNotMatch(missing, /bad|constructor|vermogensgrenzen.*vermogensgrenzen/);
 
 // Live fault revocation replaces all engine attributes with a stopped schedule.
 const revokedAttributes = {

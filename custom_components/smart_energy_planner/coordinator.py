@@ -672,6 +672,14 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
             return None
         return entity, loss
 
+    def _wake_mode_state(self, entity, t):
+        state = self.hass.states.get(entity)
+        changed = getattr(state, 'last_changed', None)
+        if (not isinstance(changed, datetime) or not changed.tzinfo or changed.timestamp() > t
+                or state.attributes.get('restored')):
+            return None
+        return state
+
     def _protected_wake(self, windows, reason, now, sample, soc, capacity, floor, limits,
                         continuing, permit, step, discharge):
         """Use the displayed SOC once while a protected APX wakes up.
@@ -693,11 +701,10 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
             return reason
         if home and limits[1] != 6:
             return reason
-        state = self.hass.states.get(entity)
-        changed = getattr(state, 'last_changed', None)
-        if (not isinstance(changed, datetime) or not changed.tzinfo or changed.timestamp() > t
-                or state.attributes.get('restored')):
+        state = self._wake_mode_state(entity, t)
+        if state is None:
             return reason
+        changed = state.last_changed
         duration = 900 if home else 600
         active = 'alleen ontladen' if home else 'Accu laden net'
         # The optimizer splits even a single uninterrupted action at price
@@ -723,13 +730,20 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                 return reason
             deadline = min(deadline, end)
         else:
-            if (continuing != OFF or state.state != 'Accu uit' or t-changed.timestamp() < STOP_GUARD
+            if (continuing != OFF or state.state != 'Accu uit'
                     or getattr(self, '_grid_wake_used', None) in (_SPENT_UNKNOWN, [seen[0], soc])
                     or end-t < 360):
                 return reason
+            ready = changed.timestamp() + STOP_GUARD
+            if t < ready:
+                if not home:
+                    return reason
+                # This is a fixed reassessment, never a future execution grant.
+                windows[0]['recheck_at'] = datetime.fromtimestamp(ready, now.tzinfo).isoformat()
+                return 'battery_home_settling'
             if home and not self._home_wake_budget(t, seen[2].timestamp(), changed.timestamp(),
                     soc, step, floor, max(limits[1], discharge / ETA), duration):
-                return reason
+                return 'battery_home_energy_uncertain'
             deadline = min(end, t + duration)
         self._protected_permit = (profile, deadline, state.state, changed.timestamp())
         for window, stop in prefix:
@@ -738,25 +752,35 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                 break
         return 'awaiting_start_feedback'
 
-    def _standby_status(self, windows, soc, limits):
+    def _standby_reasons(self, windows, soc, limits, now):
         """Explain a withheld preview, without modifying its execution deadlines."""
         seen = getattr(self, '_soc_seen', None)
         if getattr(self, '_fault_recovery_after', None) is not None:
-            return 'waiting_for_fault_recovery_soc'
+            return ['waiting_for_fault_recovery_soc']
         if not windows or not seen or seen[1] != soc:
-            return 'waiting_for_battery_soc'
+            return ['waiting_for_battery_soc']
         upcoming = next((w['mode'] for w in windows if w['mode'] != OFF), None)
         if upcoming is None:
-            return 'forecast_cost'
-        if not limits:
-            return 'missing_battery_dc_limits'
-        if upcoming == HOME and not self._wake_cutoff_entity(home=True) and not self._isolation_config():
-            return 'missing_battery_home_cutoff'
+            return ['forecast_cost']
+        issues = [] if limits else ['missing_battery_dc_limits']
+        state = None
+        if upcoming == HOME and not self._isolation_config():
+            entity = self._wake_cutoff_entity(home=True)
+            if not entity:
+                issues.append('missing_battery_home_cutoff')
+            else:
+                state = self._wake_mode_state(entity, now.timestamp())
+                if state is None or state.state in ('unknown', 'unavailable', None, ''):
+                    issues.append('battery_home_mode_unavailable')
+        if issues:
+            return issues
         if windows[0]['mode'] == OFF:
-            return 'scheduled_standby'
+            return ['scheduled_standby']
         if upcoming in (HOME, GRID) and getattr(self, '_grid_wake_used', None) in (_SPENT_UNKNOWN, [seen[0], soc]):
-            return 'battery_start_budget_spent'
-        return 'waiting_for_battery_soc'
+            return ['battery_start_budget_spent']
+        if state is not None and state.state != 'Accu uit':
+            return ['battery_home_mode_not_off']
+        return ['waiting_for_battery_soc']
 
     def _standby_start(self, windows, reason, now, sample, soc, step, capacity, floor,
                        limits, discharge, continuing):
@@ -2426,11 +2450,13 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
         )
         # Classify only after dispatch and all hardware guards have finished.
         # A standby notice must neither grant permission nor cause a retry loop.
-        waiting = engine_reason == 'waiting_for_battery_soc'
-        if waiting:
-            engine_reason = self._standby_status(full_planned_mode_windows, battery_soc_percent, dc_limits)
-        normal = engine_reason in ('forecast_cost', 'scheduled_standby')
-        diagnostics = [] if not battery_enabled or normal else [engine_reason]
+        waiting = engine_reason in ('waiting_for_battery_soc', 'battery_home_energy_uncertain')
+        reasons = [engine_reason]
+        if engine_reason == 'waiting_for_battery_soc':
+            reasons = self._standby_reasons(full_planned_mode_windows, battery_soc_percent, dc_limits, now)
+            engine_reason = reasons[0]
+        normal = engine_reason in ('forecast_cost', 'scheduled_standby', 'battery_home_settling')
+        diagnostics = [] if not battery_enabled or normal else reasons
         if diagnostics and not waiting and engine_reason not in ('awaiting_start_feedback', 'waiting_for_battery_stop'):
             source_errors = [*source_errors, engine_reason]
         planned_current_mode = OFF
@@ -6418,6 +6444,8 @@ def _serialize_mode_windows(windows: list[dict[str, str | datetime | float]]) ->
             "end": end.isoformat() if isinstance(end, datetime) else str(end),
             "mode": str(mode),
         }
+        if window.get("recheck_at") is not None:
+            serialized_window["recheck_at"] = str(window["recheck_at"])
         if window.get("execute_until") is not None:
             serialized_window["execute_until"] = str(window["execute_until"])
         price = _coerce_float(window.get("price"))
