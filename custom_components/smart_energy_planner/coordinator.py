@@ -158,6 +158,7 @@ _EXPECTED_DEMAND_LAST_HOUR_KEY = "expected_hourly_demand_last_hour_key"
 _EXPECTED_DEMAND_LAST_TS_KEY = "expected_hourly_demand_last_ts"
 _EXPECTED_DEMAND_TODAY_KEY = "expected_hourly_demand_today"
 _BATTERY_CYCLE_STATE_KEY = "battery_cycle_state"
+_SPENT_UNKNOWN = 'spent_unknown'
 _BATTERY_CYCLE_STATE_MAX_RESTORE_AGE = timedelta(minutes=30)
 _LEGACY_DEMAND_KEYS = (
     "hourly_demand_table",
@@ -241,6 +242,18 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
         def timestamp(value):
             return type(value) in (float, int) and 0 <= value < 253402300800
 
+        # Restore age and ordering constraints, never a live SOC or sample.
+        baseline = state.get('soc_baseline')
+        if baseline is not None:
+            if (isinstance(baseline, (tuple, list)) and len(baseline) == 4
+                    and isinstance(baseline[0], str) and baseline[0]
+                    and type(baseline[1]) in (int, float) and 0 <= baseline[1] <= 100
+                    and timestamp(baseline[2]) and timestamp(baseline[3])
+                    and baseline[2] <= baseline[3] <= dt_util.now().timestamp()):
+                self._soc_baseline = tuple(baseline)
+            else:
+                self._grid_wake_used = _SPENT_UNKNOWN
+
         modes = (HOME, GRID, SUN)
         last = state.get('last_direction')
         if (isinstance(last, (tuple, list)) and len(last) == 2
@@ -268,6 +281,13 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
 
         self._grid_wake_used = cycle_state.get('grid_wake_used')
         self._restore_dispatch_guard(cycle_state)
+        # Older snapshots recorded HOME releases without the SOC they spent.
+        # Keep the veto across reloads until we observe a numeric transition.
+        if self._grid_wake_used is None and (
+                getattr(self, '_last_direction', (OFF,))[0] == HOME
+                or any(mode == HOME for _, _, mode in getattr(self, '_released_intervals', ()))
+                or getattr(self, '_wake_stopping', None)):
+            self._grid_wake_used = _SPENT_UNKNOWN
         self._window_receipts = window_receipts.restore(
             cycle_state.get('window_receipts'), dt_util.now(), _BATTERY_CYCLE_STATE_MAX_RESTORE_AGE)
         self._partial_pv_stock = cycle_state.get('partial_pv_stock')
@@ -397,6 +417,7 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
             'released_intervals': getattr(self, '_released_intervals', ()),
             'wake_stopping': stop,
             'grid_wake_used': getattr(self, '_grid_wake_used', None),
+            'soc_baseline': getattr(self, '_soc_baseline', None),
             "charge_session_started": bool(getattr(self, "_charge_session_started", False)),
             "charge_source": getattr(self, "_battery_charge_source", None),
             "grid_fill_end": grid_fill_end.isoformat() if grid_fill_end is not None else None,
@@ -448,7 +469,7 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
             updates = {}
             if getattr(result, 'planner_kind', None) == PLANNER_KIND_BATTERY:
                 permit = getattr(self, '_wake_permit', None)
-                self._wake_permit = self._grid_wake_permit = None
+                self._wake_permit = self._protected_permit = None
                 if permit or getattr(self, '_wake_stopping', None):
                     t = dt_util.now().timestamp()
                     if permit:
@@ -600,54 +621,80 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
             return 'waiting_for_battery_soc'
         return None
 
-    def _grid_wake(self, windows, reason, now, sample, soc, capacity, floor, limits, continuing, permit):
-        """Use the displayed SOC once while a protected inverter wakes up.
+    @staticmethod
+    def _home_wake_budget(t, observed, off_since, soc, step, floor, draw, duration):
+        """APX standby model, not an assertion of physical isolation."""
+        # The displayed SOC is our standby estimate. Bound the unknown part
+        # before OFF (including run-on) and the eventual stop at full draw.
+        # Reserve a sensor step plus an extra point for idle losses. Do not
+        # extrapolate that standby assumption beyond a day.
+        if not 0 <= t - observed <= 86400:
+            return False
+        gap = max(0., off_since + STOP_GUARD - observed)
+        energy = 10 * (soc - max(1., abs(step or 0.)) - 1.) / 100
+        return energy - draw * (gap + duration + STOP_GUARD) / 3600 > floor
 
-        Only the confirmed APX profile can start from OFF with old telemetry.
+    def _protected_wake(self, windows, reason, now, sample, soc, capacity, floor, limits,
+                        continuing, permit, step, discharge):
+        """Use the displayed SOC once while a protected APX wakes up.
+
         Never date the reading forward or issue a second start after reload.
         """
         seen = getattr(self, '_soc_seen', None)
-        entity = self._config_entity_id(CONF_BATTERY_GRID_CUTOFF_MODE)
+        mode = windows[0]['mode'] if windows else OFF
+        if mode not in (HOME, GRID) or reason != 'waiting_for_battery_soc':
+            return reason
+        home = mode == HOME
+        entity = self._config_entity_id(CONF_BATTERY_HOME_CUTOFF_MODE if home else CONF_BATTERY_GRID_CUTOFF_MODE)
         t = now.timestamp()
-        if (not entity or not entity.startswith('select.') or not limits or not windows
-                or windows[0]['mode'] != GRID or reason != 'waiting_for_battery_soc'
-                # A higher planning reserve limits discharge, not protected charging.
+        if (not entity or not entity.startswith('select.') or not limits
                 or capacity != 10 or floor not in (2, 6) or not seen or seen[1] != soc
                 or self._config.get(CONF_BATTERY_MIN_SOC_PERCENT, DEFAULT_BATTERY_MIN_SOC_PERCENT) != 20
-                or not 20 <= soc < 100 or (sample and t - sample.timestamp() < 1800)):
+                or not 20 <= soc <= 100 or (not home and soc == 100)
+                or (sample and t - sample.timestamp() < 1800)):
+            return reason
+        # Never fall back to a mode estimate if dedicated isolation is required.
+        if home and (limits[1] != 6 or self._config.get('battery_isolated_sensor')):
             return reason
         state = self.hass.states.get(entity)
         changed = getattr(state, 'last_changed', None)
         if (not isinstance(changed, datetime) or not changed.tzinfo or changed.timestamp() > t
                 or state.attributes.get('restored')):
             return reason
-        # The optimizer splits even a single uninterrupted charge at price
+        duration = 900 if home else 600
+        active = 'alleen ontladen' if home else 'Accu laden net'
+        # The optimizer splits even a single uninterrupted action at price
         # boundaries. Count only the contiguous part it actually selected.
         prefix = []
         end = t
         for window in windows:
-            if window['mode'] != GRID or datetime.fromisoformat(window['start']).timestamp() != end:
+            if window['mode'] != mode or datetime.fromisoformat(window['start']).timestamp() != end:
                 break
             end = datetime.fromisoformat(window['end']).timestamp()
             prefix.append((window, end))
-            if end >= t + 600:
+            if end >= t + duration:
                 break
         if end <= t:
             return reason
-        profile = (entity, seen[0], soc, limits, floor)
+        profile = (mode, entity, seen[0], soc, limits, floor, step, discharge)
         if permit:
-            prior, deadline, acknowledged = permit
-            if (prior != profile or continuing != GRID or t >= deadline
-                    or state.state not in ('Accu uit', 'Accu laden net')
-                    or (acknowledged and state.state == 'Accu uit')):
+            prior, deadline, previous_state, since = permit
+            if (prior != profile or continuing != mode or t >= deadline
+                    or state.state not in ('Accu uit', active)
+                    or (previous_state == active and state.state != active)
+                    or (home and previous_state == state.state and since != changed.timestamp())):
                 return reason
             deadline = min(deadline, end)
         else:
             if (continuing != OFF or state.state != 'Accu uit' or t-changed.timestamp() < STOP_GUARD
-                    or getattr(self, '_grid_wake_used', None) == [seen[0], soc] or end-t < 360):
+                    or getattr(self, '_grid_wake_used', None) in (_SPENT_UNKNOWN, [seen[0], soc])
+                    or end-t < 360):
                 return reason
-            deadline = min(end, t + 600)
-        self._grid_wake_permit = (profile, deadline, state.state == 'Accu laden net')
+            if home and not self._home_wake_budget(t, seen[2].timestamp(), changed.timestamp(),
+                    soc, step, floor, max(limits[1], discharge / ETA), duration):
+                return reason
+            deadline = min(end, t + duration)
+        self._protected_permit = (profile, deadline, state.state, changed.timestamp())
         for window, stop in prefix:
             window['execute_until'] = datetime.fromtimestamp(min(stop, deadline), now.tzinfo).isoformat()
             if stop >= deadline:
@@ -675,14 +722,16 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
             begin = datetime.fromisoformat(w['start']).timestamp()
             end = datetime.fromisoformat(w['execute_until']).timestamp()
             if last != OFF and (last == HOME) != (w['mode'] == HOME) and begin < stopped + STOP_GUARD:
-                self._grid_wake_permit = self._wake_permit = None
+                self._protected_permit = self._wake_permit = None
                 return self._hold_for_stop(windows)
             intervals.append((begin, end, w['mode']))
         # Spend a one-shot observation only after the direction guard accepts
         # the release. A veto above publishes OFF, not a physical attempt.
         seen = getattr(self, '_soc_seen', None)
-        if intervals and seen and (self._grid_wake_permit or self._wake_permit):
-            # Both directions share a single attempt, including across reload.
+        if intervals and seen and seen[1] == soc:
+            # Even a regular command must not become a new cold start as
+            # its measurement ages or the integration reloads. Keep the
+            # original persisted key for compatibility with grid-only wakes.
             self._grid_wake_used = [seen[0], soc]
         if intervals and sample and seen and seen[3] == sample and seen[1] == soc:
             self._used_wake_sample = (seen[0], sample.timestamp())
@@ -691,24 +740,20 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
 
     def _authorize_start(self, windows, reason, now, sample, soc, step, capacity, floor,
                        limits, discharge, continuing):
-        """One short HOME command per proven observation, never a repeated probe.
-
-        The optional binary sensor must certify continuous physical isolation
-        since last_changed. A mode request or a zero-watt sample is not proof.
-        Without a qualified source and DC bounds the preview stays passive.
-        """
-        grid_permit = getattr(self, '_grid_wake_permit', None)
-        self._grid_wake_permit = None
+        """Apply faults and stop guards before any one-shot standby release."""
+        protected = getattr(self, '_protected_permit', None)
+        self._protected_permit = None
         permit = getattr(self, '_wake_permit', None)
         self._wake_permit = None  # interrupted attempts cannot resume
         t = now.timestamp()
         # On cold start compare the order of the two HA states for a protected
-        # grid start only. This does not grant a fresh SOC or discharge budget.
+        # start only. This does not grant a fresh SOC or reset any budget.
         fault_reference = sample
         seen = getattr(self, '_soc_seen', None)
         if (sample is None and seen and seen[1] == soc and not permit and windows
-                and windows[0]['mode'] == GRID and reason == 'waiting_for_battery_soc'
-                and self._config_entity_id(CONF_BATTERY_GRID_CUTOFF_MODE)):
+                and windows[0]['mode'] in (GRID, HOME) and reason == 'waiting_for_battery_soc'
+                and self._config_entity_id(CONF_BATTERY_HOME_CUTOFF_MODE if windows[0]['mode'] == HOME
+                                           else CONF_BATTERY_GRID_CUTOFF_MODE)):
             fault_reference = seen[2]
         block = self._fault_block(fault_reference, now) if windows or permit else None
         stopping = self._record_probe_stop(t)
@@ -723,9 +768,9 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
             self._wake_stopping = None
         result = self._evaluate_start(windows, reason, now, sample, soc, step, capacity,
                                       floor, limits, discharge, continuing, permit)
-        if not permit and windows and windows[0]['mode'] == GRID:
-            return self._grid_wake(windows, result, now, sample, soc, capacity, floor,
-                                   limits, continuing, grid_permit)
+        if not permit:
+            return self._protected_wake(windows, result, now, sample, soc, capacity, floor,
+                                        limits, continuing, protected, step, discharge)
         if permit:
             profile, _, deadline = permit
             # The sensor independently publishes OFF at expiry, even without
@@ -787,7 +832,8 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                 return reason
             deadline = min(deadline, end)
         else:
-            if continuing != OFF or end - t < 360:
+            if (continuing != OFF or end - t < 360
+                    or getattr(self, '_grid_wake_used', None) == [seen[0], soc]):
                 return reason
             times = self._isolation_times(entity, key[1], t)
             if not times:
@@ -819,6 +865,12 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
             self._soc_high_water = {}
         stamp = changed.timestamp()
         high = self._soc_high_water.get(entity)
+        baseline = getattr(self, '_soc_baseline', None)
+        if high is None and baseline and baseline[0] == entity:
+            # After reload the exact live report may still be eligible, but
+            # an older or contradictory report cannot seed a transition.
+            if stamp < baseline[3] or (stamp == baseline[3] and percent != baseline[1]):
+                return None
         if high is not None and stamp <= high:
             if stamp == high and prior and prior[0] == entity and prior[1] == percent:
                 return prior[3]
@@ -828,10 +880,16 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
         sample = None
         if prior and prior[0] == entity:
             if percent == prior[1]:
-                sample = prior[3]
+                # A repeated value also cannot move past a fault-clear time.
+                changed, sample = prior[2:]
             elif changed.timestamp() > prior[2].timestamp():
                 sample = changed
                 self._grid_wake_used = None
+        elif not prior:
+            # A gap invalidates the sample, not the age of an unchanged SOC.
+            if baseline and baseline[:2] == (entity, percent):
+                changed = datetime.fromtimestamp(baseline[2], changed.tzinfo)
+        self._soc_baseline = (entity, percent, changed.timestamp(), stamp)
         self._soc_seen = (entity, percent, changed, sample)
         return sample
 

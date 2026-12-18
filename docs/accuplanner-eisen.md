@@ -25,6 +25,33 @@ vereist. Dit is geen vrijgave voor ontladen op een oude accustand. De volledige
 kaart vermeldt de blokkade. Verifieer start vanuit stilstand afzonderlijk;
 de reserve verlagen is geen oplossing voor ontbrekende starttoestemming.
 
+## E16-B6-R4 — plannen en starten met gelijkblijvende SOC
+
+De laatst beschikbare geldige stand is invoer voor het prijsplan. Een slapende
+omvormer hoeft niet eerst een nieuw percentage te melden. R3 blijft gelden
+voor het reservebeleid; onderstaande uitzondering betreft alleen de start.
+
+Voor het APX-profiel (10 kWh, minimum 20%, plangrens 60% of 20%, beide
+DC-grenzen bekend, ontladen 6 kW) kan de eerste geplande ontlading ook zonder
+recente verandering starten. Vereist: de ingestelde Growatt-modus met eigen
+20%-stop in ‘alleen ontladen’, minstens 300 s ‘Accu uit’, een geldige stand
+van maximaal 24 uur oud en voldoende ruimte boven de reserve. Een ingestelde
+isolatiesensor volgt de strengere eigen route, zonder terugval op deze schatting.
+
+Reken minimaal één meetstap en één extra procentpunt voor stilstand, plus
+maximaal verbruik vóór stilstand, tijdens de start (maximaal 900 s) en bij
+naloop (300 s). Het extra procentpunt is een aanname, geen gemeten verlies.
+Een modusterugmelding bewijst geen fysieke isolatie. Controleer in de praktijk
+deze aanname, de vermogensgrenzen, zelfstandige stop en werkelijke naloop.
+
+Een gelijkblijvend percentage vernieuwt geen budget. Stop zonder terugmelding
+van een gewijzigde SOC uiterlijk op de oorspronkelijke eindtijd. Een reeds
+vrijgegeven opdracht mag bij veroudering, onderbreking of herladen van de
+integratie geen tweede start op dezelfde stand opleveren. Storingen, herstelde
+HA-waarden en de omkeerpauze blijven blokkerend. Vergelijk bij dezelfde
+prijspiek koude start, 98→98 en 99→98, en controleer de feitelijke opdracht en
+het stopmoment naast de prognose. Geen aanpassing aan het ESP-script.
+
 ## E16-B6 — actuele opdracht voor main (Git, geen live-installatie)
 
 De bestaande integratie gebruikt één planner. Vervang de tests voor het oude
