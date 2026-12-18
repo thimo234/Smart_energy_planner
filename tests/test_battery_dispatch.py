@@ -215,6 +215,14 @@ class WakeTest(unittest.TestCase):
         self.assert_stopping(self.step(399, 98))
         self.assertEqual(self.step(400, 98).battery_strategy, HOME)
 
+    def test_blocked_home_start_does_not_spend_observation(self):
+        self.setup_session()
+        self.c._last_direction = GRID, self.start.timestamp()
+        self.assertEqual(self.step(0).battery_strategy, OFF)
+        self.proof.last_reported = self.start + timedelta(seconds=300)
+        self.assertEqual(self.step(300).battery_strategy, HOME)
+        self.assertEqual(self.step(660).battery_strategy, OFF)
+
     def test_change_during_start_resumes_normal_planning(self):
         self.setup_session()
         self.assertEqual(self.step(0).battery_strategy, HOME)
@@ -382,6 +390,28 @@ class EconomicTest(unittest.TestCase):
         rows = self.slots((.36, -.4))
         self.assertEqual(self.plan(rows, reference=.26)[0]['mode'], OFF)
         self.assertEqual(self.plan(rows, reference=.26, continuing=HOME)[0]['mode'], HOME)
+
+    def test_estimated_sale_cannot_fund_grid_charge(self):
+        rows = self.slots((.25, 0), (.55, -3))
+        active = self.plan(rows, 6)[0]
+        self.assertEqual(active['mode'], GRID)
+        self.assertNotEqual(active['execute_until'], active['start'])
+        rows[1]['price_known'] = False
+        self.assertEqual(self.plan(rows, 6)[0]['mode'], OFF)
+
+    def test_repeated_hour_uses_real_elapsed_time(self):
+        from zoneinfo import ZoneInfo
+        zone = ZoneInfo('Europe/Amsterdam')
+        self.start = datetime(2026, 10, 25, 0, 50, tzinfo=timezone.utc)
+        rows = self.slots((.25, 0), (.55, -3))
+        self.start = self.start.astimezone(zone)
+        for row in rows:
+            for key in ('start', 'end'):
+                row[key] = row[key].astimezone(zone)
+        first = self.plan(rows, 6)[0]
+        self.assertEqual(first['mode'], GRID)
+        end = datetime.fromisoformat(first['execute_until'])
+        self.assertEqual(end.timestamp() - self.start.timestamp(), 900)
 
     def test_incomplete_telemetry(self):
         for soc in (None, float('nan'), -1, 10.1):
@@ -554,6 +584,12 @@ class GridWakeTest(unittest.TestCase):
                                           self.old, 20, 10, 2, (6., 6.), OFF, None)
                 self.assertEqual(reason, 'waiting_for_battery_soc')
                 self.assertTrue(all(w['execute_until'] == w['start'] for w in windows))
+
+    def test_blocked_grid_start_does_not_spend_observation(self):
+        self.c._last_direction = HOME, self.start.timestamp()
+        self.assertEqual(self.tick(0).battery_strategy, OFF)
+        self.assertEqual(self.tick(300).battery_strategy, GRID)
+        self.assertEqual(self.tick(900).battery_strategy, OFF)
 
     def test_grid_wakes_once_and_never_extends_without_new_soc(self):
         deadline = (self.start + timedelta(seconds=600)).timestamp()
@@ -906,6 +942,133 @@ class IndependentStopTest(unittest.TestCase):
                        execute_until=(at + timedelta(minutes=10)).isoformat())
             s.c._standby_start([row], 'forecast_cost', at, stamp, 75, 1., 10., 2., (6., 6.), 3., OFF)
             self.assertEqual(row['execute_until'] != row['start'], delta in (0, 900))
+
+
+class RestartGuardTest(unittest.TestCase):
+    start = StandbyTest.start
+
+    def restart(self, c, elapsed):
+        import json
+        from types import SimpleNamespace
+        at = self.start + timedelta(seconds=elapsed)
+        c._store_battery_cycle_state_snapshot(at)
+        restored = coordinator()
+        restored.hass = SimpleNamespace(data=json.loads(json.dumps(c.hass.data)), states=c.hass.states)
+        restored.config_entry = c.config_entry
+        from unittest.mock import patch
+        with patch.object(c._restore_recent_battery_cycle_state.__globals__["dt_util"], "now", return_value=at):
+            restored._restore_recent_battery_cycle_state()
+        return restored
+
+    def release(self, c, elapsed, mode):
+        at = self.start + timedelta(seconds=elapsed)
+        row = dict(mode=mode, start=at.isoformat(), execute_until=(at + timedelta(minutes=10)).isoformat())
+        c._standby_start([row], 'forecast_cost', at, at, 75, 1., 10., 2., (6., 6.), 3., OFF)
+        return row['execute_until'] != row['start']
+
+    def test_restart_preserves_last_release_even_after_off_replan(self):
+        from types import SimpleNamespace
+        for first, opposite in ((GRID, HOME), (HOME, GRID), (SUN, HOME)):
+            for interrupted in (True, False):
+                with self.subTest(first=first, interrupted=interrupted):
+                    c = coordinator()
+                    c.config_entry = SimpleNamespace(entry_id='a', data={}, options={})
+                    c.hass = SimpleNamespace(data={}, states={})
+                    self.assertTrue(self.release(c, 0, first))
+                    if interrupted:
+                        self.assertFalse(self.release(c, 60, opposite))
+                    c = self.restart(c, 60)
+                    stop = 60 if interrupted else 600
+                    self.assertFalse(self.release(c, stop + 1, opposite))
+                    c = self.restart(c, stop + 2)
+                    self.assertFalse(self.release(c, stop + 299, opposite))
+                    self.assertTrue(self.release(c, stop + 300, opposite))
+
+    def test_isolation_after_restart_off_before_original_deadline(self):
+        self.check_interrupted_probe(pending=False)
+
+    def test_missing_input_off_counts_as_first_stop_after_restart(self):
+        self.check_interrupted_probe(pending=True)
+
+    def check_interrupted_probe(self, pending):
+        s = WakeTest()
+        s.setup_session()
+        s.c.hass.data = {}
+        self.assertEqual(s.step(0).battery_strategy, HOME)
+        s.c = self.restart(s.c, 30)
+        s.proof.state = 'off'
+        s.sample = s.c._soc_observation('sensor.soc', 99, s.start, False, s.start)
+        if pending:
+            import asyncio
+            from unittest.mock import AsyncMock, patch
+            at = self.start + timedelta(seconds=40)
+            env = s.c._build_pending_result.__globals__
+            with patch.object(env['dt_util'], 'now', return_value=at):
+                result = s.c._build_pending_result('waiting_for_battery_soc', env['PLANNER_KIND_BATTERY'], {}, [])
+                s.c._async_refresh_plan = AsyncMock(return_value=result)
+                s.c._async_persist_runtime_state = AsyncMock()
+                self.assertEqual(asyncio.run(s.c._async_update_data()).battery_strategy, OFF)
+                s.c._async_persist_runtime_state.assert_awaited_once()
+            with patch.object(s.c, '_store_battery_cycle_state_snapshot'):
+                s.c = self.restart(s.c, 50)
+        else:
+            s.assert_stopping(s.step(40))
+        s.proof.state = 'on'
+        s.proof.last_changed = s.start + timedelta(seconds=55)
+        s.proof.last_reported = s.start + timedelta(seconds=100)
+        s.assert_stopping(s.step(100, 98, fresh=True))
+        s.proof.last_reported = s.start + timedelta(seconds=339)
+        s.assert_stopping(s.step(339, 98, fresh=True))
+        s.proof.last_reported = s.start + timedelta(seconds=670)
+        self.assertEqual(s.step(670, 97, fresh=True).battery_strategy, HOME)
+
+    def test_home_probe_consumes_grid_wake_until_numeric_change(self):
+        from types import SimpleNamespace
+        for restart in (False, True):
+            with self.subTest(restart=restart):
+                s = WakeTest()
+                s.setup_session(90)
+                s.c.hass.data = {}
+                self.assertEqual(s.step(0, 90).battery_strategy, HOME)
+                s.assert_stopping(s.step(360, 90))
+                if restart:
+                    s.c = self.restart(s.c, 390)
+                off = s.start + timedelta(seconds=400)
+                s.proof.last_changed = off
+                s.c.hass.states = {'binary_sensor.isolated': s.proof, 'select.mode':
+                                   SimpleNamespace(state='Accu uit', attributes={}, last_changed=off)}
+                s.c._config_entity_id = lambda key: 'select.mode' if key == 'battery_grid_cutoff_mode' else None
+
+                def request(elapsed, soc, changed):
+                    now = s.start + timedelta(seconds=elapsed)
+                    s.proof.last_reported = now
+                    sample = s.c._soc_observation('sensor.soc', soc, changed, False, now)
+                    row = dict(mode=GRID, start=now.isoformat(), execute_until=now.isoformat(),
+                               end=(now + timedelta(minutes=15)).isoformat())
+                    s.c._standby_start([row], 'waiting_for_battery_soc', now, sample, soc,
+                                       1., 10., 2., (6., 6.), 3., OFF)
+                    return row['execute_until'] != row['start']
+
+                self.assertFalse(request(750, 90, s.sample))
+                self.assertTrue(request(3000, 89, s.start + timedelta(seconds=800)))
+
+    def test_restart_does_not_clear_probe_isolation_requirement(self):
+        for stopped in (True, False):
+            with self.subTest(stopped=stopped):
+                s = WakeTest()
+                s.setup_session()
+                s.c.hass.data = {}
+                self.assertEqual(s.step(0).battery_strategy, HOME)
+                if stopped:
+                    s.assert_stopping(s.step(360))
+                s.c = self.restart(s.c, 360 if stopped else 30)
+                s.proof.state = 'off'
+                s.c._soc_observation('sensor.soc', 99, s.start, False, s.start)
+                s.assert_stopping(s.step(665, 98, fresh=True))
+                s.proof.state = 'on'
+                s.proof.last_changed = s.start + timedelta(seconds=666)
+                s.proof.last_reported = s.start + timedelta(seconds=670)
+                self.assertEqual(s.step(670, 98).battery_strategy, HOME)
 
 
 class RecordedDispatchTest(unittest.TestCase):

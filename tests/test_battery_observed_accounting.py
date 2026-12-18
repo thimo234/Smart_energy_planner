@@ -217,11 +217,10 @@ class ObservedAccountingTest(unittest.TestCase):
 
 
 class ObservedPersistenceTest(unittest.IsolatedAsyncioTestCase):
-    async def test_replan_save_restore_keeps_unconfirmed_execution(self):
+    async def test_ledger_save_restore_keeps_unconfirmed_execution(self):
         import json
         from types import SimpleNamespace
         from unittest.mock import patch
-        from test_battery_energy_accounting import replay_full_plan
 
         now = datetime.fromisoformat('2026-09-17T12:33:32+02:00')
         start = now - timedelta(seconds=360)
@@ -231,7 +230,9 @@ class ObservedPersistenceTest(unittest.IsolatedAsyncioTestCase):
             actions=[dict(start=start.isoformat(), end=(now + timedelta(minutes=15)).isoformat(),
                           mode='ontladen', power=1., sale_price=.2,
                           solar_kw=0., grid_kw=0., import_price=.2)])
-        replay_full_plan(instance=c, profit=.1)
+        ledger = observed_stock(c._battery_margin_state, now, 4.8, 0., .1)
+        c._battery_margin_state.update(at=now.isoformat(), actions=[], pending_actions=ledger.pending_actions)
+        c.config_entry = SimpleNamespace()
         self.assertTrue(c._battery_margin_state.get('pending_actions'))
         self.assertEqual(c._battery_margin_state['credit'], -.5)
         c.hass = SimpleNamespace(data={})

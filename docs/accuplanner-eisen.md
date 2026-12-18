@@ -1,5 +1,26 @@
 # Eisen aan de accuplanner
 
+## E16-B6 — actuele opdracht voor main (Git, geen live-installatie)
+
+De bestaande integratie gebruikt één planner. Vervang de tests voor het oude
+optimalisatiemodel (gebonden cycli, deelcycli, bijladen en oude prijsregels).
+Behoud de tests voor metingen, kosten, opslag, sensoren en fysieke grenzen.
+Controleer zowel vrijgegeven opdrachten als geweigerde starts, niet alleen
+het vooruitzicht. Onderstaande oudere planningsregels zijn historisch.
+
+Na een herstart tellen eerder vrijgegeven intervallen mee voor de omkeerpauze
+van 300 s, ook bij tussentijds uitzetten of verlopen opdrachten. Herstel geen
+starttoestemming. Een onderbroken ontlaadproef vereist opnieuw bewijs van
+isolatie na de stop. Een start die de omkeerpauze tegenhoudt verbruikt geen
+startpoging: test in beide richtingen dat een toegestane start daarna lukt.
+Een uitgevoerde proefstart verbruikt de meting ook voor de andere richting.
+Na een herstart telt de eerste publicatie van Accu uit, ook bij ontbrekende invoer.
+Vereis daarna nieuwe uitschakelbevestiging en de wachttijd vóór hervatting.
+
+Een succesvolle simulatie bewijst geen tijdige fysieke stop. Controleer vóór
+praktijkgebruik de ingestelde DC-grenzen, terugmelding, SOC en stopvertraging.
+De publicatie op main wijzigt het ESP-script niet.
+
 ## E16-B — opdracht 16 december, aanvulling 17 december 2026 (lokaal)
 
 De nieuwe planning vervangt de vorige in de bestaande integratie, niet als

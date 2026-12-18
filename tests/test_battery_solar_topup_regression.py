@@ -1,12 +1,11 @@
-"""Solar surplus must remain usable inside an unfinished discharge cycle."""
+"""Shared solar replay input for the preview scripts."""
 from datetime import datetime, timedelta
 import json
 from pathlib import Path
 from types import SimpleNamespace
-import unittest
 from unittest.mock import patch
 
-from test_battery_energy_accounting import coordinator, energy_trace
+from test_battery_energy_accounting import coordinator
 
 
 def slot(now, index, price, export, *, solar=0., demand=0.):
@@ -58,59 +57,3 @@ def replay():
             battery_soc_percent=a['battery_soc_percent'], price_resolution='quarter_hourly',
             source_status={'price_sensor': 'ok'}, source_errors=[])
     return now, slots, result, a
-
-
-class SolarTopupTest(unittest.TestCase):
-    def build(self, slots, *, initial=4., reserve=0., cost=None):
-        c = coordinator()
-        c._charge_session_started = False
-        c._discharge_session_started = True
-        c._battery_cycle_state_initialized = True
-        c._battery_grid_charge_price = cost
-        windows, _ = c._build_mode_windows_from_hourly_plan(
-            slots=slots, now=slots[0]['start'], planned_solar_charge_windows=[],
-            planned_grid_charge_windows=[], initial_usable_energy_kwh=initial,
-            usable_capacity_kwh=8., average_price=.4, average_export_price=.1,
-            max_charge_kw=2.5, max_discharge_kw=3., no_charge_reserve_kwh=reserve,
-            battery_min_profit=.1)
-        return c, windows
-
-    def test_partial_solar_cannot_reverse_an_unfinished_discharge(self):
-        now = datetime.fromisoformat('2026-11-13T12:00:00+01:00')
-        slots = [slot(now, 0, .2, .05, solar=1.), slot(now, 1, .6, .1, demand=2.)]
-        _, windows = self.build(slots, initial=1.)
-        self.assertEqual(windows[0]['mode'], 'accu_uit')
-        self.assertFalse(any(w['mode'].startswith('laden_') for w in windows))
-        self.assertTrue(any(w['mode'] == 'ontladen' for w in windows))
-        self.assertLess(max(e for _, e, _ in energy_trace(now, slots, windows, initial=3.)), 10.)
-
-    def test_small_topup_does_not_release_no_charge_reserve(self):
-        now = datetime.fromisoformat('2026-11-13T11:00:00+01:00')
-        slots = [slot(now, 0, .5, .1, demand=3.), slot(now, 1, .2, .05, solar=.2),
-                 slot(now, 2, .6, .1, demand=3.)]
-        _, windows = self.build(slots, initial=4.5, reserve=4.)
-        trace = energy_trace(now, slots, windows, initial=6.5)
-        self.assertGreaterEqual(min(e for _, e, _ in trace), 5.995)
-
-    def test_unprofitable_or_unknown_solar_is_not_new_purchase_authority(self):
-        now = datetime.fromisoformat('2026-11-13T12:00:00+01:00')
-        for known, export in ((True, .7), (False, .05)):
-            with self.subTest(known=known, export=export):
-                slots = [slot(now, 0, .2, export, solar=1.), slot(now, 1, .6, .1, demand=2.)]
-                slots[0]['price_known'] = known
-                _, windows = self.build(slots)
-                self.assertFalse(any(w['mode'].startswith('laden_') for w in windows))
-
-    def test_live_replay_uses_tomorrow_solar_within_physical_limits(self):
-        now, slots, result, a = replay()
-        windows = result.planned_battery_mode_windows + result.estimated_battery_mode_windows
-        self.assertTrue(any(w['mode'] == 'laden_met_zonne_energie' for w in windows))
-        trace = energy_trace(now, slots, windows, initial=a['battery_total_energy_kwh'], max_charge=2.5)
-        self.assertGreaterEqual(min(e for _, e, _ in trace), 1.995)
-        self.assertLessEqual(max(e for _, e, _ in trace), 10.005)
-        self.assertTrue(any(w['mode'] == 'ontladen' and datetime.fromisoformat(w['start']).hour >= 16
-                            for w in windows))
-
-
-if __name__ == '__main__':
-    unittest.main()
