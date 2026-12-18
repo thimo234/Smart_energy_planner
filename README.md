@@ -203,7 +203,20 @@ Battery strategy values:
 - `laden_met_zonne_energie`
 - `laden_van_net`
 
-## Battery planner v2
+## Battery dispatch v3
+
+Stored energy above the configured reserve can cover expensive household
+consumption even if there is no profitable refill. The minimum profit is
+applied once to new energy, per kWh eventually delivered to the home. For
+grid charging, compare the avoided tariff with the purchase tariff divided
+by 0.90 (round-trip efficiency), allowing for command start costs. Solar uses
+foregone export revenue instead of the purchase tariff. A forecast refill
+does not lower the discharge floor. Forecast windows are not authorizations:
+only the bounded schedule controls the battery.
+
+The following v2 cycle and reserve rules are historical, not dispatch v3.
+
+## Battery planner v2 (historical)
 
 All battery planners (hourly and quarter-hourly) use v2 automatically. Existing
 configurations and stored battery state are kept; the old optimizer options

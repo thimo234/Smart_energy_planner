@@ -234,9 +234,75 @@ class WakeTest(unittest.TestCase):
         self.assert_preview_only(self.step(0))
         self.setup_session(69)
         result = self.step(0, 69)
+        self.assert_blocked(result, 'scheduled_standby')
+        self.assertTrue(any(w['mode'] == HOME for w in result.planned_battery_mode_windows))
+        self.assert_preview_only(self.step(900, 69))  # insufficient budget even at the peak
+        self.setup_session(60)
+        result = self.step(0, 60)
         self.assert_blocked(result, 'forecast_cost')
         self.assertTrue(all(w['mode'] == OFF for w in result.planned_battery_mode_windows))
         self.assertFalse(result.battery_plan_rejection_reasons)
+
+
+class PurchaseMarginTest(unittest.TestCase):
+    start = datetime(2026, 12, 18, 19, tzinfo=timezone.utc)
+
+    def replay(self, tariffs, *, soc=94, margin=.10, demand=2., instance=None):
+        data = dict(upcoming_energy_price_windows=[], estimated_hourly_home_demand=[],
+                    estimated_hourly_solar_forecast=[])
+        for i, price in enumerate(tariffs):
+            hour = self.start + timedelta(hours=i)
+            window = dict(start=hour.isoformat(), end=(hour + timedelta(hours=1)).isoformat())
+            if demand is not None:
+                data['estimated_hourly_home_demand'].append(dict(**window, estimated_kwh=demand))
+            data['estimated_hourly_solar_forecast'].append(dict(**window, estimated_kwh=0.))
+            for j in range(4):
+                at = hour + timedelta(minutes=15*j)
+                data['upcoming_energy_price_windows'].append(dict(
+                    start=at.isoformat(), end=(at + timedelta(minutes=15)).isoformat(),
+                    price=price, price_known=True))
+        return replay_full_plan(timestamp=self.start.isoformat(), fixture_data=data, instance=instance,
+                                soc=soc, profit=margin, reserve=60, sample_at=self.start, soc_step=1.,
+                                isolated_cycles=True, live_battery_replan=True,
+                                legacy_options={'battery_apx_control': True})[2]
+
+    def test_reload_then_peak_uses_stock_without_uneconomic_refill(self):
+        prices = [.350, .345, .236, .340, .340]
+        c = coordinator()
+        missing = self.replay(prices, demand=None, instance=c)
+        self.assertEqual(missing.battery_strategy, OFF)
+        c.data = missing
+        result = self.replay(prices, instance=c)
+        self.assertEqual(result.battery_strategy, HOME)
+        start, stop = result.planned_battery_mode_schedule[:2]
+        self.assertEqual((start['mode'], stop['mode']), (HOME, OFF))
+        self.assertGreater(datetime.fromisoformat(stop['at']), self.start)
+        self.assertIsNone(result.next_charge_window_start)
+        self.assertIsNotNone(self.replay(prices, margin=.02).next_charge_window_start)
+        at_floor = self.replay(prices, soc=60)
+        self.assertEqual(at_floor.battery_strategy, OFF)
+        self.assertIsNone(at_floor.next_charge_window_start)
+        self.assertIsNone(at_floor.next_discharge_window_start)
+
+    def test_grid_needs_additional_demand_and_margin_after_losses(self):
+        # 34 ct minus 23.6 ct passes before losses, not after them.
+        for peak in (.34, .36):
+            result = self.replay([.236, peak, peak], soc=60)
+            self.assertIsNone(result.next_charge_window_start)
+        profitable = self.replay([.236, .42, .42], soc=60)
+        self.assertEqual(profitable.battery_strategy, GRID)
+        self.assertIsNotNone(profitable.next_discharge_window_start)
+        covered = self.replay([.236, .42], soc=94)
+        self.assertIsNone(covered.next_charge_window_start)
+        self.assertIsNotNone(covered.next_discharge_window_start)
+
+    def test_save_limited_stock_for_the_higher_peak(self):
+        result = self.replay([.30, .35, .345, .236])
+        self.assertEqual(result.battery_strategy, OFF)
+        self.assertIsNotNone(result.next_discharge_window_start)
+        self.assertEqual(datetime.fromisoformat(result.next_discharge_window_start),
+                         self.start + timedelta(hours=1))
+        self.assertIsNone(result.next_charge_window_start)
 
 
 class EconomicTest(unittest.TestCase):

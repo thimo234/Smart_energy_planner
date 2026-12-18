@@ -14,6 +14,9 @@ STOP_GUARD = 300
 
 def _intervals(slots, now, charge, discharge, margin):
     """Use a contiguous known prefix only. Power is AC, inventory is DC."""
+    # Margin is per AC kWh delivered later. Each new DC kWh supplies ETA
+    # AC kWh. Price it once at acquisition, never on existing inventory.
+    acquisition_margin = margin * ETA
     cursor = now.timestamp()
     for slot in slots:
         start, end = slot['start'].timestamp(), slot['end'].timestamp()
@@ -30,13 +33,13 @@ def _intervals(slots, now, charge, discharge, margin):
         hours = (end - cursor) / 3600
         options = []
         if net < 0 and discharge > 0:
-            options.append((HOME, -min(-net, discharge) * hours / ETA, (price - margin) * ETA))
+            options.append((HOME, -min(-net, discharge) * hours / ETA, price * ETA))
         # Never assume that unpriced solar would otherwise be given away.
         if net > 0:
             if export is not None and isfinite(export) and slot.get('export_price_floor') is not None:
-                options.append((SUN, min(net, charge) * hours * ETA, export / ETA))
+                options.append((SUN, min(net, charge) * hours * ETA, export / ETA + acquisition_margin))
         elif charge > 0:
-            options.append((GRID, charge * hours * ETA, price / ETA))
+            options.append((GRID, charge * hours * ETA, price / ETA + acquisition_margin))
         yield cursor, end, price, options
         cursor = end
 
@@ -65,7 +68,7 @@ def _choice(stock, capacity, floor, options, future, continuing):
 
 def dispatch(slots, now, stock, capacity, floor, charge, discharge, margin, *,
              continuing=OFF, reference=None, sample_at=None, soc_step=None, dc_limits=None):
-    """Minimize incremental grid cost plus wear and switch cost, not gross sales.
+    """Minimize incremental energy cost plus acquisition margin and switch cost.
 
     Terminal energy retains replacement value at the cheapest known tariff.
     Grid purchases just to inflate closing inventory therefore cannot win.

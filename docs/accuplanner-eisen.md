@@ -1,5 +1,22 @@
 # Eisen aan de accuplanner
 
+## E16-B6-R11 — bestaande voorraad en minimumwinst (18 december 2026)
+
+Gebruik de voorraad boven de ingestelde reserve voor dure eigen vraag, ook
+zonder rendabel laadvenster. Bij 60% reserve is 60% de ondergrens, geen
+opdracht om leeg te raken. De eindvoorraad houdt haar vervangingswaarde.
+
+Reken de minimumwinst één keer bij nieuwe energie, per later geleverde kWh,
+niet bij het ontladen. Bij netinkoop is de vergelijking vóór startkosten:
+vermeden inkoop − laadprijs / 0,90. Bij zon telt de gemiste teruglevering als
+laadprijs. Bij 35 en 23,6 ct/kWh voldoet netladen niet aan 10 ct/kWh. Wacht
+op een betere kans, ook over meerdere dagen. Verlaag de reserve niet.
+
+Toets na herladen zowel ontbrekende als complete vraag, bij 94% en 60%, met
+2 en 10 ct/kWh. Controleer apart de vooruitblik, de begrensde opdracht en een
+latere rendabele lading voor vraag die nog niet uit voorraad gedekt is.
+De fysieke vrijgave en stopmarges blijven van kracht.
+
 ## E16-B6-R1 — reserve, gebruikersbesluit 18 december 2026 (gewenste werking)
 
 Behoud de ingestelde 60% bij weinig winterzon. Gebruik de ruimte daarboven
