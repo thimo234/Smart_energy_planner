@@ -142,6 +142,10 @@ class SmartEnergyPlannerCard extends HTMLElement {
     const reason = liveFault ? status : engineReason;
     if (typeof reason !== 'string') return '';
     const messages = {
+      waiting_for_fault_recovery_soc: 'Accu blijft uit na een storing. Wacht op een nieuwe accustand na herstel.',
+      scheduled_standby: 'Accu staat uit volgens plan. Bij het volgende venster beoordeelt de planner de start opnieuw.',
+      missing_battery_home_cutoff: 'Start uit stand-by geblokkeerd: de beveiligde modus voor ontladen is niet ingesteld.',
+      battery_start_budget_spent: 'Geen nieuwe startpoging: de vorige accustand is al gebruikt. Wacht op terugmelding van de omvormer.',
       waiting_for_battery_soc: 'Accu wacht op een actuele accustand. De voorspelling is nog geen opdracht.',
       missing_battery_dc_limits: 'Accu geblokkeerd: de vermogensgrenzen aan de accuzijde ontbreken.',
       battery_fault_or_unknown: 'Accu geblokkeerd: de storingsstatus is onbekend of meldt een fout.',

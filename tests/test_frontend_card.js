@@ -247,6 +247,10 @@ assert.match(cleanCard.innerHTML, /class="title"/);
 assert.match(cleanCard.innerHTML, /class="legend"/);
 assert.match(cleanCard.innerHTML, /data-selected-time/);
 for (const [reason, expected] of [
+  ['scheduled_standby', /uit volgens plan/],
+  ['waiting_for_fault_recovery_soc', /na een storing/],
+  ['missing_battery_home_cutoff', /modus voor ontladen/],
+  ['battery_start_budget_spent', /startpoging/],
   ['waiting_for_battery_soc', /actuele accustand/],
   ['missing_battery_dc_limits', /vermogensgrenzen/],
   ['battery_fault_or_unknown', /storingsstatus/],

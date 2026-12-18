@@ -602,16 +602,40 @@ class BatteryStrategySensor(BatteryPlannerSensor):
             if start < end:
                 yield start, end, mode
 
+    def _next_preview_start(self, now: datetime) -> datetime | None:
+        """Reassess a new forecast action on time; never use it as a command."""
+        data = self.coordinator.data
+        if (getattr(data, "battery_planner_engine", None) != "dispatch_v3"
+                or not self.coordinator.last_update_success or self._command_revoked()):
+            return None
+        previous = None
+        for window in data.planned_battery_mode_windows:
+            mode = window.get("mode")
+            new_action = mode != previous
+            previous = mode
+            if (not new_action or not isinstance(mode, str) or mode == "accu_uit"
+                    or mode not in _BATTERY_STRATEGY_OPTIONS):
+                continue
+            start = _parse_datetime(window.get("start"))
+            end = _parse_datetime(window.get("end"))
+            if (start and end and now < start < end
+                    and _parse_datetime(window.get("execute_until")) == start):
+                return start.astimezone(timezone.utc)
+        return None
+
     @callback
-    def _schedule_boundary(self) -> None:
+    def _schedule_boundary(self, now: datetime | None = None) -> None:
         self._cancel_boundary()
         if not self.available:
             return
-        now = dt_util.now().astimezone(timezone.utc)
+        now = now or dt_util.now().astimezone(timezone.utc)
         boundary = min(
             (at for start, end, _ in self._execution_windows() for at in (start, end) if at > now),
             default=None,
         )
+        preview = self._next_preview_start(now)
+        if preview is not None and (boundary is None or preview < boundary):
+            boundary = preview
         if boundary is None:
             return
         generation = self._boundary_generation
@@ -621,8 +645,13 @@ class BatteryStrategySensor(BatteryPlannerSensor):
             if generation != self._boundary_generation:
                 return
             self._boundary_unsub = None
-            self._schedule_boundary()
+            # A delayed execution timer can also cross the next preview.
+            reached = dt_util.now().astimezone(timezone.utc)
+            self._schedule_boundary(reached)
             self.async_write_ha_state()
+            if (preview is not None and preview <= reached and self.available
+                    and self.coordinator.last_update_success and not self._command_revoked()):
+                self.hass.async_create_task(self.coordinator.async_request_refresh())
 
         self._boundary_unsub = async_track_point_in_time(self.hass, boundary_reached, boundary)
 

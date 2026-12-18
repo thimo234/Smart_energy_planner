@@ -90,6 +90,19 @@ class DiagnosticsTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(report['plan']['current_export_price'], .18)
         self.assertTrue(report['plan']['battery_discharge_cycle_active'])
 
+    async def test_standby_config_includes_limits_but_redacts_bindings(self):
+        old = entry('legacy', 'battery')
+        old.options = dict(battery_dc_charge_limit_kw=4., battery_dc_discharge_limit_kw=6.,
+                           battery_home_cutoff_mode='select.mode', battery_fault_sensor='sensor.f')
+        hass = NS(data={DOMAIN: {'legacy': coordinator()}})
+        config = (await async_get_config_entry_diagnostics(hass, old))['planners'][0]['effective_config']
+        self.assertEqual(config['battery_dc_charge_limit_kw'], 4.)
+        self.assertEqual(config['battery_dc_discharge_limit_kw'], 6.)
+        self.assertEqual(config['battery_home_cutoff_mode'], '**REDACTED**')
+        self.assertEqual(config['battery_fault_sensor'], '**REDACTED**')
+        self.assertIsNone(config['battery_grid_cutoff_mode'])
+        self.assertIsNone(config['battery_isolated_sensor'])
+
     async def test_standalone_options_and_untyped_legacy_default(self):
         coord = coordinator()
         old = entry('legacy', 'battery', battery_min_soc_percent=15.)

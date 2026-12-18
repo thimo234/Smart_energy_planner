@@ -2776,6 +2776,18 @@ voor nieuwe wijzigingen de afspraken hierboven.
 - Nog open: installatie en live verificatie. De draaiende Home Assistant is
   niet gewijzigd.
 
+### E16-B6-R7 — uit volgens plan of geblokkeerd?
+
+Een geldige, gelijkblijvende accustand volstaat voor een vooruitblik. Toon
+geplande rust niet als ontbrekende accustand. Onderscheid ontbrekende
+DC-grenzen, ontbrekende beveiligde ontlaadmodus, herstel na een storing en
+een verbruikte startpoging. Meld deze redenen pas na de veiligheidscontroles.
+
+Laat de strategiesensor aan het begin van een nieuwe, nog niet vrijgegeven
+actie een herberekening vragen, ook als de omvormer niets meldt. Een timer
+mag zelf geen opdracht vrijgeven of verlengen. Trek vervangen timers in en
+start geen nieuwe poging per aansluitend kwartier met dezelfde modus.
+
 ### Prijsbalken op de grote kaart en de minikaart
 
 - Door PriceWindow geselecteerde uren behouden hun felle kleur. Overige

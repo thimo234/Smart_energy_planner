@@ -28,10 +28,13 @@ _CONFIG_DEFAULTS = {
     'battery_min_soc_percent': c.DEFAULT_BATTERY_MIN_SOC_PERCENT,
     'battery_min_profit_per_kwh': c.DEFAULT_BATTERY_MIN_PROFIT_PER_KWH,
     'battery_max_charge_kw': c.DEFAULT_BATTERY_MAX_CHARGE_KW,
+    'battery_dc_charge_limit_kw': 0.,
+    'battery_dc_discharge_limit_kw': 0.,
     'battery_max_discharge_kw': c.DEFAULT_BATTERY_MAX_DISCHARGE_KW,
     'export_price_tax_deduction': c.DEFAULT_EXPORT_PRICE_TAX_DEDUCTION,
 }
 _SOURCE_KEYS = (
+    'battery_home_cutoff_mode', 'battery_grid_cutoff_mode', 'battery_isolated_sensor', 'battery_fault_sensor',
     'price_sensor', 'export_price_sensor', 'solcast_today_sensor',
     'solcast_tomorrow_sensor', 'total_energy_sensor', 'battery_soc_sensor',
     'demand_forecast_sensor', 'weather_entity', 'solar_energy_sensor',

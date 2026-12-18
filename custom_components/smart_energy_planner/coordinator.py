@@ -656,6 +656,22 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
         energy = 10 * (soc - max(1., abs(step or 0.)) - 1.) / 100
         return energy - draw * (gap + duration + STOP_GUARD) / 3600 > floor
 
+    def _wake_cutoff_entity(self, home: bool) -> str | None:
+        # Never fall back to a mode estimate if dedicated isolation is required.
+        if home and self._config.get('battery_isolated_sensor'):
+            return None
+        entity = self._config_entity_id(CONF_BATTERY_HOME_CUTOFF_MODE if home else CONF_BATTERY_GRID_CUTOFF_MODE)
+        return entity if entity and entity.startswith('select.') else None
+
+    def _isolation_config(self) -> tuple[str, float] | None:
+        entity = self._config.get('battery_isolated_sensor')
+        loss = self._config.get('battery_standby_loss_w')
+        if (not isinstance(entity, str) or not entity.startswith('binary_sensor.')
+                or isinstance(loss, bool) or not isinstance(loss, (int, float))
+                or not isfinite(loss) or loss <= 0):
+            return None
+        return entity, loss
+
     def _protected_wake(self, windows, reason, now, sample, soc, capacity, floor, limits,
                         continuing, permit, step, discharge):
         """Use the displayed SOC once while a protected APX wakes up.
@@ -667,16 +683,15 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
         if mode not in (HOME, GRID) or reason != 'waiting_for_battery_soc':
             return reason
         home = mode == HOME
-        entity = self._config_entity_id(CONF_BATTERY_HOME_CUTOFF_MODE if home else CONF_BATTERY_GRID_CUTOFF_MODE)
+        entity = self._wake_cutoff_entity(home)
         t = now.timestamp()
-        if (not entity or not entity.startswith('select.') or not limits
+        if (not entity or not limits
                 or capacity != 10 or floor not in (2, 6) or not seen or seen[1] != soc
                 or self._config.get(CONF_BATTERY_MIN_SOC_PERCENT, DEFAULT_BATTERY_MIN_SOC_PERCENT) != 20
                 or not 20 <= soc <= 100 or (not home and soc == 100)
                 or (sample and t - sample.timestamp() < 1800)):
             return reason
-        # Never fall back to a mode estimate if dedicated isolation is required.
-        if home and (limits[1] != 6 or self._config.get('battery_isolated_sensor')):
+        if home and limits[1] != 6:
             return reason
         state = self.hass.states.get(entity)
         changed = getattr(state, 'last_changed', None)
@@ -722,6 +737,26 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
             if stop >= deadline:
                 break
         return 'awaiting_start_feedback'
+
+    def _standby_status(self, windows, soc, limits):
+        """Explain a withheld preview, without modifying its execution deadlines."""
+        seen = getattr(self, '_soc_seen', None)
+        if getattr(self, '_fault_recovery_after', None) is not None:
+            return 'waiting_for_fault_recovery_soc'
+        if not windows or not seen or seen[1] != soc:
+            return 'waiting_for_battery_soc'
+        upcoming = next((w['mode'] for w in windows if w['mode'] != OFF), None)
+        if upcoming is None:
+            return 'forecast_cost'
+        if not limits:
+            return 'missing_battery_dc_limits'
+        if upcoming == HOME and not self._wake_cutoff_entity(home=True) and not self._isolation_config():
+            return 'missing_battery_home_cutoff'
+        if windows[0]['mode'] == OFF:
+            return 'scheduled_standby'
+        if upcoming in (HOME, GRID) and getattr(self, '_grid_wake_used', None) in (_SPENT_UNKNOWN, [seen[0], soc]):
+            return 'battery_start_budget_spent'
+        return 'waiting_for_battery_soc'
 
     def _standby_start(self, windows, reason, now, sample, soc, step, capacity, floor,
                        limits, discharge, continuing):
@@ -840,12 +875,10 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
         if (reason != 'waiting_for_battery_soc' or not limits or not windows
                 or windows[0]['mode'] != HOME or not 1800 <= now.timestamp()-key[1] <= 86400):
             return reason
-        entity = self._config.get('battery_isolated_sensor')
-        loss = self._config.get('battery_standby_loss_w')
-        if (not isinstance(entity, str) or not entity.startswith('binary_sensor.')
-                or isinstance(loss, bool) or not isinstance(loss, (int, float))
-                or not isfinite(loss) or loss <= 0):
+        isolation = self._isolation_config()
+        if isolation is None:
             return reason
+        entity, loss = isolation
         profile = (key, entity, loss, limits, capacity, floor, discharge, step)
         t = now.timestamp()
         first = windows[0]
@@ -2391,8 +2424,14 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
             window_soc_step, battery_capacity, battery_capacity * battery_no_charge_min_soc_percent / 100,
             dc_limits, max_discharge, continuing,
         )
-        diagnostics = [] if not battery_enabled or engine_reason == 'forecast_cost' else [engine_reason]
-        if diagnostics and engine_reason not in ('waiting_for_battery_soc', 'awaiting_start_feedback', 'waiting_for_battery_stop'):
+        # Classify only after dispatch and all hardware guards have finished.
+        # A standby notice must neither grant permission nor cause a retry loop.
+        waiting = engine_reason == 'waiting_for_battery_soc'
+        if waiting:
+            engine_reason = self._standby_status(full_planned_mode_windows, battery_soc_percent, dc_limits)
+        normal = engine_reason in ('forecast_cost', 'scheduled_standby')
+        diagnostics = [] if not battery_enabled or normal else [engine_reason]
+        if diagnostics and not waiting and engine_reason not in ('awaiting_start_feedback', 'waiting_for_battery_stop'):
             source_errors = [*source_errors, engine_reason]
         planned_current_mode = OFF
         if full_planned_mode_windows:

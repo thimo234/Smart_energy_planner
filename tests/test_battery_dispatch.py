@@ -144,7 +144,7 @@ class WakeTest(unittest.TestCase):
         self.setup_session()
         self.assertEqual(self.step(0, 98, True, self.fault_profile('0.0')).battery_strategy, HOME)
         self.assert_blocked(self.step(18, 98, False, self.fault_profile('411', 18)), 'battery_fault_or_unknown')
-        self.assert_blocked(self.step(420, 98, False, self.fault_profile('0', 419)), 'waiting_for_battery_soc')
+        self.assert_blocked(self.step(420, 98, False, self.fault_profile('0', 419)), 'waiting_for_fault_recovery_soc')
         self.assertEqual(self.step(421, 97, True, self.fault_profile('0', 419)).battery_strategy, HOME)
 
     def test_fault_stops_probe_even_if_soc_changes(self):
@@ -234,7 +234,7 @@ class WakeTest(unittest.TestCase):
 
     def test_no_start_without_proof_or_with_insufficient_reserve(self):
         self.setup_session()
-        self.assert_preview_only(self.step(0, profile={}))
+        self.assert_blocked(self.step(0, profile={}), 'missing_battery_dc_limits')
         self.proof.attributes['restored'] = True
         self.assert_preview_only(self.step(0))
         self.proof.attributes.clear()
@@ -245,7 +245,10 @@ class WakeTest(unittest.TestCase):
         self.c._soc_seen = None
         self.assert_preview_only(self.step(0))
         self.setup_session(69)
-        self.assert_preview_only(self.step(0, 69))
+        result = self.step(0, 69)
+        self.assert_blocked(result, 'forecast_cost')
+        self.assertTrue(all(w['mode'] == OFF for w in result.planned_battery_mode_windows))
+        self.assertFalse(result.battery_plan_rejection_reasons)
 
 
 class EconomicTest(unittest.TestCase):
@@ -552,6 +555,60 @@ class HomeStandbyTest(unittest.TestCase):
             sample_at=sample, instance=self.c, legacy_options=self.options, fixture_data=self.fixture)[2]
         return self.c.data
 
+    def test_preview_then_start_and_expire_on_unchanged_soc(self):
+        self.options['battery_fault_sensor'] = 'sensor.fault'
+        self.c.hass.states['sensor.fault'] = Mock(state='0', attributes={},
+            last_changed=self.old + timedelta(microseconds=447))
+        self.fixture['upcoming_energy_price_windows'].insert(0, dict(
+            start=(self.start - timedelta(minutes=15)).isoformat(), end=self.start.isoformat(),
+            price=.18, price_known=True))
+        preview = self.tick(-900)
+        self.assertEqual(preview.battery_strategy, OFF)
+        self.assertEqual(preview.planned_battery_mode_windows[1]['mode'], HOME)
+        self.assertEqual(preview.battery_planner_engine_reason, 'scheduled_standby')
+        self.assertFalse(preview.battery_plan_rejection_reasons)
+        self.assertFalse(preview.source_errors)
+        self.assertEqual(self.tick().battery_strategy, HOME)
+        expiry = self.tick(900)
+        self.assertEqual(expiry.battery_strategy, OFF)
+        self.assertEqual(expiry.battery_planner_engine_reason, 'battery_start_budget_spent')
+
+    def test_known_soc_identifies_missing_standby_settings(self):
+        self.options.pop('battery_home_cutoff_mode')
+        for reason in ('missing_battery_home_cutoff', 'missing_battery_dc_limits'):
+            with self.subTest(reason=reason):
+                result = self.tick()
+                self.assertEqual(result.battery_strategy, OFF)
+                self.assertEqual(result.battery_planner_engine_reason, reason)
+                self.assertIn(reason, result.battery_plan_rejection_reasons)
+            self.options.clear()
+
+    def test_home_standby_requires_usable_cutoff_or_isolation_settings(self):
+        missing = 'missing_battery_home_cutoff'
+        for cutoff, isolation, loss, reason in (
+            ('sensor.mode', None, None, missing),
+            ('select.mode', 'sensor.isolated', 10, missing),
+            (None, 'binary_sensor.isolated', None, missing),
+            (None, 'binary_sensor.isolated', True, missing),
+            (None, 'binary_sensor.isolated', 0, missing),
+            (None, 'binary_sensor.isolated', float('inf'), missing),
+            (None, 'binary_sensor.isolated', 10, 'waiting_for_battery_soc'),
+        ):
+            with self.subTest(cutoff=cutoff, isolation=isolation, loss=loss):
+                self.setUp()
+                self.options.pop('battery_home_cutoff_mode')
+                if cutoff:
+                    self.options['battery_home_cutoff_mode'] = cutoff
+                if isolation:
+                    self.options['battery_isolated_sensor'] = isolation
+                if loss is not None:
+                    self.options['battery_standby_loss_w'] = loss
+                result = self.tick()
+                self.assertEqual(result.battery_strategy, OFF)
+                self.assertEqual(result.battery_planner_engine_reason, reason)
+                if reason == missing:
+                    self.assertIn(missing, result.battery_plan_rejection_reasons)
+
     def test_available_soc_starts_same_price_peak_once(self):
         for prior, recent in ((None, False), (98, False), (98, True), (99, False), (99, True)):
             with self.subTest(prior=prior, recent=recent):
@@ -718,7 +775,7 @@ class HomeStandbyTest(unittest.TestCase):
                 self.assertEqual(result.battery_strategy, OFF)
                 result = self.tick(60, changed=self.start + timedelta(seconds=60))
                 self.assertEqual(result.battery_strategy, OFF)
-                self.assertEqual(result.battery_planner_engine_reason, 'waiting_for_battery_soc')
+                self.assertEqual(result.battery_planner_engine_reason, 'waiting_for_fault_recovery_soc')
                 self.assertEqual(self.tick(90, 97, self.start + timedelta(seconds=90)).battery_strategy, HOME)
 
     def test_interruption_and_reversal(self):

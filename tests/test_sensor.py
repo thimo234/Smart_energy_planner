@@ -364,6 +364,49 @@ class BatteryStrategyBoundaryTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.writes, ['accu_uit'])
         self.coordinator.async_request_refresh.assert_not_called()
 
+    async def test_preview_requests_replan_without_grant_or_duplicate_timer(self):
+        self.entity.hass = Mock()
+        self.data.battery_planner_engine = 'dispatch_v3'
+        start = self.now + timedelta(minutes=9)
+        end = start + timedelta(minutes=15)
+        self.data.planned_battery_mode_windows = [
+            dict(start=a.isoformat(), end=b.isoformat(), mode=mode, execute_until=a.isoformat())
+            for a, b, mode in [(self.now, start, 'accu_uit'), (start, end, 'ontladen'),
+                               (end, end + timedelta(minutes=15), 'ontladen')]]
+        await self.entity.async_added_to_hass()
+        self.track.assert_called_once()
+        self.assertEqual(self.track.call_args.args[2], start)
+        old = self.track.call_args.args[1]
+        self.entity._schedule_boundary()
+        old(start)
+        self.coordinator.async_request_refresh.assert_not_called()
+        self.fire_at(start.isoformat())
+        self.assertEqual(self.writes[-1], 'accu_uit')
+        self.coordinator.async_request_refresh.assert_called_once_with()
+        self.entity.hass.async_create_task.assert_called_once_with(
+            self.coordinator.async_request_refresh.return_value)
+        self.assertEqual(self.track.call_count, 2)
+
+    async def test_late_execution_end_crossing_preview_requests_replan_only(self):
+        self.entity.hass = Mock()
+        self.data.battery_planner_engine = 'dispatch_v3'
+        stop = self.now + timedelta(minutes=5)
+        start = self.now + timedelta(minutes=9)
+        self.data.planned_battery_mode_windows = [
+            dict(start=a.isoformat(), end=b.isoformat(), mode=mode, execute_until=expiry.isoformat())
+            for a, b, mode, expiry in [(self.now, stop, 'ontladen', stop),
+                                       (stop, start, 'accu_uit', stop),
+                                       (start, start + timedelta(minutes=15), 'ontladen', start)]]
+        await self.entity.async_added_to_hass()
+        self.assertEqual(self.entity.native_value, 'ontladen')
+        self.assertEqual(self.track.call_args.args[2], stop)
+        self.fire_at((start + timedelta(seconds=1)).isoformat())
+        self.assertEqual(self.writes, ['accu_uit'])
+        self.track.assert_called_once()
+        self.coordinator.async_request_refresh.assert_called_once_with()
+        self.entity.hass.async_create_task.assert_called_once_with(
+            self.coordinator.async_request_refresh.return_value)
+
     async def test_standby_has_no_timer_until_live_feedback(self):
         from custom_components.smart_energy_planner.battery_dispatch import dispatch, HOME, OFF
         slot = dict(start=self.now, end=self.now + timedelta(minutes=15), net_kw=-1,
