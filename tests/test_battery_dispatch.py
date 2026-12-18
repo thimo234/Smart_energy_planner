@@ -737,6 +737,151 @@ class HomeStandbyTest(unittest.TestCase):
         self.options['battery_apx_control'] = True
         return self.snapshot(elapsed)
 
+    def legacy_history(self):
+        from types import SimpleNamespace
+
+        def row(seconds, value, **attributes):
+            return SimpleNamespace(last_updated=self.start + timedelta(seconds=seconds),
+                                   state=value, attributes=attributes)
+
+        def command(seconds, mode, soc, reason='missing_data'):
+            return row(seconds, mode, source_entities={'battery_soc_sensor': 'sensor.soc'},
+                       battery_planner_engine_reason=reason, battery_soc_percent=soc)
+
+        return ([row(-48, '95'), row(0, '94'), row(2276, 'unavailable'), row(2277, '94')],
+                [command(-48, HOME, 95., 'forecast_cost'), row(63, 'unavailable'),
+                 command(68, OFF, 94.), command(2275.9, OFF, None),
+                 row(2290, 'unavailable'), command(2294, OFF, 94.)])
+
+    def legacy_tick(self, rows, seconds=2295):
+        import asyncio
+        from unittest.mock import AsyncMock
+
+        self.reload_snapshot(seconds)
+        now = self.start + timedelta(seconds=seconds)
+        report = self.start + timedelta(seconds=2277)
+        self.c._soc_observation('sensor.soc', 94, report, False, now)
+        with patch.object(self.c, '_async_legacy_history', new=AsyncMock(return_value=rows)):
+            asyncio.run(self.c._async_recover_legacy_home(now))
+        return self.tick(seconds, 94, report)
+
+    def test_restore_measured_legacy_home_once_then_timeout_and_reload(self):
+        state = self.stopped_home(69, 94, fresh=True)
+        state.pop('dispatch_guard_version', None)
+        state.pop('measured_home', None)
+        plan = self.legacy_tick(self.legacy_history())
+        self.assertEqual(plan.battery_strategy, HOME)
+        self.assertEqual(plan.battery_planner_engine_reason, 'awaiting_start_feedback')
+        self.assertEqual(plan.planned_battery_mode_schedule[1],
+                         dict(at=(self.start + timedelta(seconds=3195)).isoformat(), mode=OFF))
+        self.assertEqual(self.tick(3195, 94, self.start + timedelta(seconds=2277)).battery_strategy, OFF)
+        self.snapshot(3195)
+        self.assertEqual(self.legacy_tick(self.legacy_history(), 3600).battery_strategy, OFF)
+
+    def test_legacy_waits_once_for_recorder_after_reload(self):
+        import asyncio
+        from unittest.mock import AsyncMock
+        state = self.stopped_home(69, 94, fresh=False)
+        state.pop('dispatch_guard_version', None)
+        soc, commands = self.legacy_history()
+        recovered = commands.pop()
+        first = self.legacy_tick((soc, commands))
+        self.assertEqual(first.battery_strategy, OFF)
+        self.assertEqual(first.battery_planner_engine_reason, 'battery_start_budget_spent')
+        recovered.state = first.battery_strategy
+        recovered.attributes['battery_planner_engine_reason'] = first.battery_planner_engine_reason
+        recovered.last_updated = self.start + timedelta(seconds=2298)
+        commands.append(recovered)
+        with patch.object(self.c, '_async_legacy_history', new=AsyncMock(return_value=(soc, commands))):
+            asyncio.run(self.c._async_recover_legacy_home(self.start + timedelta(seconds=2355)))
+        self.assertEqual(self.tick(2355, 94, self.start + timedelta(seconds=2277)).battery_strategy, HOME)
+
+    def test_legacy_requires_same_soc_source_and_consistent_stop_and_standby(self):
+        for index in (0, 2, 3, -1):
+            for field, value in (
+                ('source_entities', {'battery_soc_sensor': 'sensor.other'}),
+                ('source_entities', {}),
+                ('battery_planner_engine_reason', 'awaiting_start_feedback'),
+                ('battery_soc_percent', 91.),
+            ):
+                with self.subTest(index=index, field=field, value=value):
+                    self.setUp()
+                    self.stopped_home(69, 94, fresh=False).pop('dispatch_guard_version')
+                    soc, commands = self.legacy_history()
+                    commands[index].attributes[field] = value
+                    self.assertEqual(self.legacy_tick((soc, commands)).battery_strategy, OFF)
+
+    def test_legacy_null_soc_only_during_standby_source_outage(self):
+        for index in (2, -1):
+            with self.subTest(index=index):
+                self.setUp()
+                self.stopped_home(69, 94, fresh=False).pop('dispatch_guard_version')
+                soc, commands = self.legacy_history()
+                commands[index].attributes['battery_soc_percent'] = None
+                self.assertEqual(self.legacy_tick((soc, commands)).battery_strategy, OFF)
+
+    def test_legacy_recorder_includes_initial_home_and_attribute_only_off_updates(self):
+        import asyncio
+        import homeassistant.helpers as helpers
+        from unittest.mock import AsyncMock
+
+        self.stopped_home(69, 94, fresh=False).pop('dispatch_guard_version')
+        self.reload_snapshot(2295)
+        now = self.start + timedelta(seconds=2295)
+        report = self.start + timedelta(seconds=2277)
+        self.c._soc_observation('sensor.soc', 94, report, False, now)
+        soc, commands = self.legacy_history()
+        start = self.start - timedelta(seconds=120)
+        commands[0].last_updated = start
+        commands[3].last_changed = commands[2].last_updated
+        commands[3].attributes['battery_planner_engine_reason'] = 'awaiting_start_feedback'
+        registry, history, recorder = Mock(), Mock(), Mock()
+        registry.async_get_entity_id.return_value = 'sensor.renamed_strategy'
+        history.get_significant_states.return_value = {'sensor.soc': soc, 'sensor.renamed_strategy': commands}
+        recorder.async_add_executor_job = AsyncMock(side_effect=lambda load: load())
+        env = self.c._async_legacy_history.__globals__
+        with patch.object(helpers, 'entity_registry', create=True) as er, patch.dict(
+                env, history=history, get_recorder_instance=Mock(return_value=recorder)):
+            er.async_get.return_value = registry
+            asyncio.run(self.c._async_recover_legacy_home(now))
+        registry.async_get_entity_id.assert_called_once_with(
+            'sensor', env['DOMAIN'], f'{self.c.planner_entry.entry_id}_battery_strategy')
+        history.get_significant_states.assert_called_once_with(
+            self.c.hass, start, now, ['sensor.soc', 'sensor.renamed_strategy'],
+            include_start_time_state=True, significant_changes_only=False, no_attributes=False)
+        self.assertEqual(self.tick(2295, 94, report).battery_strategy, OFF)
+
+    def test_legacy_history_rejects_ambiguous_or_spent_attempts(self):
+        for case in ('cold', 'restored', 'unknown', 'missing', 'changed', 'no_stop',
+                     'retry', 'gap', 'current', 'missing_budget', 'null_budget'):
+            with self.subTest(case=case):
+                self.setUp()
+                state = self.stopped_home(69, 94, fresh=False)
+                if case != 'current':
+                    state.pop('dispatch_guard_version', None)
+                soc, commands = self.legacy_history()
+                if case == 'cold':
+                    commands[0].attributes['battery_planner_engine_reason'] = 'awaiting_start_feedback'
+                elif case == 'restored':
+                    soc[1].attributes['restored'] = True
+                elif case == 'unknown':
+                    soc[1].state = 'unknown'
+                elif case == 'missing':
+                    soc.pop(0)
+                elif case == 'changed':
+                    soc[-1].state = '93'
+                elif case == 'no_stop':
+                    del commands[2:]
+                elif case == 'retry':
+                    commands[-1].state = HOME
+                elif case == 'gap':
+                    commands[2].last_updated += timedelta(seconds=40)
+                elif case == 'missing_budget':
+                    state.pop('grid_wake_used', None)
+                elif case == 'null_budget':
+                    state['grid_wake_used'] = None
+                self.assertEqual(self.legacy_tick((soc, commands)).battery_strategy, OFF)
+
     def test_short_measured_discharge_leaves_one_bounded_home_start(self):
         self.stopped_home()
         self.reload_snapshot(2295)

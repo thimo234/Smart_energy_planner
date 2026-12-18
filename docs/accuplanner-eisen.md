@@ -1,5 +1,11 @@
 # Eisen aan de accuplanner
 
+## E16-B6-R13 – Herstel van oude startregistraties (18 december 2026)
+
+Bij een oude registratie zonder versie kan een gemeten ontlading hetzelfde lijken als een verbruikte startpoging. Alleen als de historie van de eigen strategie en de accustand de daling tijdens normale thuisontlading en de daaropvolgende stop bevestigt, mag de bestaande startbeveiliging die ontlading als gemeten behandelen. De oorspronkelijke meettijd en de verstreken ontlaadtijd blijven gelden. Een korte onderbreking bij herladen mag één extra controle van de historie geven, geen extra start.
+
+Bij ontbrekend of tegenstrijdig bewijs blijft de blokkade gelden. Na vrijgave geldt maximaal 15 minuten zonder nieuwe feedback. Een herstart of herhaalde gelijke accustand levert geen nieuwe poging op. Reserve, prijsmarge, stopmarges en omvormerinstellingen wijzigen niet.
+
 ## E16-B6-R12 — hervatten na een korte gemeten ontlading (18 december 2026)
 
 Behoud het prijsplan van R11. Een normale APX-ontlading op een gemeten

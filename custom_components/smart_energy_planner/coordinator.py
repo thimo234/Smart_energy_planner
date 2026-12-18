@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from bisect import bisect_right
+from collections.abc import Mapping
 from datetime import date, datetime, timedelta
 from copy import copy
 from dataclasses import replace
@@ -277,6 +278,136 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                 and isinstance(stop[1], str) and stop[1]):
             self._wake_stopping = tuple(stop)
 
+        if ('dispatch_guard_version' not in state and measured is None
+                and intervals in ([], ()) and stop is None
+                and getattr(self, '_soc_baseline', None)
+                and self._grid_wake_used == list(self._soc_baseline[:2])
+                and getattr(self, '_last_direction', (OFF,))[0] == HOME):
+            self._legacy_home = self._soc_baseline[:3]
+
+    async def _async_legacy_history(self, entity, observed, now):
+        """Use the registered strategy sensor, including renamed entities."""
+        from homeassistant.helpers import entity_registry as er
+
+        strategy = er.async_get(self.hass).async_get_entity_id(
+            'sensor', DOMAIN, f'{self.planner_entry.entry_id}_battery_strategy')
+        if not strategy or strategy == entity:
+            return (), ()
+        start = datetime.fromtimestamp(observed - 120, now.tzinfo)
+
+        def load():
+            rows = history.get_significant_states(
+                self.hass, start, now, [entity, strategy], include_start_time_state=True,
+                significant_changes_only=False, no_attributes=False)
+            return rows.get(entity, ()), rows.get(strategy, ())
+
+        return await get_recorder_instance(self.hass).async_add_executor_job(load)
+
+    @staticmethod
+    def _legacy_home_stop(soc_rows, commands, entity, observed, soc, now, deferred=None):
+        """Require a real fall under normal HOME, followed only by standby."""
+        before = None
+        matched = False
+        previous = None
+        for row in soc_rows:
+            at = row.last_updated.timestamp()
+            if (previous is not None and at <= previous) or at > now or row.attributes.get('restored'):
+                return None
+            previous = at
+            if row.state == 'unavailable' and matched:
+                continue
+            value = float(row.state)
+            if at < observed - .001:
+                before = value
+            elif value != soc or (not matched and abs(at - observed) > .001):
+                return None
+            else:
+                matched = True
+        if not matched or before is None or not soc < before <= 100 or soc_rows[-1].state == 'unavailable':
+            return None
+
+        active = False
+        stopped = gap = previous = None
+        for row in commands:
+            at = row.last_updated.timestamp()
+            if (previous is not None and at <= previous) or at > now or row.attributes.get('restored'):
+                return None
+            previous = at
+            sources = row.attributes.get('source_entities')
+            same_source = isinstance(sources, Mapping) and sources.get('battery_soc_sensor') == entity
+            reason = row.attributes.get('battery_planner_engine_reason')
+            reported = row.attributes.get('battery_soc_percent')
+            if at < observed:
+                active = row.state == HOME and same_source and reason == 'forecast_cost' and reported == before
+            elif not active:
+                return None
+            elif row.state == 'unavailable' and gap is None:
+                gap = at
+            elif not same_source:
+                return None
+            elif row.state == OFF:
+                # Execution expiry can publish OFF with the preceding probe's attributes.
+                # Our first refresh kept the veto while Recorder was catching up.
+                own_off = (deferred is not None and stopped is not None and gap == deferred[1]
+                           and 0 <= at - deferred[0] <= 5 and reason == 'battery_start_budget_spent')
+                if ((not own_off and reason not in ('missing_data', 'forecast_cost', 'scheduled_standby'))
+                        or 'battery_soc_percent' not in row.attributes or (gap is not None and at - gap > 30)):
+                    return None
+                if reported is None and stopped is not None and reason == 'missing_data':
+                    index = bisect_right(soc_rows, at, key=lambda source: source.last_updated.timestamp())
+                    # Recorder may publish standby just before the SOC outage.
+                    outage = index and soc_rows[index - 1].state == 'unavailable'
+                    if not outage and not (index < len(soc_rows) and soc_rows[index].state == 'unavailable'
+                                           and soc_rows[index].last_updated.timestamp() - at <= 1):
+                        return None
+                elif reported != soc:
+                    return None
+                gap = None
+                if stopped is None:
+                    stopped = at
+            elif (stopped is not None or gap is not None or row.state != HOME
+                  or reason != 'forecast_cost' or reported != soc):
+                return None
+        return stopped if gap is None else None
+
+    async def _async_recover_legacy_home(self, now):
+        """Recover provenance once, never a new sample or a second probe."""
+        key = getattr(self, '_legacy_home', None)
+        seen = getattr(self, '_soc_seen', None)
+        if not key or not seen:
+            return
+        self._legacy_home = None
+        entity, soc, observed = key
+        last, stopped = self._last_direction
+        t = now.timestamp()
+        if (key != self._soc_baseline[:3] or seen[3] is not None
+                or not self._config.get('battery_apx_control') or self._config.get('battery_isolated_sensor')
+                or last != HOME or not observed < stopped <= t or t - observed > 86400):
+            return
+        try:
+            rows = await self._async_legacy_history(entity, observed, now)
+            # Recorder may still end at the temporary unload of our own sensor.
+            # Retry only the read on the next refresh; keep the veto meanwhile.
+            if (rows[1] and rows[1][-1].state == 'unavailable'
+                    and 0 <= t - rows[1][-1].last_updated.timestamp() <= 30
+                    and not getattr(self, '_legacy_deferred', False)
+                    and self._soc_seen == seen and self._last_direction == (last, stopped)
+                    and not self._released_intervals):
+                self._legacy_deferred = (t, rows[1][-1].last_updated.timestamp())
+                self._legacy_home = key
+                return
+            off = self._legacy_home_stop(*rows, entity, observed, soc, t, getattr(self, '_legacy_deferred', None))
+        except Exception:
+            _LOGGER.debug('Legacy HOME history unavailable; keeping start veto', exc_info=True)
+            return
+        # A later stored stop may belong to a different attempt. Allow only
+        # publication skew and never shorten the exposure for the budget.
+        if (off is not None and off > observed and stopped <= off + 5
+                and self._soc_seen == seen and self._last_direction == (last, stopped)
+                and self._grid_wake_used == [entity, soc] and not self._released_intervals):
+            self._last_direction = HOME, max(stopped, off)
+            self._measured_home = key
+
     def _restore_recent_battery_cycle_state(self) -> None:
         runtime_state = self.hass.data.get(RUNTIME_STATE, {}).get(self.planner_entry.entry_id, {})
         self._battery_grid_charge_price = _coerce_float(runtime_state.get("battery_grid_charge_price"))
@@ -422,6 +553,7 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
             'last_direction': getattr(self, '_last_direction', None),
             'released_intervals': getattr(self, '_released_intervals', ()),
             'wake_stopping': stop,
+            'dispatch_guard_version': 2,
             'grid_wake_used': getattr(self, '_grid_wake_used', None),
             'measured_home': getattr(self, '_measured_home', None),
             'soc_baseline': getattr(self, '_soc_baseline', None),
@@ -1070,6 +1202,8 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                 getattr(battery_soc_state, 'last_changed', None),
                 bool(battery_soc_state and battery_soc_state.attributes.get('restored')), now,
             )
+            if planner_kind == PLANNER_KIND_BATTERY:
+                await self._async_recover_legacy_home(now)
             solar_windows = extract_solar_windows(solar_state.attributes if solar_state else {})
             solar_windows.extend(
                 extract_solar_windows(solar_tomorrow_state.attributes if solar_tomorrow_state else {})
