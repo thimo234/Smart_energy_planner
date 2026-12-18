@@ -1,5 +1,26 @@
 # Eisen aan de accuplanner
 
+## E16-B6-R12 — hervatten na een korte gemeten ontlading (18 december 2026)
+
+Behoud het prijsplan van R11. Een normale APX-ontlading op een gemeten
+procentwijziging is geen onbevestigde proefstart. Na een geregistreerde stop
+en minstens 300 s wachttijd mag de planner voor dezelfde stand nog één
+begrensde HOME-proef starten, ook na herladen. Dat vereist een herkenbare
+normale vrijgave, dezelfde sensor, stand en oorspronkelijke meettijd, zonder
+open opdracht bij herstel. Leid dit niet af uit alleen een oude richting,
+0 W of een nieuwe tijdstempel. Onduidelijke oude vrijgaven blijven geblokkeerd.
+
+Reken bij de bestaande startmarges ook de hele tijd van de meting tot de
+laatste stop als verbruik op maximaal vermogen, inclusief tussenpauzes.
+Behoud de ouderdomsgrens van 24 uur en beide nalopen. Geef bij twijfel geen
+proef vrij. Een onderbroken of verlopen proef mag zonder gewijzigde stand
+niet opnieuw starten. Dit verandert geen netlaadregel, reserve of ESP-script.
+
+Toets 95→94%, 69 s ontladen, uit, herladen en 94% met een nieuw tijdstempel.
+Vergelijk de opdracht met het prijsplan. Toets ook een eerder afgebroken
+proef, een te korte pauze, onvoldoende resterende energie, ontbrekende oude
+gegevens, herladen tijdens de proef en uitblijvende meetwijziging na 900 s.
+
 ## E16-B6-R11 — bestaande voorraad en minimumwinst (18 december 2026)
 
 Gebruik de voorraad boven de ingestelde reserve voor dure eigen vraag, ook
@@ -76,7 +97,7 @@ deze aanname, de vermogensgrenzen, zelfstandige stop en werkelijke naloop.
 
 Een gelijkblijvend percentage vernieuwt geen budget. Stop zonder terugmelding
 van een gewijzigde SOC uiterlijk op de oorspronkelijke eindtijd. Een reeds
-vrijgegeven opdracht mag bij veroudering, onderbreking of herladen van de
+vrijgegeven proefstart mag bij veroudering, onderbreking of herladen van de
 integratie geen tweede start op dezelfde stand opleveren. Herstelde HA-waarden
 en de omkeerpauze blijven blokkerend. Vergelijk bij dezelfde
 prijspiek koude start, 98→98 en 99→98, en controleer de feitelijke opdracht en

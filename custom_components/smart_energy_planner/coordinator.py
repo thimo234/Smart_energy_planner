@@ -261,6 +261,17 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                 if isinstance(row, (tuple, list)) and len(row) == 3 and row[2] in modes
                 and timestamp(row[0]) and timestamp(row[1]) and row[0] < row[1]
             ]
+        # Old snapshots cannot distinguish a measured discharge from an
+        # interrupted wake. Never infer eligibility from the direction alone.
+        measured = state.get('measured_home')
+        if measured is not None:
+            if (isinstance(measured, (list, tuple)) and getattr(self, '_soc_baseline', None)
+                    and tuple(measured) == self._soc_baseline[:3]
+                    and self._grid_wake_used == list(measured[:2])):
+                if state.get('released_intervals') in ([], ()) and not state.get('wake_stopping'):
+                    self._measured_home = tuple(measured)
+            else:
+                self._grid_wake_used = _SPENT_UNKNOWN
         stop = state.get('wake_stopping')
         if (isinstance(stop, (tuple, list)) and len(stop) == 2 and timestamp(stop[0])
                 and isinstance(stop[1], str) and stop[1]):
@@ -412,6 +423,7 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
             'released_intervals': getattr(self, '_released_intervals', ()),
             'wake_stopping': stop,
             'grid_wake_used': getattr(self, '_grid_wake_used', None),
+            'measured_home': getattr(self, '_measured_home', None),
             'soc_baseline': getattr(self, '_soc_baseline', None),
             "charge_session_started": bool(getattr(self, "_charge_session_started", False)),
             "charge_source": getattr(self, "_battery_charge_source", None),
@@ -653,12 +665,23 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                 return reason
             deadline = min(deadline, end)
         else:
-            if (continuing != OFF
-                    or getattr(self, '_grid_wake_used', None) in (_SPENT_UNKNOWN, [seen[0], soc])
-                    or end - t < 360):
+            used = getattr(self, '_grid_wake_used', None)
+            if continuing != OFF or used == _SPENT_UNKNOWN or end - t < 360:
                 return reason
-            if home and not self._home_wake_budget(t, seen[2].timestamp(), soc, step, floor,
-                                                   max(limits[1], discharge / ETA), duration):
+            observed = seen[2].timestamp()
+            prior_seconds = 0.
+            if used == [seen[0], soc]:
+                last, stopped = self._last_direction
+                if (not home or last != HOME or stopped <= observed
+                        or getattr(self, '_measured_home', None) != (seen[0], soc, observed)):
+                    return reason
+                if t < stopped + STOP_GUARD:
+                    return self._hold_for_stop(windows)
+                # Count even gaps before the last OFF at maximum draw. The
+                # budget includes both that stop's run-on and the new one.
+                prior_seconds = stopped - observed
+            if home and not self._home_wake_budget(t, observed, soc, step, floor,
+                                                   max(limits[1], discharge / ETA), duration + prior_seconds):
                 return 'battery_home_energy_uncertain'
             deadline = min(end, t + duration)
         self._protected_permit = (profile, deadline)
@@ -712,9 +735,17 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
         # the release. A veto above publishes OFF, not a physical attempt.
         seen = getattr(self, '_soc_seen', None)
         if intervals and seen and seen[1] == soc:
-            # Even a regular command must not become a new cold start as
-            # its measurement ages or the integration reloads. Keep the
-            # original persisted key for compatibility with grid-only wakes.
+            # A measured HOME release spends energy, not the protected wake.
+            # A wake (even one interrupted immediately) or any other release
+            # consumes that distinction until a genuine numeric transition.
+            key = (seen[0], soc, seen[2].timestamp())
+            measured = (sample and sample == seen[3] == seen[2] and result == 'forecast_cost'
+                        and capacity == 10 and limits and max(limits[1], discharge / ETA) == 6
+                        and not self._config.get('battery_isolated_sensor')
+                        and all(mode == HOME for _, _, mode in intervals)
+                        and (getattr(self, '_grid_wake_used', None) is None
+                             or getattr(self, '_measured_home', None) == key))
+            self._measured_home = key if measured else None
             self._grid_wake_used = [seen[0], soc]
         if intervals and sample and seen and seen[3] == sample and seen[1] == soc:
             self._used_wake_sample = (seen[0], sample.timestamp())
@@ -857,6 +888,8 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
             if baseline and baseline[:2] == (entity, percent):
                 changed = datetime.fromtimestamp(baseline[2], changed.tzinfo)
         self._soc_baseline = (entity, percent, changed.timestamp(), stamp)
+        if getattr(self, '_measured_home', None) != self._soc_baseline[:3]:
+            self._measured_home = None
         self._soc_seen = (entity, percent, changed, sample)
         return sample
 
