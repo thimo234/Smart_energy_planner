@@ -1,7 +1,7 @@
 """End-to-end acceptance of the single battery control path."""
 from datetime import datetime, timedelta, timezone
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from test_battery_energy_accounting import coordinator, replay_full_plan
 
@@ -535,13 +535,48 @@ class GridWakeTest(unittest.TestCase):
         self.options: dict[str, object] = dict(ApxCapacityTest.limits, battery_grid_cutoff_mode='select.mode')
         self.c._soc_observation('sensor.soc', 21, self.old-timedelta(minutes=1), False, self.start)
 
-    def tick(self, elapsed, soc=20, changed=None, restored=False):
+    def tick(self, elapsed, soc=20, changed=None, restored=False, reserve=20):
         now = self.start + timedelta(seconds=elapsed)
         sample = self.c._soc_observation('sensor.soc', soc, changed or self.old, restored, now)
         self.c.data = replay_full_plan(timestamp=now.isoformat(), soc=soc, profit=.02,
-            reserve=20, max_charge=2.5, soc_step=1, tax_deduction=.12, isolated_cycles=True,
+            reserve=reserve, max_charge=2.5, soc_step=1, tax_deduction=.12, isolated_cycles=True,
             live_battery_replan=True, sample_at=sample, legacy_options=self.options, instance=self.c)[2]
         return self.c.data
+
+    def test_winter_grid_start_keeps_reserve_and_one_attempt_across_restart(self):
+        self.c._soc_seen = None
+        result = self.tick(0, soc=60, reserve=60)
+        self.assertEqual(result.battery_strategy, GRID)
+        self.assertEqual(result.battery_planner_engine_reason, 'awaiting_start_feedback')
+        self.assertTrue(result.battery_no_charge_reserve_active)
+        self.assertEqual(result.battery_no_charge_min_soc_percent, 60)
+        predicted_home = [w for w in result.planned_battery_mode_windows if w['mode'] == HOME]
+        self.assertTrue(predicted_home)
+        for window in predicted_home:
+            self.assertEqual(window['execute_until'], window['start'])
+        assert self.c._soc_seen is not None
+        self.assertIsNone(self.c._soc_seen[3])
+        deadline = datetime.fromisoformat(result.planned_battery_mode_windows[0]['execute_until'])
+        self.assertEqual(deadline, self.start + timedelta(seconds=600))
+        self.assertEqual(self.tick(600, soc=60, reserve=60).battery_strategy, OFF)
+        self.c._store_battery_cycle_state_snapshot(deadline)
+        old, self.c = self.c, coordinator()
+        self.c.hass, self.c.config_entry = old.hass, old.config_entry
+        clock = self.c._build_plan_for_horizon.__globals__['dt_util']
+        with patch.object(clock, 'now', return_value=self.start + timedelta(seconds=1500)):
+            self.c._restore_recent_battery_cycle_state()
+        self.assertEqual(self.tick(1500, soc=60, reserve=60).battery_strategy, OFF)
+
+    def test_winter_start_requires_confirmed_profile_and_stops_on_policy_change(self):
+        for change in ({'battery_min_soc_percent': 40}, {'battery_dc_charge_limit_kw': None},
+                       {'battery_grid_cutoff_mode': None}, {'battery_fault_sensor': 'sensor.missing'}):
+            with self.subTest(change=change):
+                self.setUp()
+                self.options.update(change)
+                self.assertEqual(self.tick(0, soc=60, reserve=60).battery_strategy, OFF)
+        self.setUp()
+        self.assertEqual(self.tick(0, soc=60, reserve=60).battery_strategy, GRID)
+        self.assertEqual(self.tick(60, soc=60, reserve=20).battery_strategy, OFF)
 
     def test_cold_start_uses_available_soc_only_after_fault_clear(self):
         for delta, expected in ((-60, GRID), (0, OFF), (60, OFF)):
@@ -645,7 +680,9 @@ class GridWakeTest(unittest.TestCase):
         self.c._store_battery_cycle_state_snapshot(self.start)
         old, self.c = self.c, coordinator()
         self.c.hass, self.c.config_entry = old.hass, old.config_entry
-        self.c._restore_recent_battery_cycle_state()
+        clock = self.c._build_plan_for_horizon.__globals__['dt_util']
+        with patch.object(clock, 'now', return_value=self.start + timedelta(seconds=1500)):
+            self.c._restore_recent_battery_cycle_state()
         self.assertEqual(self.tick(1500).battery_strategy, OFF)
 
 

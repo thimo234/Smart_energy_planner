@@ -1,5 +1,30 @@
 # Eisen aan de accuplanner
 
+## E16-B6-R1 — reserve, gebruikersbesluit 18 december 2026 (gewenste werking)
+
+Behoud de ingestelde 60% bij weinig winterzon. Gebruik de ruimte daarboven
+voor prijspieken en plan het bijladen op het goedkoopste geschikte moment.
+Bij vrijwel zelfvoorzienend zomergebruik mag de accu voor het huishouden tot
+20% ontladen. Dit is toestemming, geen opdracht om de accu leeg te maken.
+Toets vanaf vol respectievelijk 4 en 8 kWh vóór verliezen; bij 98% in de
+winter 3,8 kWh. Geen ontlading op of onder de toepasselijke grens.
+
+## E16-B6-R3 — prijs en noodreserve (beleidskeuze nog open)
+
+De besparing op de extra kWh onder 60% is leidend, niet de kalender. Vergelijk
+bij gelijke eindvoorraad de vermeden inkoop met de kosten van opnieuw laden
+(netprijs of gemiste teruglevering bij echt overschot), inclusief verlies,
+marge voor slijtage en startkosten. Het opgegeven verschil van 11 ct/kWh is
+bruto: pas het niet nogmaals toe als het al in de tarieven zit. Laat bij kleine
+verschillen de noodbuffer staan. Drempel en vrijgave bij uitsluitend netladen
+zijn niet afgesproken; geen automatische verlaging van de ingestelde reserve.
+
+De ingestelde 60% verhindert op zichzelf geen beveiligde start voor netladen
+bij de 10 kWh APX met fysieke grens 20%. Alle overige startvoorwaarden blijven
+vereist. Dit is geen vrijgave voor ontladen op een oude accustand. De volledige
+kaart vermeldt de blokkade. Verifieer start vanuit stilstand afzonderlijk;
+de reserve verlagen is geen oplossing voor ontbrekende starttoestemming.
+
 ## E16-B6 — actuele opdracht voor main (Git, geen live-installatie)
 
 De bestaande integratie gebruikt één planner. Vervang de tests voor het oude
@@ -55,9 +80,9 @@ Een gelijkblijvende nul is geen bewijs van communicatie of fysieke afschakeling.
 Zonder geconfigureerde sensor ontbreekt deze extra blokkade. Geen ESP-wijziging.
 
 Accu: 10 kWh nominaal, 20% ondergrens (2 kWh), 8 kWh bruikbaar vóór
-omzettingsverliezen. Geen tweede aftrek van 20%. Testprofiel: minimum en
-extra ontlaadgrens beide 20%. De eerder opgeslagen 60% beperkt bij vol tot
-4 kWh; niet stilzwijgend overschrijven. ESP-script blijft ongewijzigd.
+omzettingsverliezen. Geen tweede aftrek van 20%. Testprofielen volgens
+E16-B6-R1: fysiek minimum altijd 20%; planningsgrens 60% bij weinig winterzon
+of 20% bij vrijwel zelfvoorzienend zomergebruik. ESP-script blijft ongewijzigd.
 
 Max discharge is een vermogensinstelling van 0–100% van 6 kW (50% = 3 kW),
 geen ontlaaddiepte of stop-SOC. De grens van 20% resterende lading staat hier

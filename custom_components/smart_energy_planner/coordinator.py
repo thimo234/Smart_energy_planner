@@ -611,7 +611,9 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
         t = now.timestamp()
         if (not entity or not entity.startswith('select.') or not limits or not windows
                 or windows[0]['mode'] != GRID or reason != 'waiting_for_battery_soc'
-                or capacity != 10 or floor != 2 or not seen or seen[1] != soc
+                # A higher planning reserve limits discharge, not protected charging.
+                or capacity != 10 or floor not in (2, 6) or not seen or seen[1] != soc
+                or self._config.get(CONF_BATTERY_MIN_SOC_PERCENT, DEFAULT_BATTERY_MIN_SOC_PERCENT) != 20
                 or not 20 <= soc < 100 or (sample and t - sample.timestamp() < 1800)):
             return reason
         state = self.hass.states.get(entity)
@@ -632,7 +634,7 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                 break
         if end <= t:
             return reason
-        profile = (entity, seen[0], soc, limits)
+        profile = (entity, seen[0], soc, limits, floor)
         if permit:
             prior, deadline, acknowledged = permit
             if (prior != profile or continuing != GRID or t >= deadline

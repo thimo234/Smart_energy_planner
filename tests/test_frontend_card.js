@@ -246,6 +246,45 @@ assert.doesNotMatch(cleanCard.innerHTML, /Planner v2|Verbruiksvoorspelling niet 
 assert.match(cleanCard.innerHTML, /class="title"/);
 assert.match(cleanCard.innerHTML, /class="legend"/);
 assert.match(cleanCard.innerHTML, /data-selected-time/);
+for (const [reason, expected] of [
+  ['waiting_for_battery_soc', /actuele accustand/],
+  ['missing_battery_dc_limits', /vermogensgrenzen/],
+  ['battery_fault_or_unknown', /storingsstatus/],
+  ['waiting_for_battery_stop', /stilstand/],
+  ['forecast_cost', null], ['<script>bad()</script>', null], ['constructor', null],
+]) {
+  cleanCard.hass = {states:{'sensor.planner':{state:'accu_uit', attributes:{
+    battery_planner_engine:'dispatch_v3', battery_planner_engine_reason:reason,
+  }}}};
+  if (expected) assert.match(cleanCard.innerHTML, expected);
+  else assert.doesNotMatch(cleanCard.innerHTML, /class="dispatch-notice"|bad\(\)/);
+}
+
+// Live fault revocation replaces all engine attributes with a stopped schedule.
+const revokedAttributes = {
+  status:'battery_fault_or_unknown', planned_battery_mode_windows:[],
+  planned_battery_mode_schedule:[{at:iso(horizonStart),mode:'accu_uit'}],
+};
+cleanCard.hass = {states:{'sensor.planner':{state:'accu_uit', attributes:revokedAttributes}}};
+assert.match(cleanCard.innerHTML, /class="dispatch-notice" role="status">Accu geblokkeerd: de storingsstatus/);
+cleanCard.hass = {states:{'sensor.planner':{state:'accu_uit', attributes:{...revokedAttributes,battery_planner_engine:'v2'}}}};
+assert.doesNotMatch(cleanCard.innerHTML, /class="dispatch-notice"/);
+
+// At execute_until the sensor switches off without refreshing the plan attributes.
+const gridStart = {
+  start:'2026-09-17T13:00:00+02:00', end:'2026-09-17T13:15:00+02:00',
+  execute_until:'2026-09-17T13:10:00+02:00', mode:'laden_van_net', price:0.156,
+};
+const feedbackAttributes = {
+  status:'ready', battery_planner_engine:'dispatch_v3', battery_planner_engine_reason:'awaiting_start_feedback',
+  planned_battery_mode_windows:[gridStart],
+  planned_battery_mode_schedule:[{at:gridStart.start,mode:gridStart.mode},{at:gridStart.execute_until,mode:'accu_uit'}],
+};
+cleanCard.hass = {states:{'sensor.planner':{state:gridStart.mode, attributes:feedbackAttributes}}};
+assert.match(cleanCard.innerHTML, /Start vrijgegeven\. De planner wacht op een nieuwe accustand/);
+cleanCard.hass = {states:{'sensor.planner':{state:'accu_uit', attributes:feedbackAttributes}}};
+assert.match(cleanCard.innerHTML, /De planner wacht op een nieuwe accustand/);
+assert.doesNotMatch(cleanCard.innerHTML, /Start vrijgegeven/);
 
 assert.deepEqual([...chart.matchAll(/class="price-bar [^"]*"/g)].map(([match]) => match.match(/price-window-(\w+)/)?.[1]), ['emphasized','muted']);
 assert.deepEqual([...chart.matchAll(/class="price-bar [^"]*"\s+style="fill:(#[0-9a-f]+)"/g)].map(m => m[1]), ['#00a84f','#db7481']);

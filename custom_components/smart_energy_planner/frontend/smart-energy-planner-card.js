@@ -125,6 +125,7 @@ class SmartEnergyPlannerCard extends HTMLElement {
         <div class="card">
           ${this.config.show_title === false ? "" : this.renderHeader()}
           ${this.renderSummary(priceWindows, demandPoints, solarPoints, now)}
+          ${this.dispatchNotice(plannerState)}
           ${this.renderChart(priceWindows, demandPoints, solarPoints, modeBands, plannerState, horizonStart, horizonEnd, now, chartWidth)}
           ${this.renderModeTimeline(modeBands, plannerState, priceWindows, demandPoints, solarPoints, horizonStart, horizonEnd, now, chartWidth)}
           ${this.config.show_legend ? this.renderLegend() : ""}
@@ -132,6 +133,28 @@ class SmartEnergyPlannerCard extends HTMLElement {
       </ha-card>
       ${this.renderStyles()}
     `);
+  }
+
+  dispatchNotice(plannerState) {
+    const {battery_planner_engine: engine, battery_planner_engine_reason: engineReason, status} = plannerState.attributes || {};
+    const liveFault = engine == null && status === 'battery_fault_or_unknown';
+    if (engine !== 'dispatch_v3' && !liveFault) return '';
+    const reason = liveFault ? status : engineReason;
+    if (typeof reason !== 'string') return '';
+    const messages = {
+      waiting_for_battery_soc: 'Accu wacht op een actuele accustand. De voorspelling is nog geen opdracht.',
+      missing_battery_dc_limits: 'Accu geblokkeerd: de vermogensgrenzen aan de accuzijde ontbreken.',
+      battery_fault_or_unknown: 'Accu geblokkeerd: de storingsstatus is onbekend of meldt een fout.',
+      waiting_for_battery_stop: 'Accu wacht op veilige stilstand voor de volgende opdracht.',
+      invalid_battery_inputs: 'Accu geblokkeerd: controleer de accugegevens.',
+      missing_price_or_demand: 'Accu wacht op prijzen of de verbruiksverwachting.',
+      missing_data: 'Accu wacht op ontbrekende gegevens.',
+      awaiting_start_feedback: ['laden_van_net', 'laden_met_zonne_energie', 'ontladen', 'ontladen_naar_net'].includes(plannerState.state)
+        ? 'Start vrijgegeven. De planner wacht op een nieuwe accustand.'
+        : 'De planner wacht op een nieuwe accustand.',
+    };
+    return Object.hasOwn(messages, reason)
+      ? `<div class="dispatch-notice" role="status">${messages[reason]}</div>` : '';
   }
 
   plannerEngineNotice(plannerState) {
@@ -1343,6 +1366,7 @@ class SmartEnergyPlannerCard extends HTMLElement {
           font-weight: 600;
           line-height: 1.25;
         }
+        .dispatch-notice { margin: 6px 0; font-size: 13px; overflow-wrap: anywhere; }
         .summary {
           display: grid;
           gap: 4px;
