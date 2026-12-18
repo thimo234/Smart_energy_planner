@@ -492,33 +492,7 @@ class BatteryStrategySensor(BatteryPlannerSensor):
         if isinstance(source, str) and source:
             from homeassistant.helpers.event import async_track_state_change_event
             self.async_on_remove(async_track_state_change_event(self.hass, [source], self._soc_changed))
-        fault = _configured_source_entity(self.coordinator, 'battery_fault_sensor')
-        if isinstance(fault, str) and fault:
-            from homeassistant.helpers.event import async_track_state_change_event
-            self.async_on_remove(async_track_state_change_event(self.hass, [fault], self._fault_changed))
         self._schedule_boundary()
-
-    @callback
-    def _fault_changed(self, event) -> None:
-        notify = self.available and self._revoked_plan is not self.coordinator.data
-        if self._fault_veto(event.data.get('new_state')) and notify:
-            self._cancel_boundary()
-            self.async_write_ha_state()
-
-    def _fault_veto(self, state) -> bool:
-        now = dt_util.now().astimezone(timezone.utc)
-        changed = getattr(state, 'last_changed', None)
-        try:
-            if (state and not state.attributes.get('restored') and float(state.state) == 0
-                    and isinstance(changed, datetime) and changed.tzinfo and changed <= now):
-                return False
-        except (ValueError, TypeError):
-            pass
-        self.coordinator.record_battery_fault(now, persist=True)
-        self._stop_status = 'battery_fault_or_unknown'
-        self._revoked_plan = self.coordinator.data
-        self._stopped_at = now.isoformat()
-        return True
 
     @callback
     def _soc_changed(self, event) -> None:
@@ -555,10 +529,6 @@ class BatteryStrategySensor(BatteryPlannerSensor):
             return False
         if self._revoked_plan is self.coordinator.data:
             return True
-        fault = _configured_source_entity(self.coordinator, 'battery_fault_sensor')
-        if isinstance(fault, str) and fault and getattr(self, 'hass', None):
-            if self._fault_veto(self.hass.states.get(fault)):
-                return True
         source = _configured_source_entity(self.coordinator, 'battery_soc_sensor')
         if isinstance(source, str) and source and getattr(self, 'hass', None):
             return self._stop_at_limit(self.hass.states.get(source))

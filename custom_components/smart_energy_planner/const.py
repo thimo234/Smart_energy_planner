@@ -27,9 +27,12 @@ CONF_SOLCAST_TOMORROW_SENSOR = "solcast_tomorrow_sensor"
 CONF_TOTAL_ENERGY_SENSOR = "total_energy_sensor"
 CONF_WEATHER_ENTITY = "weather_entity"
 CONF_SOLAR_ENERGY_SENSOR = "solar_energy_sensor"
+LEGACY_DC_KEYS = ('battery_dc_charge_limit_kw', 'battery_dc_discharge_limit_kw')
 RETIRED_CONFIG_KEYS = frozenset({
     "outdoor_temperature_sensor", "battery_enabled", "battery_charge_safety_margin",
     "battery_demand_safety_margin", "battery_solar_transition_buffer_minutes",
+    'battery_running_status_sensor', 'battery_home_cutoff_mode', 'battery_grid_cutoff_mode',
+    'battery_fault_sensor',
 })
 CONF_PRICE_RESOLUTION = "price_resolution"
 CONF_PRICE_WINDOW_TYPE = "price_window_type"
@@ -43,10 +46,7 @@ CONF_PRICE_PEAK_MIN_PROMINENCE_PERCENT = "price_peak_min_prominence_percent"
 DEFAULT_PRICE_PEAK_MIN_PROMINENCE_PERCENT = 10.0
 CONF_BATTERY_ENABLED = "battery_enabled"
 CONF_BATTERY_SOC_SENSOR = "battery_soc_sensor"
-CONF_BATTERY_FAULT_SENSOR = "battery_fault_sensor"
-CONF_BATTERY_GRID_CUTOFF_MODE = "battery_grid_cutoff_mode"
-CONF_BATTERY_HOME_CUTOFF_MODE = "battery_home_cutoff_mode"
-CONF_BATTERY_RUNNING_STATUS_SENSOR = "battery_running_status_sensor"
+CONF_BATTERY_APX_CONTROL = "battery_apx_control"
 CONF_BATTERY_DISCHARGE_POWER_SENSOR = "battery_discharge_power_sensor"
 CONF_BATTERY_DISCHARGED_ENERGY_SENSOR = "battery_discharged_energy_sensor"
 CONF_BATTERY_CAPACITY_KWH = "battery_capacity_kwh"
@@ -57,8 +57,6 @@ DEFAULT_BATTERY_RESERVE_DAY_PREMIUM_PERCENT = 50
 CONF_BATTERY_MIN_PROFIT_PER_KWH = "battery_min_profit_per_kwh"
 CONF_BATTERY_MAX_CHARGE_KW = "battery_max_charge_kw"
 CONF_BATTERY_MAX_DISCHARGE_KW = "battery_max_discharge_kw"
-CONF_BATTERY_DC_CHARGE_LIMIT_KW = "battery_dc_charge_limit_kw"
-CONF_BATTERY_DC_DISCHARGE_LIMIT_KW = "battery_dc_discharge_limit_kw"
 CONF_BATTERY_CHARGE_SAFETY_MARGIN = "battery_charge_safety_margin"
 CONF_BATTERY_SOLAR_TRANSITION_BUFFER_MINUTES = "battery_solar_transition_buffer_minutes"
 CONF_BATTERY_DEMAND_SAFETY_MARGIN = "battery_demand_safety_margin"
@@ -94,3 +92,18 @@ MAX_BATTERY_SOLAR_TRANSITION_BUFFER_MINUTES = 180
 DEFAULT_BATTERY_DEMAND_SAFETY_MARGIN = 20.0
 
 COORDINATOR_UPDATE_INTERVAL = timedelta(minutes=15)
+
+
+def battery_control_limits(config):
+    """Return model bounds, not measured power; never activate a preview on upgrade."""
+    if CONF_BATTERY_APX_CONTROL in config:
+        if (config[CONF_BATTERY_APX_CONTROL] is True
+                and config.get(CONF_BATTERY_CAPACITY_KWH, DEFAULT_BATTERY_CAPACITY_KWH) == 10
+                and config.get(CONF_BATTERY_MIN_SOC_PERCENT, DEFAULT_BATTERY_MIN_SOC_PERCENT) == 20):
+            return (6., 6.)
+        return None
+    # Read pre-upgrade limits only until the options form has been saved.
+    legacy = tuple(config.get(key) for key in LEGACY_DC_KEYS)
+    if all(type(v) in (float, int) and 0 < v < float('inf') for v in legacy):
+        return legacy
+    return None

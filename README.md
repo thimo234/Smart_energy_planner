@@ -22,6 +22,14 @@ Create one household configuration and add battery, price-window and consumption
 
 ## Configuration
 
+For the 10 kWh Growatt APX profile, enable APX control to issue commands;
+leave it off for forecast only. Existing installations with both legacy DC
+limits positive retain control. The model assumes 6 kW and independent
+inverter/BMS stops at 20% in HOME and 100% in GRID. Verify these limits
+on the hardware. The planner no longer reads fault codes, inverter status
+or mode sensors. A forecast is not confirmation of delivery: without
+feedback a start attempt expires and is not renewed on the same reading.
+
 Add the integration from the Home Assistant UI and create a household, for example `Energieplanner Thuis`. Configure the shared import price sensor, optional export price sensor and export tax deduction, total home energy meter, Solcast forecasts for today/tomorrow there. Optional external consumption forecasts remain battery-specific. The total home meter must measure cumulative energy in kWh, not instantaneous power in W.
 
 From this household, add one or more config subentries:

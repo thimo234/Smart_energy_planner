@@ -149,26 +149,36 @@ class FlowContractTest(unittest.IsolatedAsyncioTestCase):
         from custom_components.smart_energy_planner.household import merged_data
         self.assertIsNone(merged_data(self.home)['solcast_today_sensor'])
 
-    async def test_dc_bounds_are_explicit_and_independent_of_forecast(self):
-        keys = ('battery_dc_charge_limit_kw', 'battery_dc_discharge_limit_kw')
+    async def test_battery_forms_do_not_require_inverter_feedback_or_dc_settings(self):
+        retired = {'battery_grid_cutoff_mode', 'battery_home_cutoff_mode',
+                   'battery_running_status_sensor', 'battery_dc_charge_limit_kw',
+                   'battery_dc_discharge_limit_kw', 'battery_fault_sensor'}
         flow = self.flow()
-        form = await flow.async_step_user({'legacy_entry_id': 'new'})
-        fields = {m.schema: m.default for m in form['data_schema'].schema}
-        self.assertEqual([fields[k] for k in keys], [0, 0])
-        self.assertIn('battery_fault_sensor', fields)
-        for field in ('battery_discharge_power_sensor', 'battery_discharged_energy_sensor',
-                      'battery_running_status_sensor'):
-            self.assertIn(field, fields)
-        bounds = dict(zip(keys, (4., 6.)))
-        result = await flow.async_step_configure(dict(planner_name='Battery', **bounds))
-        self.assertEqual({k: result['data'][k] for k in keys}, bounds)
+        new = await flow.async_step_user({'legacy_entry_id': 'new'})
+        self.old.options = dict.fromkeys(retired, 'legacy')
         opts = self.module.SmartEnergyPlannerOptionsFlow()
         opts.hass, opts.config_entry = self.hass, self.old
-        form = await opts.async_step_init()
-        self.assertEqual([m.default for m in form['data_schema'].schema if m.schema in keys], [0, 0])
-        saved = await opts.async_step_init(dict(planner_name='Battery', **bounds))
-        self.assertEqual({k: saved['data'][k] for k in keys}, bounds)
+        existing = await opts.async_step_init()
+        for form in (new, existing):
+            fields = {m.schema for m in form['data_schema'].schema}
+            self.assertFalse(fields & retired, fields & retired)
+            self.assertIn('battery_soc_sensor', fields)
+            self.assertIn('battery_apx_control', fields)
 
+    def test_household_retains_control_choice_until_form_save(self):
+        from custom_components.smart_energy_planner.household import child_data
+        from custom_components.smart_energy_planner.const import battery_control_limits
+        for charge, expected in ((4., (4., 6.)), (0., None)):
+            with self.subTest(charge=charge):
+                legacy = dict(battery_dc_charge_limit_kw=charge, battery_dc_discharge_limit_kw=6.,
+                              battery_fault_sensor='sensor.fault', battery_home_cutoff_mode='select.mode')
+                child = child_data(legacy)
+                self.assertEqual(battery_control_limits(child), expected)
+                self.assertNotIn('battery_fault_sensor', child)
+                saved = self.module._merge_options_data(child, {'battery_apx_control': bool(expected)},
+                                                       planner_kind='battery')
+                self.assertFalse(set(legacy) & set(saved))
+                self.assertEqual(battery_control_limits(saved), (6., 6.) if expected else None)
     async def test_all_child_forms_exclude_shared_sources(self):
         for kind in ('battery','price_window','demand'):
             flow = self.flow(kind)
@@ -505,7 +515,7 @@ class RuntimeContractTest(unittest.IsolatedAsyncioTestCase):
                 self.assertIs(added.call_args.args[0][0]._feedback,
                               hass.data[DOMAIN]['battery']._plan_feedback)
 
-    async def test_home_selector_refresh_without_power_feedback(self):
+    async def test_retired_home_selector_is_not_tracked(self):
         runtime, _, events = load_runtime()
         battery = entry('battery', 'battery', price_sensor='sensor.price',
                         battery_home_cutoff_mode='select.home', battery_soc_sensor='sensor.soc')
@@ -515,11 +525,8 @@ class RuntimeContractTest(unittest.IsolatedAsyncioTestCase):
                   async_create_task=tasks.append)
         await runtime._async_setup_planner(hass, battery)
         tracked, changed = events.async_track_state_change_event.call_args.args[1:3]
-        self.assertIn('select.home', tracked)
-        changed(NS(data={'entity_id': 'select.home', 'old_state': NS(state='Accu uit'),
-                         'new_state': NS(state='alleen ontladen')}))
-        self.assertEqual(len(tasks), 1)
-        await tasks.pop()
+        self.assertNotIn('select.home', tracked)
+        self.assertIn('sensor.soc', tracked)
 
     async def test_battery_source_ticks_wait_but_safety_and_recovery_refresh(self):
         runtime, _, events = load_runtime()
@@ -569,11 +576,9 @@ class RuntimeContractTest(unittest.IsolatedAsyncioTestCase):
         coordinator.data.battery_planner_engine_reason = 'forecast_cost'
 
 
-        self.assertIn('sensor.fault', events.async_track_state_change_event.call_args.args[1])
-        self.assertIn('select.grid', events.async_track_state_change_event.call_args.args[1])
-        for entity, old, new in [('select.grid', 'Accu uit', 'Accu laden net'),
-                                 ('sensor.fault', '0', '411'), ('sensor.fault', '411', '0'),
-                                 ('sensor.running', '1', '0'), ('sensor.watts', '201', 'unavailable'),
+        tracked = events.async_track_state_change_event.call_args.args[1]
+        self.assertTrue({'sensor.fault', 'select.grid', 'sensor.running'}.isdisjoint(tracked))
+        for entity, old, new in [('sensor.watts', '201', 'unavailable'),
                                  ('sensor.soc', '61', '60'), ('sensor.soc', '21', '20'),
                                  ('sensor.soc', '99', '100'), ('sensor.price', '0.22', None),
                                  ('sensor.sun', 'unavailable', '3')]:

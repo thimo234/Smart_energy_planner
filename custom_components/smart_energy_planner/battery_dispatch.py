@@ -131,7 +131,7 @@ def dispatch(slots, now, stock, capacity, floor, charge, discharge, margin, *,
         # the economic preview, but never authorize a command on those alone.
         for command in commands:
             command['execute_until'] = command['start']
-        return commands, 'waiting_for_battery_soc' if stale else 'missing_battery_dc_limits'
+        return commands, 'waiting_for_battery_soc' if stale else 'battery_preview_only'
     # Provisional one-point margin when the sensor omits its precision.
     uncertainty = capacity * abs(1.0 if soc_step is None else soc_step) / 100
     available = max(0., (measured - floor - uncertainty) * 3600 / draw_kw - age - STOP_GUARD)

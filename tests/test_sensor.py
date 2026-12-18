@@ -194,7 +194,7 @@ class BatteryStrategyBoundaryTest(unittest.IsolatedAsyncioTestCase):
         self.assertGreaterEqual(self.now.astimezone(timezone.utc), scheduled)
         action(scheduled)
 
-    async def test_fault_before_grid_start_revokes_even_after_clear(self):
+    async def test_retired_fault_cannot_revoke_grid_start(self):
         from test_battery_dispatch import GridWakeTest
         replay = GridWakeTest()
         replay.setUp()
@@ -209,9 +209,9 @@ class BatteryStrategyBoundaryTest(unittest.IsolatedAsyncioTestCase):
             await self.entity.async_added_to_hass()
         fault.state = '411'
         self.now += timedelta(minutes=1)
-        self.assertEqual(self.entity.native_value, 'accu_uit')
+        self.assertEqual(self.entity.native_value, 'laden_van_net')
         fault.state = '0'
-        self.assertEqual(self.entity.native_value, 'accu_uit')
+        self.assertEqual(self.entity.native_value, 'laden_van_net')
 
     async def test_real_grid_start_crosses_boundary_without_refresh(self):
         from test_battery_dispatch import GridWakeTest

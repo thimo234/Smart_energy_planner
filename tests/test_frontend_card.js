@@ -256,6 +256,7 @@ for (const [reason, expected] of [
   ['battery_home_energy_uncertain', /reserve/],
   ['battery_start_budget_spent', /startpoging/],
   ['waiting_for_battery_soc', /actuele accustand/],
+  ['battery_preview_only', /alleen planning/i],
   ['missing_battery_dc_limits', /vermogensgrenzen/],
   ['battery_fault_or_unknown', /storingsstatus/],
   ['waiting_for_battery_stop', /stilstand/],

@@ -151,6 +151,7 @@ class SmartEnergyPlannerCard extends HTMLElement {
       battery_home_energy_uncertain: 'Geen veilige ontlaadstart: de laatste accustand biedt onvoldoende zekerheid over de resterende reserve.',
       battery_start_budget_spent: 'Geen nieuwe startpoging: de vorige accustand is al gebruikt. Wacht op terugmelding van de omvormer.',
       waiting_for_battery_soc: 'Accu wacht op een actuele accustand. De voorspelling is nog geen opdracht.',
+      battery_preview_only: 'Alleen planning: APX-aansturing staat uit of het accuprofiel wijkt af van 10 kWh en 20% minimum.',
       missing_battery_dc_limits: 'Accu geblokkeerd: de vermogensgrenzen aan de accuzijde ontbreken.',
       battery_fault_or_unknown: 'Accu geblokkeerd: de storingsstatus is onbekend of meldt een fout.',
       waiting_for_battery_stop: 'Accu wacht op veilige stilstand voor de volgende opdracht.',

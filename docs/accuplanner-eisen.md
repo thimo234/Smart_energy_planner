@@ -25,13 +25,14 @@ vereist. Dit is geen vrijgave voor ontladen op een oude accustand. De volledige
 kaart vermeldt de blokkade. Verifieer start vanuit stilstand afzonderlijk;
 de reserve verlagen is geen oplossing voor ontbrekende starttoestemming.
 
-## E16-B6-R6 — vooruitblik en eerste gezonde nulmelding
+## E16-B6-R10 — vooruitblik zonder afhankelijkheid van omvormerstatus
 
-Bij de beveiligde APX-start voor eigen verbruik is een eerste geldige foutcode
-nul geen storingsherstel. De volgorde van deze melding en de SOC is geen
-startvoorwaarde. Een waargenomen fout of ongeldige foutstatus blokkeert wel:
-vereis een gemeten SOC-verandering na herstel, ook na herladen. De grenzen,
-het eenmalige startbudget en de voorwaarden voor netladen blijven van kracht.
+Verwijder foutcodesensor inclusief opgeslagen herstelblokkade, status, beide
+modusvelden en handmatige DC-invoer. Bestaande waarden uit oude snapshots of
+instellingen zijn geen meetbewijs of veto. APX-aansturing expliciet via
+battery_apx_control; neem bij migratie de bestaande keuze over (beide oude
+vermogens positief = aan, anders alleen vooruitblik). De planner negeert dus
+ook een werkelijke foutcode; fysieke beveiliging berust bij omvormer en BMS.
 
 Toon op beide kaarten ook het niet vrijgegeven deel van een gepland venster
 als vooruitblik, exact vanaf execute_until tot het einde. Een opdracht heeft
@@ -43,12 +44,12 @@ De laatst beschikbare geldige stand is invoer voor het prijsplan. Een slapende
 omvormer hoeft niet eerst een nieuw percentage te melden. R3 blijft gelden
 voor het reservebeleid; onderstaande uitzondering betreft alleen de start.
 
-Voor het APX-profiel (10 kWh, minimum 20%, plangrens 60% of 20%, beide
-DC-grenzen bekend, ontladen 6 kW) kan de eerste geplande ontlading ook zonder
-recente verandering starten. Vereist: de ingestelde Growatt-modus met eigen
-20%-stop in ‘alleen ontladen’, minstens 300 s ‘Accu uit’, een geldige stand
-van maximaal 24 uur oud en voldoende ruimte boven de reserve. Een ingestelde
-isolatiesensor volgt de strengere eigen route, zonder terugval op deze schatting.
+Voor het APX-profiel (10 kWh, minimum 20%, plangrens 60% of 20%, rekenmodel
+6 kW) kan de eerste geplande ontlading ook zonder recente verandering starten.
+Ga voor dit profiel uit van autonome hardwarestops 20% HOME en 100% GRID;
+deze worden niet afgeleid uit een modusveld. Eis een geldige stand van maximaal
+24 uur oud en voldoende ruimte boven de reserve. Een ingestelde isolatiesensor
+volgt de strengere eigen route, zonder terugval op deze schatting.
 
 Reken minimaal één meetstap en één extra procentpunt voor stilstand, plus
 maximaal verbruik vóór stilstand, tijdens de start (maximaal 900 s) en bij
@@ -59,8 +60,8 @@ deze aanname, de vermogensgrenzen, zelfstandige stop en werkelijke naloop.
 Een gelijkblijvend percentage vernieuwt geen budget. Stop zonder terugmelding
 van een gewijzigde SOC uiterlijk op de oorspronkelijke eindtijd. Een reeds
 vrijgegeven opdracht mag bij veroudering, onderbreking of herladen van de
-integratie geen tweede start op dezelfde stand opleveren. Storingen, herstelde
-HA-waarden en de omkeerpauze blijven blokkerend. Vergelijk bij dezelfde
+integratie geen tweede start op dezelfde stand opleveren. Herstelde HA-waarden
+en de omkeerpauze blijven blokkerend. Vergelijk bij dezelfde
 prijspiek koude start, 98→98 en 99→98, en controleer de feitelijke opdracht en
 het stopmoment naast de prognose. Geen aanpassing aan het ESP-script.
 
@@ -82,10 +83,10 @@ Na een herstart telt de eerste publicatie van Accu uit, ook bij ontbrekende invo
 Vereis daarna nieuwe uitschakelbevestiging en de wachttijd vóór hervatting.
 
 Een succesvolle simulatie bewijst geen tijdige fysieke stop. Controleer vóór
-praktijkgebruik de ingestelde DC-grenzen, terugmelding, SOC en stopvertraging.
+praktijkgebruik de werkelijke vermogensgrenzen, terugmelding, SOC en stopvertraging.
 De publicatie op main wijzigt het ESP-script niet.
 
-## E16-B — opdracht 16 december, aanvulling 17 december 2026 (lokaal)
+## E16-B — opdracht 16 december, aanvulling 17 december 2026 (historisch waar ingehaald door R10)
 
 De nieuwe planning vervangt de vorige in de bestaande integratie, niet als
 parallelle regelaar. Oudere optimalisatievoorkeuren zijn niet bindend. Toets
@@ -2779,9 +2780,9 @@ voor nieuwe wijzigingen de afspraken hierboven.
 ### E16-B6-R7 — uit volgens plan of geblokkeerd?
 
 Een geldige, gelijkblijvende accustand volstaat voor een vooruitblik. Toon
-geplande rust niet als ontbrekende accustand. Onderscheid ontbrekende
-DC-grenzen, ontbrekende beveiligde ontlaadmodus, herstel na een storing en
-een verbruikte startpoging. Meld deze redenen pas na de veiligheidscontroles.
+geplande rust niet als ontbrekende accustand. Onderscheid alleen vooruitblik,
+wachten op meetbewijs en een verbruikte startpoging. Meld deze redenen pas na
+de veiligheidscontroles.
 
 Laat de strategiesensor aan het begin van een nieuwe, nog niet vrijgegeven
 actie een herberekening vragen, ook als de omvormer niets meldt. Een timer
