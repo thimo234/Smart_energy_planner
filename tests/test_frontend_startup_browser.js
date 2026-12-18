@@ -42,6 +42,7 @@ async function main() {
       const period = (hour, price) => ({start:`2026-11-28T${hour}:00:00+01:00`,end:`2026-11-28T${hour+1}:00:00+01:00`,price});
       const prices = [period(12,.2),period(13,.3),period(14,.5)];
       const planner = {state:'accu_uit',attributes:{battery_planner_engine:'dispatch_v3',battery_planner_engine_reason:'waiting_for_battery_soc',upcoming_energy_price_windows:prices,planned_battery_mode_schedule:[]}};
+      planner.attributes.planned_battery_mode_windows = [{...prices[1],mode:'ontladen',execute_until:prices[1].start}];
       const windows = {'binary_sensor.cheap':{state:'off',attributes:{planner_kind:'price_window',price_window_type:'cheapest',start:prices[0].start,end:prices[0].end}},
         'binary_sensor.expensive':{state:'off',attributes:{planner_kind:'price_window',price_window_type:'most_expensive',start:prices[2].start,end:prices[2].end}}};
       send(planner,windows);
@@ -49,6 +50,8 @@ async function main() {
         historyPending:Boolean(finishHistory),
         selected:[...large.querySelectorAll('.price-window-emphasized')].map(el=>getComputedStyle(el).fill),
         regular:[...large.querySelectorAll('.price-window-muted')].map(el=>getComputedStyle(el).fill),
+        preview:large.querySelector('.mode-box.mode-preview')?.dataset.selectedMode,
+        previewWidth:mini.querySelector('[data-mode-band][data-preview]')?.getBoundingClientRect().width,
         futureFilter:getComputedStyle(mini.querySelector('[data-price-bar="future"]') || mini).filter};
       send({state:'unknown',attributes:{}});
       const interrupted = layout();
@@ -75,6 +78,8 @@ async function main() {
     const {ready} = result.layouts;
     assert.match(ready.notice, /actuele accustand/);
     assert.equal(ready.miniNotice, false);
+    assert.match(ready.preview, /vooruitblik/);
+    assert.ok(ready.previewWidth > 0);
     assert.ok(ready.historyPending, 'the chart does not wait on the Recorder response');
     assert.ok(ready.chartScroll > 320, 'only the main chart scrolls, not the dashboard');
     assert.deepEqual(ready.selected,['rgb(0, 168, 79)','rgb(233, 54, 72)']);

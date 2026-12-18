@@ -25,6 +25,18 @@ vereist. Dit is geen vrijgave voor ontladen op een oude accustand. De volledige
 kaart vermeldt de blokkade. Verifieer start vanuit stilstand afzonderlijk;
 de reserve verlagen is geen oplossing voor ontbrekende starttoestemming.
 
+## E16-B6-R6 — vooruitblik en eerste gezonde nulmelding
+
+Bij de beveiligde APX-start voor eigen verbruik is een eerste geldige foutcode
+nul geen storingsherstel. De volgorde van deze melding en de SOC is geen
+startvoorwaarde. Een waargenomen fout of ongeldige foutstatus blokkeert wel:
+vereis een gemeten SOC-verandering na herstel, ook na herladen. De grenzen,
+het eenmalige startbudget en de voorwaarden voor netladen blijven van kracht.
+
+Toon op beide kaarten ook het niet vrijgegeven deel van een gepland venster
+als vooruitblik, exact vanaf execute_until tot het einde. Een opdracht heeft
+voorrang. Een vooruitblik is nooit de actieve modus of een opdracht aan de ESP.
+
 ## E16-B6-R4 — plannen en starten met gelijkblijvende SOC
 
 De laatst beschikbare geldige stand is invoer voor het prijsplan. Een slapende

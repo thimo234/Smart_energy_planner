@@ -303,7 +303,7 @@ miniPriceCard.setConfig({planner_entity:'sensor.planner'});
 const miniPlannerState = {attributes:{battery_planner_engine:'v2',battery_planner_engine_reason:'feedback_search_timeout'}};
 miniPriceCard._hass = {states:{...windowStates,'sensor.planner':miniPlannerState}};
 miniPriceCard._historyError = true;
-miniPriceCard.miniSlots = () => ({start:horizonStart,end:horizonEnd,slots:priceBars});
+miniPriceCard.miniSlots = () => ({start:horizonStart,end:horizonEnd,slots:priceBars,schedule:[]});
 miniPriceCard.miniHourlyPower = () => [];
 miniPriceCard.querySelector = () => ({addEventListener(){}});
 assert.match(miniPriceCard.plannerEngineNotice(miniPlannerState), /Planner v2/);
@@ -421,6 +421,49 @@ assert.equal(previewState.attributes.planned_battery_mode_schedule[1].mode, 'acc
 delete previewState.attributes.estimated_battery_mode_windows;
 assert.equal(card.extractModeSchedule(previewState, horizonStart, horizonEnd)[1].mode, 'accu_uit');
 console.log("frontend card solar forecast and estimated schedule checks passed");
+// A real dispatch forecast is not the executable schedule. Keep the two separate.
+for (const view of [card, mini]) {
+  const start = '2026-12-18T15:15:00+01:00', end = '2026-12-18T15:30:00+01:00';
+  const a = new Date('2026-12-18T12:59:58+01:00'), b = new Date('2026-12-18T16:00:00+01:00');
+  const state = {state:'accu_uit', attributes:{planned_battery_mode_schedule:[{at:a.toISOString(),mode:'accu_uit'}],
+    planned_battery_mode_windows:[{start,end,execute_until:start,mode:'ontladen'}],estimated_battery_mode_windows:[]}};
+  const bands = () => view.modeBands(view.extractModeSchedule(state,a,b),a,b);
+  const at = new Date(start);
+  assert.equal(view.modeAtTime(bands(),at),'ontladen');
+  assert.equal(view.isPreviewTime(state,at),true);
+  assert.equal(view.currentMode(state,bands(),at),'accu_uit');
+  assert.equal(view.modeAtTime(bands(),new Date(end)),'accu_uit');
+  assert.equal(state.attributes.planned_battery_mode_schedule.length,1);
+  const stop = '2026-12-18T15:21:18+01:00';
+  state.attributes.planned_battery_mode_windows[0].execute_until = stop;
+  state.attributes.planned_battery_mode_schedule.push({at:start,mode:'ontladen'},{at:stop,mode:'accu_uit'});
+  assert.equal(view.isPreviewTime(state,at),false);
+  assert.equal(view.currentMode(state,bands(),at),'ontladen');
+  assert.equal(view.isPreviewTime(state,new Date(stop)),true);
+  assert.equal(view.currentMode(state,bands(),new Date(stop)),'accu_uit');
+  assert.equal(view.modeAtTime(bands(),new Date(stop)),'ontladen');
+}
+
+
+// The hourly mini tooltip must split command and preview even between quarter-hours.
+{
+  const view = new Mini(), tooltip = {};
+  const start = '2099-12-18T15:00:00+01:00', stop = '2099-12-18T15:21:18+01:00', end = '2099-12-18T16:00:00+01:00';
+  view.setConfig({planner_entity:'sensor.strategy'});
+  view.miniRange = () => ({start:new Date(start), end:new Date('2099-12-18T17:00:00+01:00')});
+  view._hass = {states:{'sensor.strategy':{state:'accu_uit', attributes:{
+    planned_battery_mode_schedule:[{at:start,mode:'ontladen'},{at:stop,mode:'accu_uit'}],
+    planned_battery_mode_windows:[{start,end,execute_until:stop,mode:'ontladen'}]
+  }}}};
+  view.querySelector = selector => selector === '[data-tooltip]' ? tooltip : {addEventListener(){}};
+  const modes = index => {
+    view._miniSelected = index;
+    view.render();
+    return [...tooltip.innerHTML.matchAll(/<text [^>]+>([^<]*)<\/text>/g)].map(m => m[1]).slice(4);
+  };
+  assert.deepEqual(modes(0), ['15:00 Ontladen', '15:21:18 Ontladen (vooruitblik)']);
+  assert.deepEqual(modes(1), ['Uit']);
+}
 
 // Old separate forecast settings cannot override the centralized planner source.
 for (const Type of [Card, Mini]) {

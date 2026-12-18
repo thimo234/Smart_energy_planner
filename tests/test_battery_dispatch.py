@@ -611,11 +611,98 @@ class HomeStandbyTest(unittest.TestCase):
                 soc = {'near reserve': 79, 'at floor': 60}.get(case, 98)
                 self.assertEqual(self.tick(soc=soc, restored=case == 'restored').battery_strategy, OFF)
 
-    def test_same_value_does_not_clear_fault(self):
+    def test_clean_start_independent_of_zero_report_order(self):
+        for delta in (-1000000, 0, 448, 20000000):
+            with self.subTest(delta=delta):
+                self.setUp()
+                self.options['battery_fault_sensor'] = 'sensor.fault'
+                self.c.hass.states['sensor.fault'] = Mock(
+                    state='0', attributes={}, last_changed=self.old + timedelta(microseconds=delta))
+                self.assertEqual(self.tick().battery_strategy, HOME)
+                self.assertEqual(self.tick(900).battery_strategy, OFF)
+
+    def test_transient_fault_survives_reload_until_measured_recovery(self):
         self.options['battery_fault_sensor'] = 'sensor.fault'
-        self.c.hass.states['sensor.fault'] = Mock(state='0', attributes={}, last_changed=self.old+timedelta(seconds=20))
-        self.assertEqual(self.tick().battery_strategy, OFF)
-        self.assertEqual(self.tick(60, changed=self.start).battery_strategy, OFF)
+        fault = Mock(state='0', attributes={}, last_changed=self.old)
+        self.c.hass.states['sensor.fault'] = fault
+        self.c._soc_observation('sensor.soc', 98, self.old, False, self.start)
+        self.c.config_entry = Mock(entry_id="test", options=self.options, data={})
+        self.snapshot(0)
+        import asyncio
+        import json
+        env = self.c._async_persist_runtime_state.__globals__
+        key = env['RUNTIME_STATE']
+        saved = json.dumps(self.c.hass.data[key])
+
+        class Store:
+            def __class_getitem__(cls, _): return cls
+            def __init__(self, *args): pass
+            async def async_load(self): return json.loads(saved)
+            async def async_save(self, data):
+                nonlocal saved
+                saved = json.dumps(data)
+
+        async def fault_event():
+            async with asyncio.TaskGroup() as tasks:
+                self.c.hass.async_create_task = tasks.create_task
+                self.c.record_battery_fault(self.start + timedelta(seconds=5), persist=True)
+
+        with patch.dict(env, Store=Store):
+            asyncio.run(fault_event())
+        self.c.hass.data = {key: json.loads(saved)}
+        self.reload_snapshot(10)
+        fault.last_changed = self.start + timedelta(seconds=15)
+        self.assertEqual(self.tick(30).battery_strategy, OFF)
+        self.assertEqual(self.tick(90, 97, self.start + timedelta(seconds=90)).battery_strategy, HOME)
+
+    def test_fault_clearing_during_persistence_revokes_inflight_plan(self):
+        import asyncio
+        from unittest.mock import AsyncMock
+        self.options.update(planner_kind='battery', battery_fault_sensor='sensor.fault',
+                            battery_soc_sensor='sensor.soc')
+        fault = Mock(state='0', attributes={}, last_changed=self.old)
+        self.c.hass.states.update({'sensor.fault': fault,
+            'sensor.soc': Mock(state='98', attributes={}, last_changed=self.old)})
+        plan = self.tick()
+        self.assertEqual(plan.battery_strategy, HOME)
+        self.c.data = Mock()
+        self.c._build_plan = Mock(return_value=plan)
+        self.c._schedule_source_error_retry = self.c._cancel_source_error_retry = Mock()
+        self.c._async_update_battery_profit_tracking = AsyncMock()
+
+        async def persist(runtime):
+            if fault.last_changed != self.old:
+                return  # The event's own save and subsequent OFF publication.
+            fault.state, fault.last_changed = '411', self.start + timedelta(seconds=1)
+            self.c.record_battery_fault(fault.last_changed, persist=True)
+            await asyncio.sleep(0)
+            fault.state, fault.last_changed = '0', self.start + timedelta(seconds=2)
+
+        self.c._async_persist_runtime_state = persist
+        self.c.hass.async_create_task = asyncio.create_task
+        clock = self.c._async_update_data.__globals__['dt_util']
+        with patch.object(clock, 'now', return_value=self.start + timedelta(seconds=3)):
+            result = asyncio.run(self.c._async_update_data())
+        self.assertEqual(fault.last_changed, self.start + timedelta(seconds=2))
+        self.assertEqual(result.battery_strategy, OFF)
+        self.assertEqual(result.battery_planner_engine_reason, 'battery_fault_or_unknown')
+        self.assertEqual([x['mode'] for x in result.planned_battery_mode_schedule], [OFF])
+        self.assertTrue(all(w['execute_until'] == w['start'] for w in result.planned_battery_mode_windows))
+
+    def test_same_value_does_not_clear_fault(self):
+        for code in ('411', 'unavailable', 'unknown'):
+            with self.subTest(code=code):
+                self.setUp()
+                self.options['battery_fault_sensor'] = 'sensor.fault'
+                fault = Mock(state=code, attributes={}, last_changed=self.old)
+                self.c.hass.states['sensor.fault'] = fault
+                self.assertEqual(self.tick().battery_strategy, OFF)
+                self.snapshot(0)
+                self.reload_snapshot(10)
+                fault.state, fault.last_changed = '0', self.start + timedelta(seconds=20)
+                self.assertEqual(self.tick(30).battery_strategy, OFF)
+                self.assertEqual(self.tick(60, changed=self.start + timedelta(seconds=60)).battery_strategy, OFF)
+                self.assertEqual(self.tick(90, 97, self.start + timedelta(seconds=90)).battery_strategy, HOME)
 
     def test_soc_gap_does_not_move_unchanged_value_past_fault_clear(self):
         for gap in ('missing', 'restored', 'out of order'):

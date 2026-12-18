@@ -500,10 +500,10 @@ class BatteryStrategySensor(BatteryPlannerSensor):
 
     @callback
     def _fault_changed(self, event) -> None:
-        if self.available and self._revoked_plan is not self.coordinator.data:
-            if self._fault_veto(event.data.get('new_state')):
-                self._cancel_boundary()
-                self.async_write_ha_state()
+        notify = self.available and self._revoked_plan is not self.coordinator.data
+        if self._fault_veto(event.data.get('new_state')) and notify:
+            self._cancel_boundary()
+            self.async_write_ha_state()
 
     def _fault_veto(self, state) -> bool:
         now = dt_util.now().astimezone(timezone.utc)
@@ -514,6 +514,7 @@ class BatteryStrategySensor(BatteryPlannerSensor):
                 return False
         except (ValueError, TypeError):
             pass
+        self.coordinator.record_battery_fault(now, persist=True)
         self._stop_status = 'battery_fault_or_unknown'
         self._revoked_plan = self.coordinator.data
         self._stopped_at = now.isoformat()

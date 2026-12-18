@@ -447,7 +447,7 @@ class SmartEnergyPlannerCard extends HTMLElement {
                   data-selected-price="${this.formatSelectedValue(values.price)}"
                   data-selected-demand="${this.formatSelectedValue(values.demand)}"
                   data-selected-solar="${this.formatSelectedValue(values.solar, "0.00")}"
-                  data-selected-mode="${this.escape(this.modeLabel(selectedMode) + (this.isPreviewTime(plannerState, selectTime) ? ' (vooruitblik)' : window.priceKnown === false ? ' (schatting)' : ''))}"
+                  data-selected-mode="${this.escape(this.modeLabel(selectedMode) + (this.isPreviewTime(plannerState, selectTime, modeBands) ? ' (vooruitblik)' : window.priceKnown === false ? ' (schatting)' : ''))}"
                   ${isCurrentWindow ? "data-now-selection" : ""}
                 ></rect>
               `;
@@ -496,16 +496,16 @@ class SmartEnergyPlannerCard extends HTMLElement {
               const values = this.periodValues(start, end, priceWindows, demandPoints, solarPoints);
               return `
                 <div
-                  class="mode-box mode-${this.modeClass(band.mode)}"
+                  class="mode-box mode-${this.modeClass(band.mode)}${band.preview ? ' mode-preview' : ''}"
                   style="left:${Math.max(0, left).toFixed(2)}px;width:${Math.max(1, width).toFixed(2)}px;"
-                  title="${this.escape(`${this.formatTime(start)} - ${this.formatTime(end)} ${this.modeLabel(band.mode)}`)}"
+                  title="${this.escape(`${this.formatTime(start)} - ${this.formatTime(end)} ${this.modeLabel(band.mode)}${band.preview ? ' (vooruitblik)' : ''}`)}"
                   data-selection-time="${this.escape(`${this.formatTime(start)} - ${this.formatTime(end)}`)}"
                   data-selection-ms="${start.getTime()}"
                   data-selected-price="${this.formatSelectedValue(values.price)}"
                   data-energy-unit="kWh"
                   data-selected-demand="${this.formatSelectedValue(values.demand)}"
                   data-selected-solar="${this.formatSelectedValue(values.solar)}"
-                  data-selected-mode="${this.escape(this.modeLabel(band.mode) + (this.isPreviewTime(plannerState, start) ? ' (vooruitblik)' : ''))}"
+                  data-selected-mode="${this.escape(this.modeLabel(band.mode) + (band.preview ? ' (vooruitblik)' : ''))}"
                   data-mode-start-ms="${start.getTime()}"
                   data-mode-end-ms="${end.getTime()}"
                   data-mode="${this.escape(band.mode)}"
@@ -812,43 +812,43 @@ class SmartEnergyPlannerCard extends HTMLElement {
     return filled.sort((left, right) => left.time - right.time);
   }
 
-  isPreviewTime(plannerState, time) {
-    return (plannerState?.attributes?.estimated_battery_mode_windows || []).some(
-      window => this.parseDate(window.start) <= time && this.parseDate(window.end) > time
-    );
+  previewWindows(plannerState) {
+    const attrs = plannerState?.attributes || {};
+    const previews = [];
+    const add = (row, estimated) => {
+      const start = this.parseDate(row?.start), end = this.parseDate(row?.end);
+      const until = estimated ? start : this.parseDate(row?.execute_until);
+      if (!start || !end || !until || until < start || until >= end || !row.mode) return;
+      if (estimated || row.mode !== 'accu_uit') previews.push({start:until, end, mode:row.mode});
+    };
+    if (Array.isArray(attrs.planned_battery_mode_windows)) attrs.planned_battery_mode_windows.forEach(w => add(w, false));
+    if (Array.isArray(attrs.estimated_battery_mode_windows)) attrs.estimated_battery_mode_windows.forEach(w => add(w, true));
+    return previews;
+  }
+
+  isPreviewTime(plannerState, time, bands) {
+    if (bands) return !!bands.find(b => b.start <= time && time < b.end)?.preview;
+    return !!this.extractModeSchedule(plannerState, time, new Date(+time + 1))[0]?.preview;
   }
 
   extractModeSchedule(plannerState, horizonStart, horizonEnd) {
-    let raw = plannerState?.attributes?.planned_battery_mode_schedule;
-    const estimated = plannerState?.attributes?.estimated_battery_mode_windows;
-    if (Array.isArray(estimated) && estimated.length && Array.isArray(raw)) {
-      const start = this.parseDate(estimated[0].start);
-      if (start) {
-        raw = [...raw.filter(item => this.parseDate(item.at) < start),
-          ...estimated.map(item => ({ at: item.start, mode: item.mode }))];
-      }
-    }
-    if (!Array.isArray(raw)) {
-      return [{ at: horizonStart, mode: String(plannerState?.state || "accu_uit") }];
-    }
-
-    const schedule = raw
-      .map((item) => {
-        const at = this.parseDate(item.at);
-        const mode = String(item.mode || "accu_uit");
-        return at ? { at, mode } : undefined;
-      })
-      .filter(Boolean)
-      .sort((a, b) => a.at - b.at);
-
-    const activeBeforeStart = [...schedule].reverse().find((item) => item.at <= horizonStart);
-    const future = schedule.filter((item) => item.at > horizonStart && item.at < horizonEnd);
-    const fallbackMode = this.currentMode(plannerState, [], horizonStart);
-    return [
-      { at: horizonStart, mode: activeBeforeStart?.mode || fallbackMode },
-      ...future,
-      { at: horizonEnd, mode: future.at(-1)?.mode || activeBeforeStart?.mode || fallbackMode },
-    ];
+    const raw = plannerState?.attributes?.planned_battery_mode_schedule;
+    const commands = (Array.isArray(raw) ? raw : [])
+      .map(item => ({at:this.parseDate(item?.at), mode:String(item?.mode || 'accu_uit')}))
+      .filter(item => item.at).sort((a,b) => a.at - b.at);
+    const previews = this.previewWindows(plannerState);
+    // Split on exact boundaries, including partial releases. A command always wins.
+    const times = new Set([+horizonStart, +horizonEnd]);
+    const include = t => { if (t > horizonStart && t < horizonEnd) times.add(+t); };
+    commands.forEach(c => include(c.at));
+    previews.forEach(w => { include(w.start); include(w.end); });
+    let mode = Array.isArray(raw) ? this.currentMode(plannerState, [], horizonStart) : String(plannerState?.state || 'accu_uit');
+    let index = 0;
+    return [...times].sort((a,b) => a-b).map(t => {
+      while (index < commands.length && commands[index].at <= t) mode = commands[index++].mode;
+      const preview = mode === 'accu_uit' && previews.find(w => w.start <= t && t < w.end);
+      return {at:new Date(t), mode:preview ? preview.mode : mode, preview:!!preview};
+    });
   }
 
   modeBands(schedule, horizonStart, horizonEnd) {
@@ -859,7 +859,7 @@ class SmartEnergyPlannerCard extends HTMLElement {
       const start = new Date(Math.max(current.at.getTime(), horizonStart.getTime()));
       const end = new Date(Math.min(next.at.getTime(), horizonEnd.getTime()));
       if (end > start) {
-        bands.push({ start, end, mode: current.mode });
+        bands.push({ start, end, mode: current.mode, preview: !!current.preview });
       }
     }
     return bands;
@@ -983,6 +983,7 @@ class SmartEnergyPlannerCard extends HTMLElement {
   }
 
   currentMode(plannerState, modeBands, now) {
+    if (this.isPreviewTime(plannerState, now, modeBands)) return 'accu_uit';
     const activeMode = this.modeAtTime(modeBands, now);
     if (activeMode) {
       return activeMode;
@@ -1608,6 +1609,11 @@ class SmartEnergyPlannerCard extends HTMLElement {
           position: absolute;
           top: 0;
         }
+        .mode-box.mode-preview {
+          outline: 1px dashed currentColor;
+          outline-offset: -2px;
+          opacity: .75;
+        }
         .mode-box.selected-mode {
           box-shadow: inset 0 0 0 3px var(--primary-text-color);
           filter: brightness(1.2);
@@ -1995,7 +2001,7 @@ class SmartEnergyPlannerMiniCard extends SmartEnergyPlannerCard {
           mode: future ? schedule.find(s => s.start <= a && s.end > a)?.mode : history?.state});
       }
     }
-    return {start, end, slots};
+    return {start, end, slots, schedule};
   }
 
   miniHourlyPower(state, now, start, end) {
@@ -2024,7 +2030,7 @@ class SmartEnergyPlannerMiniCard extends SmartEnergyPlannerCard {
       this.innerHTML = `<ha-card aria-busy="true" style="display:block;height:${height}px;box-sizing:border-box;background:transparent;border:0;box-shadow:none"></ha-card>`;
       return;
     }
-    const now = new Date(), {start, end, slots} = this.miniSlots(state, now);
+    const now = new Date(), {start, end, slots, schedule} = this.miniSlots(state, now);
     const selectedWindows = this.selectedPriceWindows();
     const left = 8, right = 470, top = 12, bottom = 126;
     const x = t => left + (+t - +start) / (+end - +start) * (right - left);
@@ -2047,8 +2053,7 @@ class SmartEnergyPlannerMiniCard extends SmartEnergyPlannerCard {
         return duration ? valid.reduce((sum,s) => sum + s[key] * (+s.end - +s.start),0) / duration : undefined;
       };
       columns.push({start:a,end:b,price:average('price'),demand:average('demand',energy),solar:average('solar',energy),
-        future:a >= now, mixed:a < now && b > now,
-        mode:parts.find(s => s.start <= now && s.end > now)?.mode || parts[0]?.mode});
+        future:a >= now, mixed:a < now && b > now});
     }
     const hourlyPrices = columns.map(c => c.price).filter(Number.isFinite).sort((a,b) => a-b);
     min = Math.min(0,...hourlyPrices); max = Math.max(.01,...hourlyPrices);
@@ -2082,10 +2087,11 @@ class SmartEnergyPlannerMiniCard extends SmartEnergyPlannerCard {
     const splitX = Math.max(left,Math.min(right,x(now)));
     const clipId = this._miniClipId || (this._miniClipId = `mini-${Math.random().toString(36).slice(2)}`);
     const backgrounds = [];
-    slots.forEach(slot => {
+    const upcoming = schedule.filter(b => b.end > now).map(b => ({...b, start:b.start < now ? now : b.start}));
+    [...slots.filter(s => !s.future), ...upcoming].forEach(slot => {
       const last = backgrounds.at(-1);
-      if (last && last.mode === slot.mode && +last.end === +slot.start) last.end = slot.end;
-      else backgrounds.push({start:slot.start,end:slot.end,mode:slot.mode});
+      if (last && last.mode === slot.mode && last.preview === slot.preview && +last.end === +slot.start) last.end = slot.end;
+      else backgrounds.push({start:slot.start,end:slot.end,mode:slot.mode,preview:slot.preview});
     });
     const curvePaths = {demand:curve('demand'),solar:curve('solar')};
     const rolling = this.config.rolling_window === true;
@@ -2095,7 +2101,7 @@ class SmartEnergyPlannerMiniCard extends SmartEnergyPlannerCard {
       <defs><clipPath id="${clipId}-past"><rect x="${left}" y="0" width="${splitX-left}" height="132"/></clipPath><clipPath id="${clipId}-future"><rect x="${splitX}" y="0" width="${right-splitX}" height="132"/></clipPath>
       <linearGradient id="${clipId}-fade" gradientUnits="userSpaceOnUse" x1="${splitX}" x2="${x(new Date(+now+1800000))}"><stop offset="0" stop-color="white"/><stop offset="1" stop-color="white" stop-opacity=".6"/></linearGradient>
       <mask id="${clipId}-blend" maskUnits="userSpaceOnUse" x="0" y="0" width="480" height="150"><rect width="480" height="150" fill="url(#${clipId}-fade)"/></mask></defs>
-      ${backgrounds.map(s => `<rect data-mode-band rx="3" x="${x(s.start)}" y="${top}" width="${x(s.end)-x(s.start)}" height="${bottom-top}" fill="${colors[s.mode] || '#888'}" opacity="${colors[s.mode] ? '.28' : '.08'}"/>`).join('')}
+      ${backgrounds.map(s => `<rect data-mode-band${s.preview ? ' data-preview stroke="currentColor" stroke-dasharray="4 3"' : ''} rx="3" x="${x(s.start)}" y="${top}" width="${x(s.end)-x(s.start)}" height="${bottom-top}" fill="${colors[s.mode] || '#888'}" opacity="${s.preview ? '.18' : colors[s.mode] ? '.28' : '.08'}"/>`).join('')}
       <path d="M${left} ${yp(0)}H${right}" stroke="var(--primary-text-color,#222)" opacity=".3"/>
       ${columns.map(s => {
         if (s.price === undefined) return '';
@@ -2123,10 +2129,29 @@ class SmartEnergyPlannerMiniCard extends SmartEnergyPlannerCard {
       const columnX = x(column.start), columnEndX = x(column.end);
       const bx = pos > (left+right)/2 ? Math.max(left,columnX-boxWidth-5) : Math.min(right-boxWidth,columnEndX+5);
       const lines = [`${this.formatTime(s.start)}–${this.formatTime(s.end)} · ${s.mixed ? 'gemeten/verwacht' : s.future ? 'verwacht' : 'gemeten'}`,
-        `Prijs: ${this.formatSelectedValue(s.price)} €/kWh`, `Verbruik: ${this.formatSelectedValue(s.demand)} kW`, `Zon: ${this.formatSelectedValue(s.solar)} kW`,
-        s.future ? this.modeLabel(s.mode || 'onbekend') : `Accu om ${this.formatTime(s.start)}: ${this.historicalSoc(s.start) === undefined ? '—' : `${Math.round(this.historicalSoc(s.start))}%`}`];
+        `Prijs: ${this.formatSelectedValue(s.price)} €/kWh`, `Verbruik: ${this.formatSelectedValue(s.demand)} kW`, `Zon: ${this.formatSelectedValue(s.solar)} kW`];
+      if (s.future) {
+        // Use the drawn bands: a command can expire between quarter-hour samples.
+        const bands = backgrounds.filter(b => b.start < s.end && b.end > s.start);
+        if (bands.length > 5) {
+          const preview = bands.every(b => b.preview) ? ' (vooruitblik)' : bands.some(b => b.preview) ? ' (deels vooruitblik)' : '';
+          lines.push(`Wisselend${preview}`);
+        } else {
+          for (const band of bands) {
+            const from = band.start < s.start ? s.start : band.start;
+            const seconds = from.getSeconds() ? `:${String(from.getSeconds()).padStart(2,'0')}` : '';
+            const prefix = bands.length > 1 ? `${this.formatTime(from)}${seconds} ` : '';
+            lines.push(prefix + this.modeLabel(band.mode || 'onbekend') + (band.preview ? ' (vooruitblik)' : ''));
+          }
+        }
+      } else {
+        const soc = this.historicalSoc(s.start);
+        lines.push(`Accu om ${this.formatTime(s.start)}: ${soc === undefined ? '—' : `${Math.round(soc)}%`}`);
+      }
+      const step = Math.min(16, 104 / (lines.length - 1));
+      const boxHeight = 26 + (lines.length - 1) * step, boxY = (top + bottom - boxHeight) / 2;
       this.querySelector('[data-selected-column]').innerHTML = column.price === undefined ? '' : `<rect x="${columnX+1.5}" y="${Math.min(yp(0),yp(column.price))}" width="${Math.max(1,columnEndX-columnX-3)}" height="${Math.max(2,Math.abs(yp(0)-yp(column.price)))}" rx="5" fill="none" stroke="#fff" stroke-width="2"/>`;
-      this.querySelector('[data-tooltip]').innerHTML = `<rect x="${bx}" y="24" width="${boxWidth}" height="90" rx="5" fill="#15294a" fill-opacity=".72" stroke="#8fa9c4" stroke-opacity=".4"/>${lines.map((line,i) => `<text x="${bx+7}" y="${39+i*16}" font-size="10" fill="${i === 2 ? '#dc8be1' : i === 3 ? '#ffda37' : '#e8eef8'}">${this.escape(line)}</text>`).join('')}`;
+      this.querySelector('[data-tooltip]').innerHTML = `<rect x="${bx}" y="${boxY}" width="${boxWidth}" height="${boxHeight}" rx="5" fill="#15294a" fill-opacity=".72" stroke="#8fa9c4" stroke-opacity=".4"/>${lines.map((line,i) => `<text x="${bx+7}" y="${boxY+15+i*step}" font-size="10" fill="${i === 2 ? '#dc8be1' : i === 3 ? '#ffda37' : '#e8eef8'}">${this.escape(line)}</text>`).join('')}`;
     };
     this.querySelector('ha-card').addEventListener('pointerdown', event => {
       if (this._miniSelected !== undefined) {
