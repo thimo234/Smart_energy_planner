@@ -306,10 +306,16 @@ async def _async_setup_household(hass, entry):
     await _async_register_frontend(hass)
     shared = SharedSources()
     children = {}
-    config = {**entry.data, **entry.options}
-    if config.get('pv_count'):
+    from .household import migrate_household_solar, solar_device
+    migrate_household_solar(hass, entry, er.async_get(hass), dr.async_get(hass))
+    device = solar_device(entry)
+    if device:
         from .solar_source import SolarSource
-        shared.solar = SolarSource(hass, config)
+        shared.solar = SolarSource(hass, device.data)
+        shared.solar.subentry_id = device.subentry_id
+        shared.solar.title = device.title
+        shared.solar.primary = any(s.subentry_type == 'battery' and s.data.get('solar_subentry_id') == device.subentry_id
+                                   for s in entry.subentries.values())
         solar_sources = hass.data.setdefault(f'{DOMAIN}_solar', {})
         solar_sources[entry.entry_id] = shared.solar
         entry.async_on_unload(lambda: solar_sources.pop(entry.entry_id, None))

@@ -24,7 +24,298 @@ def sub(identity='child', kind='battery', **data):
     return NS(subentry_id=identity, subentry_type=kind, title=identity, data=data)
 
 
+def interrupt_solar_cleanup(parent, *, data, options=None):
+    if options is not None:
+        raise RuntimeError('interrupted')
+    parent.data = data
+
+
+class SolarMigrationTest(unittest.TestCase):
+    def setUp(self):
+        from unittest.mock import patch
+        self.home = entry(pv_count=1, pv_primary=False, pv_roofs=[dict(panels=10)], total_energy_sensor='sensor.house',
+                          solar_energy_sensor='sensor.a', solcast_today_sensor='sensor.sun')
+        self.home.subentries['b'] = sub('b', total_energy_sensor='sensor.house')
+        self.api = NS(async_get_entry=lambda _: self.home,
+                      async_add_subentry=Mock(side_effect=lambda p, s: p.subentries.update({s.subentry_id: s})),
+                      async_update_subentry=Mock(side_effect=lambda p, s, data: setattr(s, 'data', data)),
+                      async_update_entry=Mock(side_effect=lambda p, **kw: vars(p).update(kw)))
+        sun = NS(entity_id='sensor.new', state='8', attributes={'estimate': 8})
+        self.hass = NS(config_entries=self.api, states=NS(async_all=lambda *_: [sun],
+                       get=lambda key: sun if key == sun.entity_id else None))
+        self.registry = NS(entities={})
+        self.devices = NS(devices={})
+        factory = NS(ConfigSubentry=lambda **kwargs: NS(subentry_id='pv', **kwargs))
+        modules = patch.dict('sys.modules', {'homeassistant.config_entries': factory})
+        modules.start()
+        self.addCleanup(modules.stop)
+
+    def migrate(self):
+        from custom_components.smart_energy_planner.household import migrate_household_solar
+        migrate_household_solar(self.hass, self.home, self.registry, self.devices)
+
+    def restart(self):
+        for item in (self.home, *self.home.subentries.values()):
+            item.data = json.loads(json.dumps(dict(item.data)))
+        self.migrate()
+
+    def edit_battery(self):
+        from test_household_flows import load_flow
+        flow = load_flow().PlannerSubentryFlow()
+        flow.hass, flow.handler, flow.context = self.hass, ('home', 'battery'), {'subentry_id': 'b'}
+        asyncio.run(flow.async_step_reconfigure())
+        result = asyncio.run(flow.async_step_configure(dict(solar_forecast='sensor.new',
+                                                          total_energy_sensor='sensor.house')))
+        self.assertEqual(result['reason'], 'reconfigure_successful')
+
+    def test_demand_only_keeps_independent_overview_after_cleanup(self):
+        from custom_components.smart_energy_planner.household import household_overview, SOLAR_FIELDS
+        self.home = entry(solcast_today_sensor='sensor.sun', solar_energy_sensor='sensor.a')
+        self.home.options = dict(solcast_tomorrow_sensor='sensor.next')
+        self.migrate()
+        self.restart()
+        self.assertFalse(SOLAR_FIELDS.intersection({**self.home.data, **self.home.options}))
+        self.assertFalse(self.home.subentries)
+        self.home.subentries['other'] = sub('other', solcast_today_sensor='sensor.different')
+        overview = household_overview(self.home).data
+        self.assertEqual(overview.get('solcast_today_sensor'), 'sensor.sun')
+        self.assertEqual(overview.get('solcast_tomorrow_sensor'), 'sensor.next')
+        self.assertEqual(overview.get('solar_energy_sensor'), 'sensor.a')
+
+    def interrupt_after_first_battery_and_delete_solar(self):
+        self.home.data['pv_primary'] = True
+        self.home.subentries['second'] = sub('second')
+        update = self.api.async_update_subentry.side_effect
+
+        def interrupt(parent, child, data):
+            update(parent, child, data)
+            raise RuntimeError('interrupted')
+
+        self.api.async_update_subentry.side_effect = interrupt
+        with self.assertRaises(RuntimeError):
+            self.migrate()
+        self.api.async_update_subentry.side_effect = update
+        self.assertEqual(self.home.subentries['b'].data['solar_subentry_id'], 'pv')
+        self.assertNotIn('solar_subentry_id', self.home.subentries['second'].data)
+        del self.home.subentries['pv']
+
+    def assert_original_selection(self):
+        from custom_components.smart_energy_planner.household import household_overview
+        self.assertEqual(self.home.data, dict(planner_kind='household', total_energy_sensor='sensor.house',
+                                              _overview_solar={'solar_subentry_id': 'pv'}))
+        bindings = planner_bindings(self.home)
+        self.assertEqual(len(bindings), 2)
+        for binding in [*bindings, household_overview(self.home)]:
+            self.assertEqual(binding.data['solar_subentry_id'], 'pv')
+            self.assertNotIn('solar_energy_sensor', binding.data)
+            self.assertNotIn('solcast_today_sensor', binding.data)
+
+    def test_retry_after_first_battery_does_not_recreate_deleted_solar(self):
+        self.interrupt_after_first_battery_and_delete_solar()
+        self.restart()
+        self.api.async_add_subentry.assert_called_once()
+        self.assertNotIn('pv', self.home.subentries)
+        self.assert_original_selection()
+
+    def test_retry_after_first_battery_does_not_select_replacement(self):
+        self.interrupt_after_first_battery_and_delete_solar()
+        self.home.subentries['new'] = sub('new', 'solar', solar_energy_sensor='sensor.other')
+        self.restart()
+        self.assert_original_selection()
+
+    def test_retry_during_ownership_move_does_not_bind_replacement(self):
+        entity = NS(config_entry_id='home', config_subentry_id=None,
+                    unique_id='home_solar_today', entity_id='sensor.renamed')
+        device = NS(id='d', identifiers={(DOMAIN, 'home_solar')}, config_entries_subentries={'home': {None}})
+        self.registry = NS(entities={'e': entity}, async_update_entity=Mock(side_effect=RuntimeError('stop')))
+        self.devices = NS(devices={'d': device}, async_update_device=Mock())
+        with self.assertRaises(RuntimeError):
+            self.migrate()
+        del self.home.subentries['pv']
+        self.home.subentries['new'] = sub('new', 'solar', solar_energy_sensor='sensor.other')
+        self.registry.async_update_entity = Mock()
+        self.restart()
+        self.registry.async_update_entity.assert_not_called()
+        self.devices.async_update_device.assert_not_called()
+        self.assertEqual(self.home.data['_overview_solar'], {'solcast_today_sensor': 'sensor.sun'})
+        self.assertNotIn('solar_energy_sensor', self.home.subentries['b'].data)
+
+    def test_retry_respects_explicit_solcast_edit_after_local_assignment(self):
+        self.home.data['pv_primary'] = True
+        finish = self.api.async_update_entry.side_effect
+        self.api.async_update_entry.side_effect = interrupt_solar_cleanup
+        with self.assertRaises(RuntimeError):
+            self.migrate()
+        self.assertEqual(self.home.subentries['b'].data['solar_subentry_id'], 'pv')
+        self.edit_battery()
+        self.api.async_update_entry.side_effect = finish
+        self.restart()
+        battery = planner_bindings(self.home)[0].data
+        self.assertNotIn('solar_subentry_id', battery)
+        self.assertEqual(battery.get('solcast_today_sensor'), 'sensor.new')
+        self.assertEqual(self.overview_total(), 3)
+
+    def overview_total(self):
+        from datetime import datetime, timezone
+        from custom_components.smart_energy_planner.household import household_overview
+        from custom_components.smart_energy_planner.smart_overview import async_overview_metrics, RUNTIME_STATE
+        overview = household_overview(self.home)
+        config = overview.data
+        local = NS(subentry_id='pv', primary=False, current=lambda _: dict(today=3), windows=lambda _: [])
+        hass = NS(states={'sensor.sun': NS(state='8', attributes={})}, data={RUNTIME_STATE: {overview.entry_id: {}}})
+        coordinator = NS(hass=hass, planner_entry=overview, _config=config, _config_entity_id=config.get,
+                         shared_sources=NS(solar=local), _async_persist_runtime_state=AsyncMock())
+        result = NS(status='unavailable', estimated_hourly_home_demand=[])
+        metrics = asyncio.run(async_overview_metrics(coordinator, datetime(2026, 1, 1, tzinfo=timezone.utc), result))
+        return metrics['estimated_solar_today']
+
+    def test_comparison_device_does_not_replace_primary_solcast(self):
+        self.migrate()
+        self.home.subentries.pop('b')
+        self.restart()
+        self.assertEqual(self.overview_total(), 8)
+
+    def test_generation_meter_follows_device_and_not_stale_battery_copy(self):
+        from custom_components.smart_energy_planner.household import household_overview
+        self.migrate()
+        self.assertNotIn('solar_energy_sensor', self.home.subentries['b'].data)
+        self.home.subentries['pv'].data = dict(self.home.subentries['pv'].data, solar_energy_sensor='sensor.b')
+        self.home.subentries['b'].data['solar_energy_sensor'] = 'sensor.a'  # already migrated copy
+        self.restart()
+        self.assertEqual(planner_bindings(self.home)[0].data['solar_energy_sensor'], 'sensor.b')
+        self.assertEqual(household_overview(self.home).data['solar_energy_sensor'], 'sensor.b')
+        self.edit_battery()
+        self.assertNotIn('solar_energy_sensor', self.home.subentries['b'].data)
+        self.assertEqual(planner_bindings(self.home)[0].data['solar_energy_sensor'], 'sensor.b')
+
+    def test_dict_entity_selectors_normalized_on_migration_and_reconfigure(self):
+        from custom_components.smart_energy_planner.household import household_overview
+        self.home.data.update(solcast_today_sensor={'entity_id': 'sensor.sun'},
+                              solar_energy_sensor={'entity_id': 'sensor.a'})
+        self.migrate()
+        self.restart()
+        self.assertEqual(household_overview(self.home).data['solcast_today_sensor'], 'sensor.sun')
+        self.assertEqual(self.home.subentries['pv'].data['solar_energy_sensor'], 'sensor.a')
+        self.assertEqual(planner_bindings(self.home)[0].data['solcast_today_sensor'], 'sensor.sun')
+        self.home.subentries['b'].data['solcast_today_sensor'] = {'entity_id': 'sensor.sun'}
+        self.edit_battery()
+
+    def test_standalone_meter_and_solcast_edit_survive_interrupted_cleanup(self):
+        self.home = entry(total_energy_sensor='sensor.house', solcast_today_sensor='sensor.sun',
+                          solar_energy_sensor={'entity_id': 'sensor.a'})
+        self.home.subentries['b'] = sub('b')
+        finish = self.api.async_update_entry.side_effect
+        self.api.async_update_entry.side_effect = RuntimeError('interrupted')
+        with self.assertRaises(RuntimeError):
+            self.migrate()
+        self.edit_battery()
+        self.api.async_update_entry.side_effect = finish
+        self.restart()
+        self.api.async_update_subentry.assert_called_once()
+        battery = planner_bindings(self.home)[0].data
+        self.assertEqual(battery['solcast_today_sensor'], 'sensor.new')
+        self.assertEqual(battery['solar_energy_sensor'], 'sensor.a')
+
+    def test_dict_entity_selectors_already_on_battery(self):
+        from custom_components.smart_energy_planner.household import household_overview
+        home = entry()
+        home.subentries['b'] = sub('b', solcast_today_sensor={'entity_id': 'sensor.sun'})
+        self.assertEqual(household_overview(home).data['solcast_today_sensor'], 'sensor.sun')
+
+    def test_interrupted_ownership_move_resumes_without_rebinding_deleted_source(self):
+        for mapped in (False, True):
+            with self.subTest(mapped=mapped):
+                self.home = entry(pv_count=1, pv_primary=True, pv_roofs=[dict(panels=10)],
+                                  solcast_today_sensor='sensor.sun')
+                self.home.subentries['b'] = sub('b')
+                entity = NS(config_entry_id='home', config_subentry_id=None,
+                            unique_id='home_solar_today', entity_id='sensor.renamed')
+                device = NS(id='d', identifiers={(DOMAIN, 'home_solar')})
+                if mapped:
+                    device.config_entries_subentries = {'home': {None}, 'other': {'foreign'}}
+                else:
+                    device.config_entry_id, device.config_subentry_id = 'home', None
+                self.registry = NS(entities={'e': entity}, async_update_entity=Mock(
+                    side_effect=lambda identity, **kw: vars(entity).update(kw)))
+                self.devices = NS(devices={'d': device}, async_update_device=Mock(side_effect=RuntimeError('stop')))
+                with self.assertRaises(RuntimeError):
+                    self.migrate()
+                self.assertEqual(entity.config_subentry_id, 'pv')
+                def transfer(identity, *, new_config_entry_id, new_config_subentry_id):
+                    self.assertEqual((identity, new_config_entry_id, new_config_subentry_id), ('d', 'home', 'pv'))
+                    if mapped:
+                        device.config_entries_subentries['home'] = {new_config_subentry_id}
+                    else:
+                        device.config_subentry_id = new_config_subentry_id
+                self.devices.async_update_device.side_effect = transfer
+                self.restart()
+                self.restart()
+                self.registry.async_update_entity.assert_called_once_with('sensor.renamed',
+                    config_entry_id='home', config_subentry_id='pv')
+                self.assertEqual(self.devices.async_update_device.call_count, 2)
+                if mapped:
+                    self.assertEqual(device.config_entries_subentries, {'home': {'pv'}, 'other': {'foreign'}})
+                else:
+                    self.assertEqual(device.config_subentry_id, 'pv')
+                del self.home.subentries['pv']
+                self.home.subentries['new'] = sub('new', 'solar', solar_energy_sensor='sensor.other')
+                self.restart()
+                battery = planner_bindings(self.home)[0].data
+                self.assertEqual(battery['solar_subentry_id'], 'pv')
+                self.assertNotIn('solcast_today_sensor', battery)
+                self.assertNotIn('solar_energy_sensor', battery)
+
+
 class CompositionTest(unittest.TestCase):
+    def test_move_solar_to_subentry_resumes_after_partial_migration(self):
+        from custom_components.smart_energy_planner.household import migrate_household_solar
+        from unittest.mock import patch
+        home = entry(pv_count=1, pv_primary=False, solar_energy_sensor='sensor.pv',
+                     pv_roofs=[dict(panels=10, wp=400, tilt=90, orientation=180)],
+                     solcast_today_sensor='sensor.sun', price_sensor='sensor.price')
+        home.options = dict(pv_primary=True, pv_limit=3500)
+        home.subentries = {'a': sub('a'), 'b': sub('b', solcast_today_sensor='sensor.stale')}
+        def add(parent, child):
+            parent.subentries[child.subentry_id] = child
+        def update(parent, child, data):
+            child.data = data
+        def finish(parent, data, options):
+            parent.data, parent.options = data, options
+        api = NS(async_add_subentry=Mock(side_effect=add), async_update_subentry=Mock(side_effect=update),
+                 async_update_entry=Mock(side_effect=interrupt_solar_cleanup))
+        registry = NS(entities={'pv': NS(config_entry_id='home', config_subentry_id=None,
+            unique_id='home_solar_today', entity_id='sensor.custom')}, async_update_entity=Mock())
+        devices = NS(devices={}, async_update_device=Mock())
+        with patch.dict('sys.modules', {'homeassistant.config_entries': NS(
+                ConfigSubentry=lambda **kwargs: NS(subentry_id='pv', **kwargs))}):
+            with self.assertRaises(RuntimeError):
+                migrate_household_solar(NS(config_entries=api), home, registry, devices)
+            api.async_update_entry.side_effect = finish
+            for child in home.subentries.values():
+                child.data = json.loads(json.dumps(dict(child.data)))
+            for _ in range(2):
+                migrate_household_solar(NS(config_entries=api), home, registry, devices)
+        api.async_add_subentry.assert_called_once()
+        self.assertEqual(home.options, {})
+        self.assertEqual(home.data, dict(planner_kind='household', price_sensor='sensor.price',
+                                         _overview_solar={'solar_subentry_id': 'pv'}))
+        self.assertEqual(home.subentries['pv'].data['pv_limit'], 3500)
+        self.assertEqual(home.subentries['pv'].data['pv_roofs'][0]['tilt'], 90)
+        self.assertEqual(len(planner_bindings(home)), 2)
+        for binding in planner_bindings(home):
+            self.assertEqual(binding.data['solar_subentry_id'], 'pv')
+            self.assertNotIn('solcast_today_sensor', binding.data)
+        registry.async_update_entity.assert_called_with('sensor.custom', config_entry_id='home', config_subentry_id='pv')
+
+    def test_external_source_survives_household_migration(self):
+        from custom_components.smart_energy_planner.household import migrate_household_solar
+        home = entry(solcast_today_sensor='sensor.sun', solcast_tomorrow_sensor='sensor.next')
+        home.subentries = {'a': sub('a'), 'b': sub('b', 'price_window')}
+        api = NS(async_update_subentry=lambda p, s, data: setattr(s, 'data', data), async_update_entry=Mock())
+        migrate_household_solar(NS(config_entries=api), home, None, None)
+        self.assertEqual(home.subentries['a'].data['solcast_tomorrow_sensor'], 'sensor.next')
+        self.assertNotIn('solcast_today_sensor', home.subentries['b'].data)
+
     def test_contract_migration_preserves_quarterly_for_all_household_children(self):
         home = entry(solar_energy_sensor='sensor.pv_total')
         home.subentries = {
@@ -39,7 +330,7 @@ class CompositionTest(unittest.TestCase):
         self.assertEqual(len(planner_bindings(home)), 3)
         for binding in planner_bindings(home):
             self.assertEqual(binding.data['price_resolution'], 'quarter_hourly')
-            self.assertEqual(binding.data['solar_energy_sensor'], 'sensor.pv_total')
+            self.assertNotIn('solar_energy_sensor', binding.data)
             self.assertNotIn('battery_enabled', binding.data)
         home.options = {'price_resolution':'hourly'}
         migrate_household_price_resolution(hass, home)
@@ -88,7 +379,7 @@ class CompositionTest(unittest.TestCase):
         home = entry(price_sensor='sensor.a', total_energy_sensor='sensor.house')
         old = entry('legacy', 'battery', price_sensor={'entity_id': 'sensor.a'},
                     total_energy_sensor='sensor.other', solcast_today_sensor='sensor.sun')
-        self.assertEqual(set(adoption_conflicts(home, old)), {'total_energy_sensor', 'solcast_today_sensor'})
+        self.assertEqual(set(adoption_conflicts(home, old)), {'total_energy_sensor'})
         self.assertEqual(old.data['total_energy_sensor'], 'sensor.other')
 
     def test_conflict_defaults_match_runtime_export_tariff(self):

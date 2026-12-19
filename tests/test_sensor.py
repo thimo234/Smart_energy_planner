@@ -637,14 +637,31 @@ class HomeDemandDetailsTest(unittest.TestCase):
 
 
 class LocalSolarSensorTest(unittest.TestCase):
+    def test_solar_device_translations_and_angle_help(self):
+        import json
+        from pathlib import Path
+        root = Path(__file__).resolve().parents[1] / 'custom_components' / 'smart_energy_planner'
+        for path in ('strings.json', 'translations/en.json', 'translations/nl.json'):
+            with self.subTest(path=path):
+                labels = json.loads((root / path).read_text(encoding='utf-8'))
+                for section, step in (('config', 'user'), ('options', 'init')):
+                    self.assertNotIn('roof', labels[section]['step'])
+                    self.assertNotIn('pv_count', labels[section]['step'][step]['data'])
+                devices = labels['config_subentries']
+                self.assertIn('solar_forecast', devices['battery']['step']['configure']['data'])
+                help_text = devices['solar']['step']['roof']['data_description']
+                self.assertIn('90° vertica', help_text['tilt'])
+                self.assertIn('180° zuid' if 'nl.json' in path else '180° south', help_text['orientation'])
+
     def test_quarter_data_on_separate_device(self):
         from custom_components.smart_energy_planner import sensor
         now = sensor.dt_util.now()
         current = int(now.timestamp()) // 900 * 900
-        source = types.SimpleNamespace(primary=False, listeners=set(), fetched=current,
+        source = types.SimpleNamespace(title='Dak garage', subentry_id='pv', primary=False, listeners=set(), fetched=current,
             current=lambda at: dict(today=2.1, samples=5, quarters={current: .12, current+86400*2: .4}))
         entity = sensor.LocalSolarSensor('house', source, 'today', 'Today', 'kWh')
         self.assertIn((sensor.DOMAIN, 'house_solar'), entity._attr_device_info['identifiers'])
+        self.assertEqual(entity._attr_device_info['name'], 'Dak garage')
         self.assertAlmostEqual(entity.native_value, 2.1)
         self.assertEqual(len(entity.extra_state_attributes['quarters']), 1)
         source.current = lambda at: None

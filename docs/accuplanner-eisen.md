@@ -660,12 +660,14 @@ de winsteis bij onbekende voorraad, teruglevering of nieuw ingekochte energie.
   waarden van deze drie instellingen. SOC-reserves, fysieke limieten en
   winstvoorwaarden blijven van toepassing.
 - Stel het contractinterval (uur of kwartier) één keer in bij de hoofdsetup.
-  Gebruik de gekozen weerentiteit voor buitentemperatuur. Een optionele
-  cumulatieve zonneproductiemeter levert de gemeten historie op de kaart;
-  Solcast blijft standaard de prognosebron. Optioneel apparaat Zonneprognose:
-  - Kies in de huishoudinstellingen 1–8 dakvlakken (0 = uit). Vul per vlak
-    het aantal panelen, Wp per paneel, helling vanaf horizontaal en richting
-    (0° noord, 90° oost, 180° zuid, 270° west) in. Geef zo nodig de gezamenlijke
+  Gebruik de gekozen weerentiteit voor buitentemperatuur. Zonneprognose is een
+  apart apparaat, net als de accu en het prijsblok. Geen zonnevelden of
+  bronkeuze in de huishoudconfiguratie. Migreer bestaande instellingen met
+  behoud van sensoridentiteiten, leerhistorie en de eerder gekozen bron.
+  - Kies op het apparaat 1–8 dakvlakken. Vul per vlak het aantal panelen en Wp
+    per paneel in. Leg bij de velden uit: helling vanaf horizontaal (0° plat,
+    90° verticaal) en kijkrichting (0° noord, 90° oost, 180° zuid, 270° west).
+    Geef zo nodig de gezamenlijke
     omvormergrens in W op (0 = geen grens). Gebruik een cumulatieve productiemeter
     van alle vlakken in Wh of kWh met `state_class` `total` of `total_increasing`,
     niet de teruglevering aan het net. Alleen zulke meters zijn selecteerbaar
@@ -676,10 +678,10 @@ de winsteis bij onbekende voorraad, teruglevering of nieuw ingekochte energie.
     De berekening levert W nu en kwartieren in kWh voor vandaag, morgen en
     overmorgen plus het resterende deel van vandaag. Dagtotaal is een actuele
     prognose voor de hele dag, niet de gemeten productie.
-  - Laat de lokale bron eerst naast Solcast draaien of kies haar expliciet voor
-    de planning. Een huishouden met accu moet bij elke wijziging de lokale
-    prognose als hoofdbron kiezen of de Solcast-sensor voor vandaag opgeven.
-    Dakvlakken voor alleen vergelijking volstaan niet. Een geldig Solcast-
+  - Kies per accu naast de verbruiksprognose het zonneapparaat op naam of de
+    Solcast-sensor van vandaag (morgen optioneel). Een vergelijkingssensor
+    bepaalt nooit de bronkeuze. Bij een verdwenen gekozen apparaat wacht de
+    accu op een expliciete nieuwe keuze. Een geldig Solcast-
     dagtotaal (`estimate`) kan de planner zoals voorheen over de dag verdelen;
     dat is geen uurprognose voor de vergelijking. Een eerder gekoppeld en nu
     verweesd accuarchief zonder zonnebron blijft na bevestiging herstelbaar.

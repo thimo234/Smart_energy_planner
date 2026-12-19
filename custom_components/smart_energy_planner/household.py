@@ -26,6 +26,86 @@ _GROUP_SOURCES = '_price_window_group_sources'
 _RETIRED_SOURCES = '_price_window_retired_sources'
 
 
+def solar_device(parent):
+    return next((s for s in getattr(parent, 'subentries', {}).values() if s.subentry_type == 'solar'), None)
+
+
+_OVERVIEW_SOLAR = '_overview_solar'
+_SOLAR_MIGRATION_ID = '_solar_migration_id'
+SOLAR_MIGRATED = '_solar_migrated'
+SOLAR_METERS = ('solcast_today_sensor', 'solcast_tomorrow_sensor', 'solar_energy_sensor')
+SOLAR_FIELDS = frozenset((*SOLAR_METERS, 'pv_count', 'pv_roofs', 'pv_primary', 'pv_limit'))
+
+
+def migrate_household_solar(hass, parent, registry, devices):
+    """Move v1 sources before setup. Clear the old keys last so interrupted moves retry."""
+    old = merged_data(parent)
+    if not SOLAR_FIELDS.intersection(old):
+        return
+    for key in SOLAR_METERS:
+        if key in old:
+            old[key] = _source_value(old, key)
+    api = hass.config_entries
+    # A deleted destination remains selected until explicit reselection. Only
+    # the original live subentry may receive registry ownership on retry.
+    solar_id = parent.data.get(_SOLAR_MIGRATION_ID)
+    solar = parent.subentries.get(solar_id) if solar_id else solar_device(parent)
+    if not solar_id and not solar and old.get('pv_count') and old.get('pv_roofs'):
+        from types import MappingProxyType
+        from homeassistant.config_entries import ConfigSubentry
+        data = {k: v for k, v in old.items() if k in SOLAR_FIELDS and k != 'pv_primary'}
+        data['planner_name'] = 'Zonneprognose'
+        solar = ConfigSubentry(data=MappingProxyType(data), subentry_type='solar',
+                               title=data['planner_name'], unique_id=None)
+        api.async_add_subentry(parent, solar)
+    if solar and not solar_id:
+        solar_id = solar.subentry_id
+        api.async_update_entry(parent, data={**parent.data, _SOLAR_MIGRATION_ID: solar_id})
+    if solar and solar.subentry_type == 'solar':
+        for entity in list(registry.entities.values()):
+            if (entity.config_entry_id == parent.entry_id and entity.config_subentry_id is None
+                    and entity.unique_id.startswith(parent.entry_id + '_solar_')):
+                registry.async_update_entity(entity.entity_id, config_entry_id=parent.entry_id,
+                                             config_subentry_id=solar.subentry_id)
+        for device in list(devices.devices.values()):
+            if (DOMAIN, parent.entry_id + '_solar') not in device.identifiers:
+                continue
+            if hasattr(device, 'config_entries_subentries'):
+                owners = device.config_entries_subentries.get(parent.entry_id, set())
+                if None in owners:
+                    devices.async_update_device(device.id, new_config_entry_id=parent.entry_id,
+                                                new_config_subentry_id=solar.subentry_id)
+            elif device.config_entry_id == parent.entry_id and device.config_subentry_id is None:
+                devices.async_update_device(device.id, new_config_entry_id=parent.entry_id,
+                                            new_config_subentry_id=solar.subentry_id)
+    # Keep the overview's original choice even without any battery. The device
+    # owns its production meter; only standalone meters need a persisted copy.
+    if solar_id and old.get('pv_primary'):
+        overview = {'solar_subentry_id': solar_id}
+    else:
+        overview = {k: old[k] for k in SOLAR_METERS if old.get(k)}
+        if solar_id:
+            overview.pop('solar_energy_sensor', None)
+    for child in list(parent.subentries.values()):
+        if (child.subentry_type != 'battery' or child.data.get(SOLAR_MIGRATED)
+                or child.data.get('solar_subentry_id')):
+            continue
+        data = dict(child.data)
+        if 'solar_subentry_id' in overview:
+            for key in SOLAR_METERS:
+                data.pop(key, None)
+        elif solar_id:
+            data.pop('solar_energy_sensor', None)
+        # Commit the marker alongside the choice, not during parent cleanup.
+        api.async_update_subentry(parent, child, data={**data, **overview, SOLAR_MIGRATED: True})
+    parent_data = {k: v for k, v in parent.data.items() if k not in SOLAR_FIELDS}
+    parent_data.pop(_SOLAR_MIGRATION_ID, None)
+    if overview:
+        parent_data[_OVERVIEW_SOLAR] = overview
+    api.async_update_entry(parent, data=parent_data,
+                           options={k: v for k, v in parent.options.items() if k not in SOLAR_FIELDS})
+
+
 def price_window_source_retired(entry, subentry_id):
     """Source ownership survives deletion of its authoritative destination."""
     return (subentry_id in entry.data.get(_RETIRED_SOURCES, {})
@@ -214,7 +294,20 @@ class PlannerBinding:
     @property
     def data(self):
         shared = merged_data(self.parent)
-        return {**child_data(self.subentry.data),
+        data = child_data(self.subentry.data)
+        if self.subentry.subentry_type == 'battery':
+            selected = data.get('solar_subentry_id')
+            for key in SOLAR_METERS:
+                if selected:
+                    data.pop(key, None)
+                elif key in data:
+                    data[key] = _source_value(data, key)
+            # Measured production is independent of the selected forecast, but
+            # a missing local ID must never silently bind to a replacement.
+            device = solar_device(self.parent)
+            if device and (not selected or selected == device.subentry_id):
+                data['solar_energy_sensor'] = _source_value(device.data, 'solar_energy_sensor')
+        return {**data,
                 **{k: v for k, v in shared.items() if k in SHARED_SOURCE_KEYS},
                 CONF_PLANNER_KIND: self.subentry.subentry_type}
 
@@ -253,6 +346,17 @@ class HouseholdOverview:
             data[CONF_TOTAL_ENERGY_SENSOR] = settings[CONF_TOTAL_ENERGY_SENSOR]
         if CONF_DEMAND_ENERGY_SENSORS not in data and data.get(CONF_DEMAND_DEVICES):
             data[CONF_DEMAND_ENERGY_SENSORS] = [r['entity_id'] for r in data[CONF_DEMAND_DEVICES]]
+        if binding := self.parent.data.get(_OVERVIEW_SOLAR):
+            data.update(binding)
+        else:
+            for key in SOLAR_METERS:
+                values = {_source_value(s.data, key) for s in getattr(self.parent, 'subentries', {}).values()
+                          if s.subentry_type == 'battery' and not s.data.get('solar_subentry_id')}
+                if len(values) == 1:
+                    data[key] = values.pop()
+        device = solar_device(self.parent)
+        if device and data.get('solar_subentry_id', device.subentry_id) == device.subentry_id:
+            data['solar_energy_sensor'] = _source_value(device.data, 'solar_energy_sensor')
         return {**data, CONF_PLANNER_KIND: PLANNER_KIND_DEMAND}
 
     def async_on_unload(self, func):
@@ -364,6 +468,8 @@ def planner_bindings(entry):
         return [entry]
     result = []
     for subentry in entry.subentries.values():
+        if subentry.subentry_type == 'solar':
+            continue
         if price_window_source_retired(entry, subentry.subentry_id):
             continue
         if subentry.subentry_type == 'price_window' and PRICE_WINDOW_MEMBERS in subentry.data:

@@ -13,8 +13,7 @@ PLANNER_KIND_HOUSEHOLD = "household"
 # Only the household owns these keys; planner policy remains child-local.
 SHARED_SOURCE_KEYS = frozenset({
     "price_sensor", "export_price_sensor", "export_price_tax_deduction",
-    "solcast_today_sensor", "solcast_tomorrow_sensor", "total_energy_sensor",
-    "weather_entity", "solar_energy_sensor", "price_resolution",
+    "total_energy_sensor", "weather_entity", "price_resolution",
 })
 CONF_PLANNER_NAME = "planner_name"
 CONF_PLANNER_KIND = "planner_kind"

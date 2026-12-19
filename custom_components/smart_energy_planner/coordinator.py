@@ -1066,7 +1066,7 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
             solar_sensor = self._config_entity_id(CONF_SOLCAST_TODAY_SENSOR)
             solar_tomorrow_sensor = self._config_entity_id(CONF_SOLCAST_TOMORROW_SENSOR)
             local = getattr(getattr(self, 'shared_sources', None), 'solar', None)
-            use_local = planner_kind == PLANNER_KIND_BATTERY and local and local.primary
+            use_local = planner_kind == PLANNER_KIND_BATTERY and bool(self._config.get('solar_subentry_id'))
             if use_local:
                 solar_sensor = solar_tomorrow_sensor = None
             total_energy_sensor = self._config_entity_id(CONF_TOTAL_ENERGY_SENSOR)
@@ -1111,7 +1111,7 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
             if use_local:
                 source_status.pop('solcast_today_sensor', None)
                 source_status.pop('solcast_tomorrow_sensor', None)
-                local_result = local.current(now)
+                local_result = (local.current(now) if local and local.subentry_id == self._config['solar_subentry_id'] else None)
                 source_status['local_solar'] = 'ok' if local_result else 'forecast_unavailable'
                 if not local_result:
                     self._invalidate_battery_replan()
@@ -1256,7 +1256,7 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                 all_solar_windows.extend(fallback_tomorrow_windows)
             solar_windows = merge_solar_windows(solar_windows)
             all_solar_windows = merge_solar_windows(all_solar_windows)
-            if use_local:
+            if use_local and local:
                 solar_forecast = local_result['today']
                 solar_tomorrow_forecast = local_result['tomorrow']
                 all_solar_windows = local.windows(now)

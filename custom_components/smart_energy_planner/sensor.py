@@ -92,7 +92,7 @@ async def async_setup_entry(
             ('remaining', 'Resterend vandaag', 'kWh'), ('tomorrow', 'Morgen', 'kWh'),
             ('day_after', 'Overmorgen', 'kWh'), ('factor', 'Leerfactor', None),
             ('mae', 'Gemiddelde absolute uurfout', 'kWh'), ('reliability', 'Kwaliteitsscore', '%'),
-        )])
+        )], config_subentry_id=source.subentry_id)
 
 
 class LocalSolarSensor(SensorEntity):
@@ -107,7 +107,7 @@ class LocalSolarSensor(SensorEntity):
         self._attr_native_unit_of_measurement = unit
         self._attr_unique_id = f'{entry_id}_solar_{key}'
         self._attr_device_info = {
-            'identifiers': {(DOMAIN, entry_id + '_solar')}, 'name': 'Zonneprognose',
+            'identifiers': {(DOMAIN, entry_id + '_solar')}, 'name': source.title,
             'manufacturer': 'Smart Energy Planner', 'via_device': (DOMAIN, entry_id),
         }
 
@@ -514,8 +514,7 @@ class BatteryStrategySensor(BatteryPlannerSensor):
                 'battery_soc_sensor')
         sources = {key: value for key in keys
                    if (value := _configured_source_entity(self.coordinator, key))}
-        local = getattr(getattr(self.coordinator, 'shared_sources', None), 'solar', None)
-        if local and local.primary:
+        if getattr(self.coordinator, '_config', {}).get('solar_subentry_id'):
             sources.pop('solcast_today_sensor', None)
             sources.pop('solcast_tomorrow_sensor', None)
         attributes = super().extra_state_attributes | {

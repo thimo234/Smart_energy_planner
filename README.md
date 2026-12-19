@@ -5,7 +5,7 @@
 Smart Energy Planner is a Home Assistant custom integration for:
 
 - dynamic energy prices from a Nord Pool sensor
-- Solcast solar forecast for today
+- Solar forecast device or Solcast forecast for today
 - optional home battery capacity and charge/discharge limits
 
 The integration exposes planner sensors that can be used in automations to shift loads to cheaper and greener moments.
@@ -17,7 +17,7 @@ Create one household configuration and add battery, price-window and consumption
 - Full UI configuration through a config flow
 - Reads hourly Nord Pool price blocks from an existing sensor
 - Supports Nord Pool quarter-hour price blocks from `raw_today` and `raw_tomorrow`
-- Uses Solcast daily forecast and `detailedHourly` production windows
+- Uses learned local solar production windows or Solcast forecast data
 - Adds optional battery-aware strategy recommendations
 
 ## Configuration
@@ -30,7 +30,7 @@ on the hardware. The planner no longer reads fault codes, inverter status
 or mode sensors. A forecast is not confirmation of delivery: without
 feedback a start attempt expires and is not renewed on the same reading.
 
-Add the integration from the Home Assistant UI and create a household, for example `Energieplanner Thuis`. Configure the shared import price sensor, optional export price sensor and export tax deduction, total home energy meter, Solcast forecasts for today/tomorrow there. Optional external consumption forecasts remain battery-specific. The total home meter must measure cumulative energy in kWh, not instantaneous power in W.
+Add the integration from the Home Assistant UI and create a household, for example `Energieplanner Thuis`. Configure the shared import price sensor, optional export price sensor and export tax deduction, and total home energy meter there. Select the solar forecast and optional external consumption forecast per battery. The total home meter must measure cumulative energy in kWh, not instantaneous power in W.
 
 From this household, add one or more config subentries:
 
@@ -77,9 +77,19 @@ household settings. All household planners use it. If old planners used differen
 intervals, verify the household setting after updating. A unanimous saved interval
 is preserved.
 
-The household form accepts an optional cumulative solar generation meter (kWh or
-Wh). The dashboard uses it for measured solar history; Solcast remains the
-forecast source. An explicit card-level `solar_entity` still overrides the meter.
+Add **Solar forecast** as a separate device alongside the battery and price
+window planners. Set the cumulative generation meter (Wh or kWh, not grid
+export), optional inverter limit and 1–8 roof planes. For each plane enter the
+panel count, Wp per panel, tilt (0° flat, 90° vertical) and compass direction
+(0° north, 90° east, 180° south, 270° west). Open-Meteo receives the Home
+Assistant location rounded to two decimals. The forecast learns from measured
+production. An explicit card-level `solar_entity` overrides the meter.
+
+In each battery, choose **Solar production forecast** next to the demand
+forecast: the named device or today's Solcast sensor (tomorrow optional).
+Comparison sensors on the solar device never switch a battery's source.
+If the selected device is removed, select a new source before planning resumes.
+Existing household solar settings migrate automatically.
 
 Choose an optional weather entity for outdoor temperature history and forecasts.
 The planner reads temperature attributes from Recorder weather states and uses
@@ -192,7 +202,7 @@ duration can shorten blocks as before; increasing it never extends a locked bloc
 - `sensor.smart_energy_planner_battery_strategy`
 - `sensor.smart_energy_planner_estimated_home_demand_today`
 
-The sensors also expose extra attributes such as the next cheap window, the price spread for the current day, and the Solcast production forecast used by the planner.
+The sensors also expose extra attributes such as the next cheap window, the price spread for the current day, and the solar production forecast used by the planner.
 The estimated home demand sensor includes `estimated_hourly_home_demand` with a per-hour forecast for today.
 
 For Solcast, the planner works best with the sensor that exposes today's forecast total plus `detailedHourly`.

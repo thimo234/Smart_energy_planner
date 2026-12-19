@@ -200,7 +200,8 @@ async def async_overview_metrics(coordinator, now, result):
         runtime[WEEK_STATE] = week
 
     local = getattr(getattr(coordinator, 'shared_sources', None), 'solar', None)
-    if local and local.primary:
+    selected = config.get('solar_subentry_id')
+    if local and not entity(CONF_SOLCAST_TODAY_SENSOR) and (not selected or selected == local.subentry_id):
         forecast = local.current(now)
         solar_total = forecast['today'] if forecast else None
         solar = [(w.start, w.end, w.forecast_kwh) for w in local.windows(now)]

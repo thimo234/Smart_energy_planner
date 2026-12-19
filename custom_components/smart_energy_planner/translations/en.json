@@ -22,12 +22,7 @@
         "data": {
           "price_sensor": "Energy price sensor",
           "export_price_sensor": "Export price sensor",
-          "solcast_today_sensor": "Solcast solar forecast for today",
           "weather_entity": "Weather forecast (optional, hourly)",
-          "solar_energy_sensor": "Measured solar generation (optional, kWh or Wh)",
-          "pv_count": "Roof planes for local PV forecast (0 = off)",
-          "pv_limit": "Inverter AC limit in W (0 = unlimited)",
-          "pv_primary": "Use local PV forecast instead of Solcast",
           "price_resolution": "Energy contract price interval",
           "total_energy_sensor": "Total home energy sensor",
           "home_consumption_energy_sensor": "Energy meter for the home consumption forecast",
@@ -35,7 +30,6 @@
           "price_window_duration_hours": "Cheap block duration for the consumption forecast (hours)",
           "price_window_whole_hour_start": "Start the consumption forecast cheap block on the whole hour",
           "planner_name": "Name",
-          "solcast_tomorrow_sensor": "Solcast solar forecast for tomorrow",
           "export_price_tax_deduction": "Export price tax deduction (EUR/kWh)"
         },
         "data_description": {
@@ -54,7 +48,6 @@
           "battery_discharge_power_sensor": "Discharge power (optional, W)",
           "battery_discharged_energy_sensor": "Gross discharge meter (optional, kWh; step ≤ 0.1, lag ≤ 60 s)",
           "weather_entity": "Weather forecast (optional, hourly)",
-          "solar_energy_sensor": "Measured solar generation (optional, kWh or Wh)",
           "total_energy_sensor": "Total home energy sensor",
           "price_resolution": "Energy contract price interval",
           "price_window_type": "Price window type",
@@ -85,16 +78,6 @@
           "price_peak_min_duration_minutes": "Skip shorter future peak blocks instead of extending them. Default 60 minutes; 0 disables this filter. Active blocks are retained. Expensive peaks only."
         }
       },
-      "roof": {
-        "title": "Roof plane {index}",
-        "description": "Open-Meteo receives the HA location rounded to two decimals. Tilt from horizontal. Bearing: 0° north, 90° east, 180° south, 270° west.",
-        "data": {
-          "panels": "Number of panels",
-          "wp": "Wp per panel",
-          "tilt": "Tilt (°)",
-          "orientation": "Bearing (°)"
-        }
-      },
       "device": {
         "title": "Appliance consumption",
         "description": "Settings for {entity}. Energy and duration are learned from history. A fixed start or price block moves the learned profile; this does not control devices. For continuous heating, set a price-responsive fraction below 1 to keep the remaining clock-time base; 0 disables shifting. The fraction is configured, not inferred from current prices.",
@@ -117,9 +100,6 @@
       "unsupported_planner_kind": "This planner type is no longer supported. Remove this integration entry."
     },
     "error": {
-      "solar_source_required": "Select the Solcast sensor for today or keep local forecasting enabled for the battery.",
-      "pv_count_invalid": "Choose 1 to 8 roof planes for local forecasting.",
-      "pv_meter_required": "Select the cumulative production meter (Wh or kWh), not export, for learning.",
       "duplicate_energy_source": "The same meter is selected more than once.",
       "no_energy_sources": "Select a household total or appliance meters.",
       "price_sensor_required": "A price sensor is required for a cheapest block.",
@@ -141,10 +121,6 @@
           "battery_discharge_power_sensor": "Discharge power (optional, W)",
           "battery_discharged_energy_sensor": "Gross discharge meter (optional, kWh; step ≤ 0.1, lag ≤ 60 s)",
           "weather_entity": "Weather forecast (optional, hourly)",
-          "solar_energy_sensor": "Measured solar generation (optional, kWh or Wh)",
-          "pv_count": "Roof planes for local PV forecast (0 = off)",
-          "pv_limit": "Inverter AC limit in W (0 = unlimited)",
-          "pv_primary": "Use local PV forecast instead of Solcast",
           "total_energy_sensor": "Total home energy sensor",
           "home_consumption_energy_sensor": "Energy meter for the home consumption forecast",
           "price_resolution": "Energy contract price interval",
@@ -177,16 +153,6 @@
           "price_peak_min_duration_minutes": "Skip shorter future peak blocks instead of extending them. Default 60 minutes; 0 disables this filter. Active blocks are retained. Expensive peaks only."
         }
       },
-      "roof": {
-        "title": "Roof plane {index}",
-        "description": "Open-Meteo receives the HA location rounded to two decimals. Tilt from horizontal. Bearing: 0° north, 90° east, 180° south, 270° west.",
-        "data": {
-          "panels": "Number of panels",
-          "wp": "Wp per panel",
-          "tilt": "Tilt (°)",
-          "orientation": "Bearing (°)"
-        }
-      },
       "device": {
         "title": "Appliance consumption",
         "description": "Settings for {entity}. Energy and duration are learned from history. A fixed start or price block moves the learned profile; this does not control devices. For continuous heating, set a price-responsive fraction below 1 to keep the remaining clock-time base; 0 disables shifting. The fraction is configured, not inferred from current prices.",
@@ -209,9 +175,6 @@
       "unsupported_planner_kind": "This planner type is no longer supported. Remove this integration entry."
     },
     "error": {
-      "solar_source_required": "Select the Solcast sensor for today or keep local forecasting enabled for the battery.",
-      "pv_count_invalid": "Choose 1 to 8 roof planes for local forecasting.",
-      "pv_meter_required": "Select the cumulative production meter (Wh or kWh), not export, for learning.",
       "duplicate_energy_source": "The same meter is selected more than once.",
       "no_energy_sources": "Select a household total or appliance meters.",
       "price_sensor_required": "A price sensor is required for a cheapest block.",
@@ -222,7 +185,9 @@
   "config_subentries": {
     "battery": {
       "entry_type": "Battery planner",
-      "initiate_flow": {"user": "Add battery planner"},
+      "initiate_flow": {
+        "user": "Add battery planner"
+      },
       "step": {
         "user": {
           "title": "Battery planner",
@@ -240,12 +205,12 @@
         },
         "configure": {
           "title": "Battery planner",
-          "description": "Configure this planner’s own behaviour. Prices, total consumption and solar sources are inherited from the household.",
+          "description": "Prices and total consumption come from the household.",
           "data": {
             "battery_soc_sensor": "Battery state of charge sensor",
             "battery_apx_control": "Control APX 10 kWh (independent stops at 20% and 100%; off = preview only)",
-          "battery_discharge_power_sensor": "Discharge power (optional, W)",
-          "battery_discharged_energy_sensor": "Gross discharge meter (optional, kWh; step ≤ 0.1, lag ≤ 60 s)",
+            "battery_discharge_power_sensor": "Discharge power (optional, W)",
+            "battery_discharged_energy_sensor": "Gross discharge meter (optional, kWh; step ≤ 0.1, lag ≤ 60 s)",
             "price_resolution": "Energy contract price interval",
             "price_window_type": "Price window type",
             "price_window_duration_hours": "Contiguous price window duration (hours)",
@@ -262,7 +227,9 @@
             "demand_forecast_sensor": "Consumption forecast (optional)",
             "demand_energy_sensors": "Appliance energy meters",
             "price_peak_min_duration_minutes": "Minimum peak duration (minutes)",
-            "planner_name": "Name"
+            "planner_name": "Name",
+            "solar_forecast": "Solar production forecast",
+            "solcast_tomorrow_sensor": "Solcast only: tomorrow (optional)"
           },
           "data_description": {
             "price_peak_min_gap_hours": "Only for expensive price peaks. At least 0.25 hours off between blocks. Existing blocks remain locked.",
@@ -270,7 +237,8 @@
             "price_window_duration_hours": "Maximum duration for expensive peaks. Trim both flanks using the summit and following valley. Include later lower summits above the threshold in the same block. Active starts stay fixed. Cheap blocks keep their fixed duration.",
             "demand_forecast_sensor": "Select a standalone consumption forecast. It replaces internal demand estimation; the safety margin is applied once afterwards.",
             "demand_energy_sensors": "Select Wh/kWh counters (total or total_increasing), not power sensors. The optional household total includes these devices; only residual consumption is added.",
-            "price_peak_min_duration_minutes": "Skip shorter future peak blocks instead of extending them. Default 60 minutes; 0 disables this filter. Active blocks are retained. Expensive peaks only."
+            "price_peak_min_duration_minutes": "Skip shorter future peak blocks instead of extending them. Default 60 minutes; 0 disables this filter. Active blocks are retained. Expensive peaks only.",
+            "solar_forecast": "Choose the solar forecast device or today’s Solcast sensor. Add the solar forecast as a separate device first if it is missing."
           }
         },
         "device": {
@@ -286,7 +254,7 @@
           "data": {
             "start_time": "Fixed start time",
             "offset_hours": "Hours after cheapest block starts",
-          "shiftable_fraction": "Price-responsive fraction (0 = clock profile, 1 = full shift)",
+            "shiftable_fraction": "Price-responsive fraction (0 = clock profile, 1 = full shift)",
             "weekdays": "Active weekdays"
           }
         }
@@ -297,7 +265,8 @@
         "price_sensor_required": "A price sensor is required for a cheapest block.",
         "demand_source_required": "Select a household total or consumption forecast.",
         "unsupported_energy_meter": "Choose an available Wh/kWh energy counter with state_class total or total_increasing.",
-        "self_forecast": "A planner cannot use its own consumption forecast as a source."
+        "self_forecast": "A planner cannot use its own consumption forecast as a source.",
+        "solar_source_required": "Choose a solar forecast for this battery."
       },
       "abort": {
         "unsupported_planner_kind": "This planner type is not supported here.",
@@ -308,17 +277,24 @@
     },
     "price_window": {
       "entry_type": "Price window planner",
-      "initiate_flow": {"user": "Add price window planner"},
+      "initiate_flow": {
+        "user": "Add price window planner"
+      },
       "step": {
         "members": {
           "title": "Price window planners",
           "description": "Planners share one group but retain independent settings and schedules. Select a planner to edit or remove, or add another planner.",
-          "data": {"member_id": "Planner", "action": "Action"}
+          "data": {
+            "member_id": "Planner",
+            "action": "Action"
+          }
         },
         "remove_member": {
           "title": "Remove price window planner",
           "description": "Remove only the selected planner and its entities. Other planners are not changed. Stored runtime history is retained.",
-          "data": {"confirm": "Confirm removal"}
+          "data": {
+            "confirm": "Confirm removal"
+          }
         },
         "user": {
           "title": "Price window planner",
@@ -336,12 +312,12 @@
         },
         "configure": {
           "title": "Price window planner",
-          "description": "Configure this planner’s own behaviour. Prices, total consumption and solar sources are inherited from the household.",
+          "description": "Prices and total consumption come from the household.",
           "data": {
             "battery_soc_sensor": "Battery state of charge sensor",
             "battery_apx_control": "Control APX 10 kWh (independent stops at 20% and 100%; off = preview only)",
-          "battery_discharge_power_sensor": "Discharge power (optional, W)",
-          "battery_discharged_energy_sensor": "Gross discharge meter (optional, kWh; step ≤ 0.1, lag ≤ 60 s)",
+            "battery_discharge_power_sensor": "Discharge power (optional, W)",
+            "battery_discharged_energy_sensor": "Gross discharge meter (optional, kWh; step ≤ 0.1, lag ≤ 60 s)",
             "price_resolution": "Energy contract price interval",
             "price_window_type": "Price window type",
             "price_window_duration_hours": "Contiguous price window duration (hours)",
@@ -382,7 +358,7 @@
           "data": {
             "start_time": "Fixed start time",
             "offset_hours": "Hours after cheapest block starts",
-          "shiftable_fraction": "Price-responsive fraction (0 = clock profile, 1 = full shift)",
+            "shiftable_fraction": "Price-responsive fraction (0 = clock profile, 1 = full shift)",
             "weekdays": "Active weekdays"
           }
         }
@@ -404,7 +380,9 @@
     },
     "demand": {
       "entry_type": "Consumption forecast",
-      "initiate_flow": {"user": "Add consumption forecast"},
+      "initiate_flow": {
+        "user": "Add consumption forecast"
+      },
       "step": {
         "user": {
           "title": "Consumption forecast",
@@ -422,12 +400,12 @@
         },
         "configure": {
           "title": "Consumption forecast",
-          "description": "Configure this planner’s own behaviour. Prices, total consumption and solar sources are inherited from the household.",
+          "description": "Prices and total consumption come from the household.",
           "data": {
             "battery_soc_sensor": "Battery state of charge sensor",
             "battery_apx_control": "Control APX 10 kWh (independent stops at 20% and 100%; off = preview only)",
-          "battery_discharge_power_sensor": "Discharge power (optional, W)",
-          "battery_discharged_energy_sensor": "Gross discharge meter (optional, kWh; step ≤ 0.1, lag ≤ 60 s)",
+            "battery_discharge_power_sensor": "Discharge power (optional, W)",
+            "battery_discharged_energy_sensor": "Gross discharge meter (optional, kWh; step ≤ 0.1, lag ≤ 60 s)",
             "price_resolution": "Energy contract price interval",
             "price_window_type": "Price window type",
             "price_window_duration_hours": "Contiguous price window duration (hours)",
@@ -468,7 +446,7 @@
           "data": {
             "start_time": "Fixed start time",
             "offset_hours": "Hours after cheapest block starts",
-          "shiftable_fraction": "Price-responsive fraction (0 = clock profile, 1 = full shift)",
+            "shiftable_fraction": "Price-responsive fraction (0 = clock profile, 1 = full shift)",
             "weekdays": "Active weekdays"
           }
         }
@@ -486,6 +464,47 @@
         "legacy_unavailable": "This standalone planner is no longer available for adoption.",
         "shared_source_conflict": "Adoption blocked: shared sources differ ({sources}). Align the household and standalone sources first; nothing was adopted.",
         "reconfigure_successful": "Planner updated."
+      }
+    },
+    "solar": {
+      "entry_type": "Solar forecast",
+      "initiate_flow": {
+        "user": "Add solar forecast"
+      },
+      "step": {
+        "configure": {
+          "title": "Solar forecast",
+          "description": "Select total panel generation, not grid export. The forecast learns from measured production. Choose the forecast in the battery settings.",
+          "data": {
+            "planner_name": "Name",
+            "solar_energy_sensor": "Cumulative solar production (Wh or kWh)",
+            "pv_count": "Number of roof planes (1–8)",
+            "pv_limit": "Inverter AC limit in W (0 = unlimited)",
+            "solcast_today_sensor": "Solcast solar forecast for today (optional, for comparison)",
+            "solcast_tomorrow_sensor": "Solcast solar forecast for tomorrow (optional, for comparison)"
+          }
+        },
+        "roof": {
+          "title": "Roof plane {index}",
+          "description": "Open-Meteo receives your Home Assistant location rounded to two decimal places.",
+          "data": {
+            "panels": "Number of panels",
+            "wp": "Wp per panel",
+            "tilt": "Tilt (°)",
+            "orientation": "Bearing (°)"
+          },
+          "data_description": {
+            "tilt": "Angle from horizontal: 0° flat, 45° sloping, 90° vertical (on a wall).",
+            "orientation": "Direction the panels face, clockwise: 0° north, 90° east, 135° southeast, 180° south, 225° southwest, 270° west."
+          }
+        }
+      },
+      "error": {
+        "pv_count_invalid": "Choose 1 to 8 roof planes.",
+        "unsupported_energy_meter": "Choose an available Wh/kWh energy counter with state_class total or total_increasing."
+      },
+      "abort": {
+        "already_configured": "A solar forecast already exists. Edit the existing device."
       }
     }
   }

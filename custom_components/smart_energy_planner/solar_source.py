@@ -42,7 +42,9 @@ class SolarSource:
     def __init__(self, hass, config):
         self.hass = hass
         self.reference_ids = [config.get('solcast_today_sensor'), config.get('solcast_tomorrow_sensor')]
-        self.primary = config.get('pv_primary', False)
+        self.primary = False
+        self.subentry_id = None
+        self.title = 'Zonneprognose'
         self.roofs = config['pv_roofs']
         self.limit = config.get('pv_limit', 0)
         self.meter = config['solar_energy_sensor']
@@ -101,9 +103,9 @@ class SolarSource:
                     return
                 for listener in tuple(self.listeners):
                     listener()
-                if self.primary:
-                    await asyncio.gather(*(c.async_request_refresh() for c in children.values()
-                                           if c._config.get('planner_kind') in ('battery', 'demand')))
+                await asyncio.gather(*(c.async_request_refresh() for c in children.values()
+                                       if c._config.get('planner_kind') == 'demand'
+                                       or (self.subentry_id and c._config.get('solar_subentry_id') == self.subentry_id)))
 
         entry.async_on_unload(async_track_utc_time_change(
             self.hass, tick, minute=[0, 15, 30, 45], second=15))
