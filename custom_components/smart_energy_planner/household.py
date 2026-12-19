@@ -321,14 +321,62 @@ DEMAND_SETTINGS = (CONF_TOTAL_ENERGY_SENSOR, CONF_DEMAND_DEVICES, CONF_DEMAND_EN
                    CONF_PRICE_WINDOW_DURATION_HOURS, CONF_PRICE_WINDOW_WHOLE_HOUR_START)
 
 
+FORECAST_TYPE = 'energy_forecast'
+FORECAST_TITLE = 'Energievoorspelling'
+
+
+def forecast_subentry(parent):
+    return next((child for child in getattr(parent, 'subentries', {}).values()
+                 if child.subentry_type == FORECAST_TYPE), None)
+
+
+def ensure_forecast_device(hass, parent, devices):
+    """Keep the existing household device and via_device links under one managed child."""
+    from types import MappingProxyType
+    from homeassistant.config_entries import ConfigSubentry
+
+    child = forecast_subentry(parent)
+    if child is None:
+        child = ConfigSubentry(data=MappingProxyType({}), subentry_type=FORECAST_TYPE,
+                               title=FORECAST_TITLE, unique_id=None)
+        hass.config_entries.async_add_subentry(parent, child)
+    identifier = (DOMAIN, parent.entry_id)
+    for device in list(devices.devices.values()):
+        if identifier not in device.identifiers:
+            continue
+        if hasattr(device, 'config_entry_id'):
+            owned = device.config_entry_id == parent.entry_id and device.config_subentry_id is None
+        else:
+            owned = None in device.config_entries_subentries.get(parent.entry_id, set())
+        if owned:
+            devices.async_update_device(device.id, new_config_entry_id=parent.entry_id,
+                                        new_config_subentry_id=child.subentry_id)
+    return devices.async_get_or_create(
+        config_entry_id=parent.entry_id, config_subentry_id=child.subentry_id,
+        identifiers={identifier}, name=FORECAST_TITLE, manufacturer='Smart Energy Planner',
+        model='Household',
+    )
+
+
+def link_forecast_entities(overview, registry, root):
+    """Include disabled sensors and resume interrupted transfers without changing IDs."""
+    for entity in list(registry.entities.values()):
+        if (entity.config_entry_id == overview.parent.entry_id and entity.config_subentry_id is None
+                and entity.device_id == root.id):
+            registry.async_update_entity(entity.entity_id, config_entry_id=overview.parent.entry_id,
+                                         config_subentry_id=overview.subentry_id)
+
+
 class HouseholdOverview:
-    """The primary forecast belongs to the main device, not a removable subentry."""
+    """Keep forecast configuration on the household, but group its sensors separately."""
 
     runtime_key = HOME_CONSUMPTION
 
     def __init__(self, parent):
         self.parent = parent
-        self.title = parent.title
+        child = forecast_subentry(parent)
+        self.subentry_id = child.subentry_id if child else None
+        self.title = FORECAST_TITLE
         self.options = {}
         self.entry_id = parent.data.get(HOME_CONSUMPTION, {}).get('identity', parent.entry_id + '_home')
 
@@ -468,7 +516,7 @@ def planner_bindings(entry):
         return [entry]
     result = []
     for subentry in entry.subentries.values():
-        if subentry.subentry_type == 'solar':
+        if subentry.subentry_type in ('solar', FORECAST_TYPE):
             continue
         if price_window_source_retired(entry, subentry.subentry_id):
             continue
@@ -494,7 +542,7 @@ async def async_setup_platform(hass, entry, async_add_entities, setup):
         elif binding.entry_id not in planners:
             continue
         def add(entities, binding=binding):
-            if isinstance(binding, PlannerBinding):
+            if isinstance(binding, (PlannerBinding, HouseholdOverview)) and binding.subentry_id is not None:
                 async_add_entities(entities, config_subentry_id=binding.subentry_id)
             else:
                 async_add_entities(entities)

@@ -4,7 +4,7 @@ from types import SimpleNamespace as NS
 from unittest.mock import Mock, AsyncMock, patch
 
 from test_household import entry, sub
-from test_household_flows import load_flow, load_runtime
+from test_household_flows import load_flow, load_runtime, add_subentry
 from custom_components.smart_energy_planner import household as h
 from custom_components.smart_energy_planner.const import DOMAIN, RUNTIME_STATE
 from custom_components.smart_energy_planner.diagnostics import async_get_config_entry_diagnostics
@@ -95,6 +95,7 @@ class GroupBindingsTest(unittest.IsolatedAsyncioTestCase):
         home.async_on_unload = Mock()
         home.add_update_listener = Mock()
         hass = NS(data={}, state='starting', bus=NS(async_listen_once=Mock(return_value=Mock())), config_entries=NS(
+            async_add_subentry=add_subentry,
             async_get_entry=lambda identity: None, async_entries=lambda domain: [home],
             async_forward_entry_setups=AsyncMock(), async_unload_platforms=AsyncMock(return_value=True)))
         with patch.dict('sys.modules', doubles):
@@ -453,6 +454,7 @@ class GroupDeletionRetryTest(unittest.IsolatedAsyncioTestCase):
                 home.add_update_listener = Mock()
                 hass.data, hass.state = {}, 'starting'
                 hass.bus = NS(async_listen_once=Mock(return_value=Mock()))
+                hass.config_entries.async_add_subentry = add_subentry
                 hass.config_entries.async_forward_entry_setups = AsyncMock()
                 hass.config_entries.async_unload_platforms = AsyncMock(return_value=True)
                 with patch.dict('sys.modules', doubles):

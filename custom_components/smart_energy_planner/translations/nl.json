@@ -468,14 +468,17 @@
         "reconfigure_successful": "Planner bijgewerkt."
       }
     },
+    "energy_forecast": {
+      "entry_type": "Energievoorspelling"
+    },
     "solar": {
       "entry_type": "Zonneprognose",
       "initiate_flow": {
-        "user": "Zonne-energieprognose toevoegen"
+        "user": "Zonneprognose toevoegen"
       },
       "step": {
         "user": {
-          "title": "Zonne-energieprognose toevoegen"
+          "title": "Zonneprognose toevoegen"
         },
         "configure": {
           "title": "Zonneprognose",
@@ -485,6 +488,10 @@
             "solar_energy_sensor": "Totale zonneopbrengst (Wh of kWh)",
             "pv_count": "Aantal dakvlakken (1–8)",
             "pv_limit": "Maximaal AC-vermogen omvormer in W (0 = onbeperkt)"
+          },
+          "data_description": {
+            "pv_count": "Kies 1 als alle panelen dezelfde helling en richting hebben. Kies 2 voor bijvoorbeeld oost en west. Het aantal panelen vul je daarna per dakvlak in.",
+            "pv_limit": "Vul 0 in als er geen vermogenslimiet is."
           }
         },
         "roof": {

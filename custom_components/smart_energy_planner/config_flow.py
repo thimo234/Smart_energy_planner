@@ -632,9 +632,13 @@ class PlannerSubentryFlow(DemandDeviceFlow, ConfigSubentryFlow):
         default = {'default': meter} if meter in allowed else {}
         fields[vol.Required(CONF_SOLAR_ENERGY_SENSOR, **default)] = _demand_meter_selector(
             self.hass, allowed=allowed)
-        for key, low, high in (('pv_count', 1, 8), ('pv_limit', 0, 1000000)):
+        # Keep the unit visible even with a cached form translation.
+        language = getattr(getattr(self.hass, 'config', None), 'language', 'nl')
+        planes = 'dakvlakken' if language.startswith('nl') else 'roof planes'
+        for key, low, high, unit in (('pv_count', 1, 8, planes), ('pv_limit', 0, 1000000, 'W')):
             fields[vol.Required(key, default=data.get(key, low))] = selector.NumberSelector(
-                selector.NumberSelectorConfig(min=low, max=high, step=1, mode=selector.NumberSelectorMode.BOX))
+                selector.NumberSelectorConfig(min=low, max=high, step=1, unit_of_measurement=unit,
+                                              mode=selector.NumberSelectorMode.BOX))
         return vol.Schema(fields)
 
     def _solar_meters(self):

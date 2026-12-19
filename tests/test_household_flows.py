@@ -140,7 +140,10 @@ class FlowContractTest(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(fields['solar_energy_sensor'].strip())
             self.assertNotIn('solar_daily_energy_sensor', fields)
             if name.endswith('nl.json'):
-                self.assertIn('zonne', solar['initiate_flow']['user'].lower())
+                self.assertEqual(solar['initiate_flow']['user'], 'Zonneprognose toevoegen')
+                self.assertIn('dakvlakken', fields['pv_count'].lower())
+                self.assertIn('oost', solar['step']['configure']['data_description']['pv_count'])
+                self.assertEqual(texts['config_subentries']['energy_forecast']['entry_type'], 'Energievoorspelling')
                 self.assertIn('totale zonne', fields['solar_energy_sensor'].lower())
             self.assertNotIn('solcast', json.dumps(solar).lower())
         form = await self.flow('solar').async_step_user()
@@ -148,6 +151,8 @@ class FlowContractTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('solar_daily_energy_sensor', keys)
         self.assertIn('solar_energy_sensor', keys)
         self.assertFalse(any('solcast' in k for k in keys))
+        count = next(v for k, v in form['data_schema'].schema.items() if k.schema == 'pv_count')
+        self.assertEqual(count.config.config['unit_of_measurement'], 'dakvlakken')
 
     def add_meter(self, entity, **attributes):
         attrs = dict(self.hass.states.get('sensor.house').attributes, **attributes)
@@ -657,8 +662,8 @@ class CoordinatorDouble:
         self.data = None
         self.source_entities = set()
         self.async_request_refresh = AsyncMock()
-        self._cancel_source_error_retry = Mock()
-        self._cancel_background_battery_search = Mock()
+        self._cancel_source_error_retry = Mock(return_value=None)
+        self._cancel_background_battery_search = Mock(return_value=None)
         self.async_shutdown = AsyncMock()
 
     async def async_refresh(self):
@@ -669,15 +674,16 @@ class CoordinatorDouble:
 def load_runtime(feedback=None):
     if feedback is None:
         feedback, _ = load_feedback()
-    events = module('events', async_call_later=Mock(return_value=Mock()),
-        async_track_state_change_event=Mock(return_value=Mock()),
-        async_track_time_interval=Mock(return_value=Mock()))
+    events = module('events', async_call_later=Mock(return_value=Mock(return_value=None)),
+        async_track_state_change_event=Mock(return_value=Mock(return_value=None)),
+        async_track_time_interval=Mock(return_value=Mock(return_value=None)))
     dr = module('dr', async_get=lambda hass: NS(devices={}, async_get_or_create=Mock()))
     er = module('er', async_get=lambda hass: NS(entities={}))
     helpers = module('helpers', device_registry=dr, entity_registry=er)
     doubles = {
         'homeassistant.components.http': module('http', StaticPathConfig=Mock()),
-        'homeassistant.config_entries': module('entries', ConfigEntry=object, ConfigEntryNotReady=RuntimeError),
+        'homeassistant.config_entries': module('entries', ConfigEntry=object, ConfigEntryNotReady=RuntimeError,
+            ConfigSubentry=lambda **kw: NS(subentry_id='overview', **kw)),
         'homeassistant.const': module('const', EVENT_HOMEASSISTANT_STARTED='started',
                                      STATE_UNKNOWN='unknown', STATE_UNAVAILABLE='unavailable',
                                      Platform=NS(SENSOR='sensor', BINARY_SENSOR='binary_sensor', BUTTON='button')),
@@ -705,7 +711,87 @@ def load_runtime(feedback=None):
     return obj, doubles, events
 
 
+def add_subentry(parent, child):
+    parent.subentries[child.subentry_id] = child
+
+
 class RuntimeContractTest(unittest.IsolatedAsyncioTestCase):
+    async def test_forecast_device_resumes_interrupted_transfer(self):
+        _, doubles, _ = load_runtime()
+        from custom_components.smart_energy_planner.household import (
+            ensure_forecast_device, household_overview, link_forecast_entities,
+        )
+        home = entry()
+        hass = NS(config_entries=NS(async_add_subentry=Mock(side_effect=add_subentry)))
+        root = NS(id='root', identifiers={(DOMAIN, 'home')}, config_entry_id='home',
+                  config_subentry_id=None)
+        devices = NS(devices={'root': root}, async_get_or_create=Mock(return_value=root),
+                     async_update_device=Mock(side_effect=lambda identity, **kw:
+                         setattr(root, 'config_subentry_id', kw['new_config_subentry_id'])))
+        registry = NS(entities={key: NS(entity_id=key, device_id=device,
+                                         config_entry_id='home', config_subentry_id=child)
+            for key, device, child in [('demand', 'root', None), ('overview', 'root', None),
+                                       ('other', 'abc', None), ('pv', 'root', 'solar')]})
+
+        def transfer(identity, **kw):
+            if registry.async_update_entity.call_count == 2:
+                raise RuntimeError('interrupted')
+            vars(registry.entities[identity]).update(kw)
+
+        registry.async_update_entity = Mock(side_effect=transfer)
+        with patch.dict(sys.modules, doubles):
+            ensure_forecast_device(hass, home, devices)
+            with self.assertRaises(RuntimeError):
+                link_forecast_entities(household_overview(home), registry, root)
+            ensure_forecast_device(hass, home, devices)
+            link_forecast_entities(household_overview(home), registry, root)
+        hass.config_entries.async_add_subentry.assert_called_once()
+        devices.async_update_device.assert_called_once()
+        self.assertEqual([e.config_subentry_id for e in registry.entities.values()],
+                         [root.config_subentry_id, root.config_subentry_id, None, 'solar'])
+        self.assertIsNotNone(root.config_subentry_id)
+
+    async def test_solar_reload(self):
+        import asyncio
+        runtime, doubles, _ = load_runtime()
+        home = entry(price_sensor='sensor.price', total_energy_sensor='sensor.house')
+        home.subentries = {'pv': sub('pv', 'solar', solar_energy_sensor='sensor.pv', pv_count=1)}
+        cleanups = []
+        home.async_on_unload = cleanups.append
+        home.add_update_listener = Mock(return_value=lambda: None)
+        hass = NS(data={}, state='running', async_create_task=asyncio.create_task, config_entries=NS(
+            async_get_entry=lambda identity: None, async_entries=lambda domain: [home],
+            async_update_entry=Mock(side_effect=lambda e, **kw: e.__dict__.update(kw)),
+            async_add_subentry=add_subentry, async_forward_entry_setups=AsyncMock(),
+            async_unload_platforms=AsyncMock(return_value=True)))
+        doubles['custom_components.smart_energy_planner.solar_source'] = module(
+            'solar_source', SolarSource=lambda hass, config: NS(config=config, start=AsyncMock()))
+
+        async def reload(identity):
+            self.assertTrue(await runtime.async_unload_entry(hass, home))
+            while cleanups:
+                result = cleanups.pop()()
+                if result:
+                    await asyncio.create_task(result)  # HA schedules truthy callback results
+            self.assertNotIn(identity, hass.data[f'{DOMAIN}_solar'])
+            return await runtime.async_setup_entry(hass, home)
+
+        hass.config_entries.async_reload = AsyncMock(side_effect=reload)
+        with patch.dict(sys.modules, doubles):
+            await runtime.async_setup_entry(hass, home)
+            home.subentries['pv'].data['solar_energy_sensor'] = 'sensor.new'
+            await home.add_update_listener.call_args.args[0](hass, home)
+            self.assertEqual(hass.data[f'{DOMAIN}_solar']['home'].config['solar_energy_sensor'], 'sensor.new')
+            self.assertEqual([s.title for s in home.subentries.values()
+                              if s.subentry_type == 'energy_forecast'], ['Energievoorspelling'])
+
+            async def setup(hass, binding, register):
+                register([binding.entry_id])
+
+            add = Mock()
+            await async_setup_platform(hass, home, add, setup)
+            add.assert_called_once_with(['home_home'], config_subentry_id='overview')
+
     async def test_failed_first_refresh_stops_background_battery_search(self):
         runtime, _, _ = load_runtime()
         planner = entry('battery', 'battery')
@@ -732,7 +818,7 @@ class RuntimeContractTest(unittest.IsolatedAsyncioTestCase):
                 storage[f'{DOMAIN}.plan_feedback.battery'] = {'records': [record]}
                 seen, added = [], Mock()
                 hass = NS(data={}, state='starting', bus=NS(async_listen_once=Mock()),
-                          config_entries=NS(async_entries=lambda domain: [planner]))
+                          config_entries=NS(async_add_subentry=add_subentry, async_entries=lambda domain: [planner]))
                 original_refresh = CoordinatorDouble.async_refresh
 
                 async def first_refresh(coordinator):
@@ -850,7 +936,7 @@ class RuntimeContractTest(unittest.IsolatedAsyncioTestCase):
                 hass = NS(data={DOMAIN: {'old': live}, RUNTIME_STATE: {'old': state}},
                     state='starting', bus=NS(async_listen_once=Mock(return_value=Mock())),
                     config_entries=NS(async_get_entry=lambda identity: old,
-                        async_entries=lambda domain: [home, old],
+                        async_add_subentry=add_subentry, async_entries=lambda domain: [home, old],
                         async_unload=AsyncMock(return_value=False), async_update_entry=Mock(),
                         async_forward_entry_setups=AsyncMock()))
                 with patch.dict(sys.modules, doubles), self.assertLogs(runtime._LOGGER, 'ERROR'):
@@ -888,7 +974,7 @@ class RuntimeContractTest(unittest.IsolatedAsyncioTestCase):
         state = {'battery_profit_total_eur': 99}
         hass = NS(data={DOMAIN: {'standalone': live}, RUNTIME_STATE: {'standalone': state}},
             state='starting', bus=NS(async_listen_once=Mock(return_value=Mock())),
-            config_entries=NS(async_entries=lambda domain: [home], async_forward_entry_setups=AsyncMock()))
+            config_entries=NS(async_add_subentry=add_subentry, async_entries=lambda domain: [home], async_forward_entry_setups=AsyncMock()))
         failed = CoordinatorDouble(hass, self.module_binding(home))
         overview = CoordinatorDouble(hass, NS(entry_id='home_home'))
         events.async_track_time_interval.side_effect = [ValueError('late setup failure'), Mock()]
@@ -952,7 +1038,7 @@ class RuntimeContractTest(unittest.IsolatedAsyncioTestCase):
         hass = NS(data={}, state='starting', bus=NS(async_listen_once=Mock(return_value=Mock())),
             async_create_task=tasks.append, config_entries=NS(
                 async_get_entry=lambda identity: None,
-                async_entries=lambda domain: [home],
+                async_add_subentry=add_subentry, async_entries=lambda domain: [home],
                 async_update_entry=Mock(side_effect=lambda e, **kw: e.__dict__.update(kw)),
                 async_update_subentry=Mock(side_effect=lambda p, s, **kw: s.__dict__.update(kw)),
                 async_remove_subentry=Mock(side_effect=lambda p, identity: p.subentries.pop(identity)),
@@ -961,7 +1047,7 @@ class RuntimeContractTest(unittest.IsolatedAsyncioTestCase):
         with patch.dict(sys.modules, doubles), self.assertLogs(runtime._LOGGER, 'ERROR'):
             self.assertTrue(await runtime.async_setup_entry(hass, home))
         self.assertEqual(set(hass.data[DOMAIN]['home']), {'battery', 'three', 'one', 'expensive', 'unready', '_home_consumption'})
-        self.assertEqual(set(home.subentries), {'battery', 'three', 'broken'})
+        self.assertEqual(set(home.subentries), {'battery', 'three', 'broken', 'overview'})
         self.assertIsNone(hass.data[DOMAIN]['unready'].data)
         self.assertEqual(hass.data[RUNTIME_STATE]['battery']['battery_profit_total_eur'], 44)
         self.assertEqual(hass.data[RUNTIME_STATE]['demand']['demand_devices_state'], {'meter': 123})

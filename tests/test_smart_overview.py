@@ -73,7 +73,7 @@ class OverviewTests(unittest.TestCase):
         binding = household_overview(entry)
         self.assertEqual(binding.entry_id, 'old')
         self.assertEqual(binding.data['price_sensor'], 'sensor.house')
-        self.assertFalse(hasattr(binding, 'subentry_id'))
+        self.assertIsNone(binding.subentry_id)
 
 
 def entry(identity, kind, **settings):

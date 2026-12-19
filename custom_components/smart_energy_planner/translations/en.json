@@ -468,6 +468,9 @@
         "reconfigure_successful": "Planner updated."
       }
     },
+    "energy_forecast": {
+      "entry_type": "Energy forecast"
+    },
     "solar": {
       "entry_type": "Solar forecast",
       "initiate_flow": {
@@ -485,6 +488,10 @@
             "solar_energy_sensor": "Total solar production (Wh or kWh)",
             "pv_count": "Number of roof planes (1–8)",
             "pv_limit": "Inverter AC limit in W (0 = unlimited)"
+          },
+          "data_description": {
+            "pv_count": "Choose 1 if all panels have the same tilt and orientation, or 2 for east and west, for example. Enter the panel count for each roof plane in the next steps.",
+            "pv_limit": "Enter 0 for no power limit."
           }
         },
         "roof": {

@@ -306,7 +306,7 @@ async def _async_setup_household(hass, entry):
     await _async_register_frontend(hass)
     shared = SharedSources()
     children = {}
-    from .household import migrate_household_solar, solar_device
+    from .household import ensure_forecast_device, link_forecast_entities, migrate_household_solar, solar_device
     migrate_household_solar(hass, entry, er.async_get(hass), dr.async_get(hass))
     device = solar_device(entry)
     if device:
@@ -320,16 +320,21 @@ async def _async_setup_household(hass, entry):
                                    for s in entry.subentries.values())
         solar_sources = hass.data.setdefault(f'{DOMAIN}_solar', {})
         solar_sources[entry.entry_id] = shared.solar
-        entry.async_on_unload(lambda: solar_sources.pop(entry.entry_id, None))
+
+        @callback
+        def remove_solar_source() -> None:
+            # HA schedules non-empty unload callback results as coroutines.
+            if solar_sources.get(entry.entry_id) is shared.solar:
+                solar_sources.pop(entry.entry_id)
+
+        entry.async_on_unload(remove_solar_source)
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = children
-    root = dr.async_get(hass).async_get_or_create(
-        config_entry_id=entry.entry_id, identifiers={(DOMAIN, entry.entry_id)},
-        name=entry.title, manufacturer="Smart Energy Planner", model="Household",
-    )
+    root = ensure_forecast_device(hass, entry, dr.async_get(hass))
     overview = None
     try:
         await async_migrate_home_consumption(hass, entry, er.async_get(hass), root)
         overview = household_overview(entry)
+        link_forecast_entities(overview, er.async_get(hass), root)
     except Exception:
         _LOGGER.exception("Consumption migration did not complete; other planners remain active")
     bindings = planner_bindings(entry)
