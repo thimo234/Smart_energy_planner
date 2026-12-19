@@ -662,7 +662,51 @@ de winsteis bij onbekende voorraad, teruglevering of nieuw ingekochte energie.
 - Stel het contractinterval (uur of kwartier) één keer in bij de hoofdsetup.
   Gebruik de gekozen weerentiteit voor buitentemperatuur. Een optionele
   cumulatieve zonneproductiemeter levert de gemeten historie op de kaart;
-  Solcast blijft de prognosebron.
+  Solcast blijft standaard de prognosebron. Optioneel apparaat Zonneprognose:
+  - Kies in de huishoudinstellingen 1–8 dakvlakken (0 = uit). Vul per vlak
+    het aantal panelen, Wp per paneel, helling vanaf horizontaal en richting
+    (0° noord, 90° oost, 180° zuid, 270° west) in. Geef zo nodig de gezamenlijke
+    omvormergrens in W op (0 = geen grens). Gebruik een cumulatieve productiemeter
+    van alle vlakken in Wh of kWh met `state_class` `total` of `total_increasing`,
+    niet de teruglevering aan het net. Alleen zulke meters zijn selecteerbaar
+    en bruikbaar voor het leren.
+  - Het apparaat vraagt per vlak instraling, temperatuur en bewolking op bij
+    [Open-Meteo](https://open-meteo.com/). Alleen de HA-coördinaten afgerond op
+    twee decimalen, helling en richting en de opvraagparameters gaan naar buiten.
+    De berekening levert W nu en kwartieren in kWh voor vandaag, morgen en
+    overmorgen plus het resterende deel van vandaag. Dagtotaal is een actuele
+    prognose voor de hele dag, niet de gemeten productie.
+  - Laat de lokale bron eerst naast Solcast draaien of kies haar expliciet voor
+    de planning. Een huishouden met accu moet bij elke wijziging de lokale
+    prognose als hoofdbron kiezen of de Solcast-sensor voor vandaag opgeven.
+    Dakvlakken voor alleen vergelijking volstaan niet. Een geldig Solcast-
+    dagtotaal (`estimate`) kan de planner zoals voorheen over de dag verdelen;
+    dat is geen uurprognose voor de vergelijking. Een eerder gekoppeld en nu
+    verweesd accuarchief zonder zonnebron blijft na bevestiging herstelbaar.
+    Stel de bron in bij de eerstvolgende configuratiewijziging.
+    Bij ontbrekende of te oude weerdata (3 uur) wacht de accu;
+    nooit optellen, stilzwijgend overschakelen of ontbrekende productie nul maken.
+    De economische regels en reserves veranderen niet.
+  - Leren start na inschakelen met factor 1, zonder terugwerkende reconstructie.
+    Vergelijk de vooraf vastgelegde verwachting van het volgende uur met de
+    meterstandverschillen. Recente metingen, bewolking, lokaal uur en maand
+    tellen mee. De laatste afwijking werkt tijdelijk door op dezelfde dag.
+    Begrens het basisvermogen eerst op de omvormergrens, pas daarop de
+    geleerde factor toe en begrens de uitkomst opnieuw.
+    De lokale historie hoort bij de installatie en meetbron. Verwijder gegevens
+    ouder dan 120 dagen vóór de voorspelling, ook na herstel en bij weeruitval.
+    Het kwaliteitssignaal is een indicatie, geen kans of planningsmarge.
+  - Vergelijk beide bronnen alleen over dezelfde complete uren en dagen op
+    gemiddelde absolute fout (MAE, kWh; lager is beter). Vanaf :45 wordt het
+    volgende uur vastgelegd, vanaf 23:45 ook morgen. Voor dagvergelijkingen
+    zijn volledige Solcast-details en elk uur een recente meterstand nodig,
+    ook 's nachts. Bij de controle om :00:15 mag de tijdstempel van de
+    meterstand maximaal 60 seconden afwijken van het hele uur (:00:00).
+    Gebruik geen standen zonder tijdstempel, onderbrekingen of tellerresets.
+    Bij een andere Solcast-entiteit voor vandaag of morgen beginnen de uur- en
+    dagvergelijkingen opnieuw; de lokale leerhistorie blijft behouden.
+    De berekening en bronkeuze zijn lokaal getest. Nauwkeurigheid op een echte
+    installatie en werking in een draaiende HA vereisen praktijkcontrole.
 
 - De verbruiksprognose en overzichtssensoren staan op Smart Energy Planner,
   ook zonder accu. Een accu wordt apart toegevoegd en behoudt een eigen

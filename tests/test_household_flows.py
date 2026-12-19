@@ -110,7 +110,9 @@ class FlowContractTest(unittest.IsolatedAsyncioTestCase):
                          total_energy_sensor='sensor.house', solcast_today_sensor='sensor.sun',
                          battery_capacity_kwh=10, battery_soc_sensor='sensor.soc')
         states = [NS(entity_id='sensor.house', state='100', attributes={
-            'unit_of_measurement': 'kWh', 'state_class': 'total_increasing', 'device_class': 'energy'})]
+            'unit_of_measurement': 'kWh', 'state_class': 'total_increasing', 'device_class': 'energy'}),
+            NS(entity_id='sensor.sun', state='10', attributes={'detailedForecast': [
+                dict(period_start='2026-05-01T10:00:00+00:00', pv_estimate=2)]})]
         self.hass = NS(states=NS(async_all=lambda *a: states,
             get=lambda key: next((s for s in states if s.entity_id == key), None)),
             config_entries=NS(async_entries=lambda domain: [self.home, self.old],
@@ -123,13 +125,176 @@ class FlowContractTest(unittest.IsolatedAsyncioTestCase):
         flow.hass, flow.handler, flow.context = self.hass, ('home', kind), {}
         return flow
 
+    async def test_unavailable_existing_production_meter_survives_edit_and_can_be_removed(self):
+        self.home.options = dict(solar_energy_sensor='sensor.pv')
+        self.hass.states.async_all('sensor').append(NS(entity_id='sensor.pv', state='unavailable',
+            attributes=dict(unit_of_measurement='kWh', state_class='total')))
+        flow = self.module.SmartEnergyPlannerOptionsFlow()
+        flow.hass, flow.config_entry = self.hass, self.home
+        form = await flow.async_step_init()
+        fields = form['data_schema'].schema
+        data = {k.schema: k.default for k in fields if k.default is not None}
+        data.update(planner_name='Renamed', price_sensor='sensor.price')
+        saved = await flow.async_step_init(data)
+        self.assertEqual(saved['data']['solar_energy_sensor'], 'sensor.pv')
+        field = next(v for k, v in fields.items() if k.schema == 'solar_energy_sensor')
+        self.assertIn('sensor.pv', [v.config['value'] for v in field.config.config['options']])
+        clear = self.module.SmartEnergyPlannerOptionsFlow()
+        clear.hass, clear.config_entry = self.hass, self.home
+        data.pop('solar_energy_sensor')
+        removed = await clear.async_step_init(data)
+        self.assertIsNone(removed['data']['solar_energy_sensor'])
+        fresh = self.module.SmartEnergyPlannerConfigFlow()
+        fresh.hass = self.hass
+        rejected = await fresh.async_step_user(dict(planner_name='New', price_sensor='sensor.price',
+            solar_energy_sensor='sensor.pv'))
+        edit = self.module.SmartEnergyPlannerOptionsFlow()
+        edit.hass, edit.config_entry = self.hass, self.home
+        replaced = await edit.async_step_init(dict(data, solar_energy_sensor='sensor.missing'))
+        for result, invalid in ((rejected, 'sensor.pv'), (replaced, 'sensor.missing')):
+            self.assertEqual(result['errors']['base'], 'unsupported_energy_meter')
+            key, field = next((k, v) for k, v in result['data_schema'].schema.items()
+                              if k.schema == 'solar_energy_sensor')
+            self.assertIsNone(key.default)
+            self.assertIs(field.config.config['custom_value'], False)
+            options = [v.config['value'] for v in field.config.config['options']]
+            self.assertNotIn(invalid, options)
+            if result is replaced:
+                self.assertIn('sensor.pv', options)
+
+    async def test_pv_meter_selector_closed_without_cumulative_meters(self):
+        self.hass.states.get('sensor.house').attributes['state_class'] = 'measurement'
+        flow = self.module.SmartEnergyPlannerConfigFlow()
+        flow.hass = self.hass
+        form = await flow.async_step_user()
+        field = next(v for k, v in form['data_schema'].schema.items() if k.schema == 'solar_energy_sensor')
+        with self.subTest('selector'):
+            self.assertEqual(field.config.config.get('options'), [])
+            self.assertIs(field.config.config.get('custom_value'), False)
+        result = await flow.async_step_user(dict(planner_name='Home', price_sensor='sensor.price',
+            solar_energy_sensor='sensor.house', pv_count=1))
+        self.assertEqual((result.get('errors') or {}).get('base'), 'unsupported_energy_meter')
+
+    async def test_local_only_battery_needs_real_replacement_when_removing_roofs(self):
+        self.home.subentries['a'] = sub('a', 'battery')
+        self.home.options = dict(solcast_today_sensor=None, pv_primary=True, pv_count=1,
+                                 pv_roofs=[dict(panels=10, wp=400, tilt=30, orientation=90)])
+        states = self.hass.states.async_all('sensor')
+        sun = states.pop()
+        states.extend([NS(entity_id='sensor.renamed', state='10', attributes={'quarters': []}),
+                       NS(entity_id='sensor.estimate', state='10', attributes={'estimate': -1}),
+                       NS(entity_id='sensor.empty', state='10', attributes={'detailedHourly': [{}]})])
+        options = self.module.SmartEnergyPlannerOptionsFlow()
+        options.hass, options.config_entry = self.hass, self.home
+        form = await options.async_step_init()
+        field = next(v for k, v in form['data_schema'].schema.items() if k.schema == 'solcast_today_sensor')
+        with self.subTest('no candidates'):
+            self.assertEqual(field.config.config.get('options'), [])
+            self.assertIs(field.config.config.get('custom_value'), False)
+        data = dict(planner_name='Home', price_sensor='sensor.price', pv_count=0, pv_primary=False)
+        records = {'sensor.renamed': NS(unique_id='home_solar_today')}
+        registry = NS(async_get=lambda hass: NS(async_get=records.get))
+        with patch.dict(sys.modules, {'homeassistant.helpers': module('helpers', entity_registry=registry)}):
+            for entity in ('sensor.renamed', 'sensor.house', 'sensor.missing', 'sensor.estimate', 'sensor.empty'):
+                with self.subTest(entity=entity):
+                    result = await options.async_step_init(dict(data, solcast_today_sensor=entity))
+                    self.assertEqual(result.get('errors'), {'base': 'solar_source_required'})
+            # Even a previously saved reference to our renamed comparison device goes away on reload.
+            self.home.options.update(pv_primary=False, solcast_today_sensor='sensor.renamed')
+            result = await options.async_step_init(dict(data, solcast_today_sensor='sensor.renamed'))
+            self.assertEqual(result.get('errors'), {'base': 'solar_source_required'})
+            self.home.options.update(pv_primary=True, solcast_today_sensor=None)
+            sun.attributes = {'estimate': 10}
+            states.append(sun)
+            result = await options.async_step_init(dict(data, solcast_today_sensor='sensor.sun'))
+            self.assertEqual(result['type'], 'create_entry')
+
+    async def test_new_battery_checks_forecast_but_unrelated_edits_keep_existing_source(self):
+        data = dict(planner_name='Battery', total_energy_sensor='sensor.house')
+        self.home.options = dict(solcast_today_sensor='sensor.house')
+        result = await self.flow().async_step_configure(data)
+        self.assertEqual(result.get('errors'), {'base': 'solar_source_required'})
+        self.home.options.clear()
+        sun = self.hass.states.get('sensor.sun')
+        sun.attributes['detailedHourly'] = sun.attributes.pop('detailedForecast')
+        self.assertEqual((await self.flow().async_step_configure(data))['type'], 'create_entry')
+        sun.state = 'unavailable'
+        self.home.subentries['a'] = sub('a', 'battery')
+        options = self.module.SmartEnergyPlannerOptionsFlow()
+        options.hass, options.config_entry = self.hass, self.home
+        result = await options.async_step_init(dict(planner_name='Renamed', price_sensor='sensor.price',
+                                                    solcast_today_sensor='sensor.sun'))
+        self.assertEqual(result['type'], 'create_entry')
+
+    async def test_daily_estimate_is_for_planning_not_hourly_comparison(self):
+        from custom_components.smart_energy_planner.solar_source import reference
+        sun = self.hass.states.get('sensor.sun')
+        sun.attributes.clear()
+        for value in (0, '10.5', -1, 'nan', 'inf', None, 'broken', True):
+            with self.subTest(value=value):
+                sun.attributes['estimate'] = value
+                self.assertEqual(reference(sun), [])
+                self.assertEqual('sensor.sun' in self.module._filter_solcast_sensors(self.hass),
+                                 value in (0, '10.5'))
+        sun.attributes['estimate'] = '10.5'
+        result = await self.flow().async_step_configure(dict(
+            planner_name='Battery', total_energy_sensor='sensor.house'))
+        self.assertEqual(result['type'], 'create_entry')
+        sun.state = 'unavailable'
+        self.assertNotIn('sensor.sun', self.module._filter_solcast_sensors(self.hass))
+
+    async def test_new_adoption_without_a_solar_source_still_requires_one(self):
+        self.home.options = self.old.options = dict(solcast_today_sensor=None)
+        flow = self.flow()
+        await flow.async_step_user({'legacy_entry_id': 'old'})
+        result = await flow.async_step_adopt({'confirm': True})
+        self.assertEqual(result.get('errors'), {'base': 'solar_source_required'})
+
+    async def test_adopting_battery_cannot_bypass_solar_validation(self):
+        self.home.options = self.old.options = dict(solcast_today_sensor='sensor.house')
+        flow = self.flow()
+        await flow.async_step_user({'legacy_entry_id': 'old'})
+        result = await flow.async_step_adopt({'confirm': True})
+        self.assertEqual(result.get('errors'), {'base': 'solar_source_required'})
+
+    async def test_battery_cannot_drop_solcast_with_comparison_only_roof(self):
+        self.home.subentries['a'] = sub('a', 'battery')
+        options = self.module.SmartEnergyPlannerOptionsFlow()
+        options.hass, options.config_entry = self.hass, self.home
+        data = dict(planner_name='Home', price_sensor='sensor.price', solar_energy_sensor='sensor.house',
+                    pv_count=1, pv_primary=False)
+        result = await options.async_step_init(dict(data))
+        self.assertEqual((result.get('errors') or {}).get('base'), 'solar_source_required')
+        result = await options.async_step_init(dict(data, solcast_today_sensor='sensor.sun'))
+        self.assertEqual(result['step_id'], 'roof')
+
+    async def test_roofs_can_replace_solcast_for_battery(self):
+        options = self.module.SmartEnergyPlannerOptionsFlow()
+        options.hass, options.config_entry = self.hass, self.home
+        result = await options.async_step_init(dict(planner_name='Home', price_sensor='sensor.price',
+            solar_energy_sensor='sensor.house', total_energy_sensor='sensor.house',
+            pv_count=2, pv_limit=3000, pv_primary=True))
+        for angle in (90, 270):
+            self.assertEqual(result['step_id'], 'roof')
+            result = await options.async_step_roof(dict(panels=10, wp=400, tilt=30, orientation=angle))
+        self.home.options = result['data']
+        self.assertEqual([r['orientation'] for r in self.home.options['pv_roofs']], [90, 270])
+        battery = await self.flow().async_step_configure(dict(planner_name='B', total_energy_sensor='sensor.house'))
+        self.assertIn('data', battery)
+        self.home.subentries['a'] = sub('a', 'battery')
+        options = self.module.SmartEnergyPlannerOptionsFlow()
+        options.hass, options.config_entry = self.hass, self.home
+        result = await options.async_step_init(dict(planner_name='Home', price_sensor='sensor.price',
+            pv_count=0, pv_primary=False))
+        self.assertEqual(result['errors']['base'], 'solar_source_required')
+
     async def test_household_create_and_options_share_the_same_source_schema(self):
         flow = self.module.SmartEnergyPlannerConfigFlow()
         flow.hass = self.hass
         form = await flow.async_step_user()
         keys = {key.schema for key in form['data_schema'].schema}
         self.assertEqual(keys, set(SHARED_SOURCE_KEYS) | {'planner_name', 'demand_energy_sensors', 'home_consumption_energy_sensor',
-            'price_window_duration_hours', 'price_window_whole_hour_start'})
+            'price_window_duration_hours', 'price_window_whole_hour_start', 'pv_count', 'pv_limit', 'pv_primary'})
         result = await flow.async_step_user({'planner_name': 'House', 'price_sensor': 'sensor.price'})
         self.assertEqual(result['data']['planner_kind'], 'household')
         self.assertEqual(set(flow.async_get_supported_subentry_types(self.home)), {'battery','price_window'})

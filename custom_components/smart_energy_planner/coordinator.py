@@ -601,7 +601,7 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
         previous = getattr(self, '_partial_pv_stock', None)
         previous_receipts = getattr(self, '_window_receipts', None)
         result = await self._async_refresh_plan()
-        if result.status in ('waiting_for_battery_soc', 'waiting_for_demand_forecast',
+        if result.status in ('waiting_for_battery_soc', 'waiting_for_demand_forecast', 'waiting_for_solar_forecast',
                              'planner_runtime_error'):
             # Early idle publications bypass the normal measured-SOC save.
             # Withdraw future commands, retaining elapsed debits and proven lots.
@@ -1065,6 +1065,10 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
             export_price_sensor = self._config_entity_id(CONF_EXPORT_PRICE_SENSOR)
             solar_sensor = self._config_entity_id(CONF_SOLCAST_TODAY_SENSOR)
             solar_tomorrow_sensor = self._config_entity_id(CONF_SOLCAST_TOMORROW_SENSOR)
+            local = getattr(getattr(self, 'shared_sources', None), 'solar', None)
+            use_local = planner_kind == PLANNER_KIND_BATTERY and local and local.primary
+            if use_local:
+                solar_sensor = solar_tomorrow_sensor = None
             total_energy_sensor = self._config_entity_id(CONF_TOTAL_ENERGY_SENSOR)
             if forecast_sensor:
                 total_energy_sensor = None
@@ -1104,6 +1108,18 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                 battery_soc_state=battery_soc_state,
                 planner_kind=planner_kind,
             )
+            if use_local:
+                source_status.pop('solcast_today_sensor', None)
+                source_status.pop('solcast_tomorrow_sensor', None)
+                local_result = local.current(now)
+                source_status['local_solar'] = 'ok' if local_result else 'forecast_unavailable'
+                if not local_result:
+                    self._invalidate_battery_replan()
+                    self._schedule_source_error_retry()
+                    previous = getattr(getattr(self, 'data', None), 'planned_battery_mode_windows', ())
+                    self._log_changed_battery_commands(previous, (), now, 'waiting_for_solar_forecast')
+                    return self._build_pending_result('waiting_for_solar_forecast', planner_kind,
+                                                      source_status, self._collect_source_errors(source_status))
             source_errors = self._collect_source_errors(source_status)
             if demand_error:
                 source_status['demand_forecast_sensor'] = demand_error
@@ -1240,6 +1256,11 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                 all_solar_windows.extend(fallback_tomorrow_windows)
             solar_windows = merge_solar_windows(solar_windows)
             all_solar_windows = merge_solar_windows(all_solar_windows)
+            if use_local:
+                solar_forecast = local_result['today']
+                solar_tomorrow_forecast = local_result['tomorrow']
+                all_solar_windows = local.windows(now)
+                solar_windows = [w for w in all_solar_windows if w.end.timestamp() > now.timestamp()]
             if planner_kind == PLANNER_KIND_BATTERY:
                 battery_price_horizon_end = (now + timedelta(days=2)).replace(
                     hour=0,

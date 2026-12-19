@@ -113,16 +113,16 @@ class DemandConfigTest(unittest.IsolatedAsyncioTestCase):
             _build_battery_schema=lambda hass,data:SimpleNamespace(schema={Marker('price_resolution', default='hourly'): 'contract'}),
             _demand_meter_ids=lambda hass:['sensor.pv_total'],
             _demand_meter_selector=lambda hass, **kw: kw,
-            _entity_selector=lambda entities, **kwargs:entities,
             CONF_HOME_CONSUMPTION_ENERGY_SENSOR='home_consumption_energy_sensor',
             CONF_WEATHER_ENTITY='weather_entity', CONF_SOLAR_ENERGY_SENSOR='solar_energy_sensor')
         result=build(None).schema
         self.assertEqual({m.schema:v for m,v in result.items()},
-            {'weather_entity':{'domain':'weather'}, 'solar_energy_sensor':['sensor.pv_total'],
+            {'weather_entity':{'domain':'weather'}, 'solar_energy_sensor':{'current': []},
              'price_resolution':'contract', 'home_consumption_energy_sensor':{'current': []},
              'demand_energy_sensors':{'multiple': True, 'current': []},
              'price_window_duration_hours':{'min': 1, 'max': 24, 'step': 1, 'mode': 'box'},
-             'price_window_whole_hour_start':'boolean'})
+             'price_window_whole_hour_start':'boolean', 'pv_count':{'min':0,'max':8,'step':1,'mode':'box'},
+             'pv_limit':{'min':0,'max':1000000,'step':1,'mode':'box'}, 'pv_primary':'boolean'})
         optional_sources = {'weather_entity', 'solar_energy_sensor', 'home_consumption_energy_sensor'}
         self.assertTrue(all('default' not in m.kwargs for m in result if m.schema in optional_sources))
 

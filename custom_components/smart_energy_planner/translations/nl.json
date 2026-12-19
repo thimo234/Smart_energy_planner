@@ -25,6 +25,9 @@
           "solcast_today_sensor": "Solcast zonneverwachting voor vandaag",
           "weather_entity": "Weersverwachting (optioneel, per uur)",
           "solar_energy_sensor": "Gemeten zonneopbrengst (optioneel, kWh of Wh)",
+          "pv_count": "Dakvlakken voor eigen zonneprognose (0 = uit)",
+          "pv_limit": "Maximaal AC-vermogen omvormer in W (0 = onbeperkt)",
+          "pv_primary": "Eigen zonneprognose gebruiken in plaats van Solcast",
           "price_resolution": "Prijsinterval energiecontract",
           "total_energy_sensor": "Totale energieverbruik sensor",
           "home_consumption_energy_sensor": "Energiemeter voor de verbruiksprognose",
@@ -82,6 +85,16 @@
           "price_peak_min_duration_minutes": "Kortere toekomstige piekblokken worden overgeslagen, niet verlengd. Standaard 60 minuten; 0 schakelt dit filter uit. Een lopend blok blijft behouden. Alleen voor dure prijspieken."
         }
       },
+      "roof": {
+        "title": "Dakvlak {index}",
+        "description": "Open-Meteo ontvangt de HA-locatie afgerond op twee decimalen. Helling vanaf horizontaal. Oriëntatie: 0° noord, 90° oost, 180° zuid, 270° west.",
+        "data": {
+          "panels": "Aantal panelen",
+          "wp": "Wp per paneel",
+          "tilt": "Helling (°)",
+          "orientation": "Oriëntatie (°)"
+        }
+      },
       "device": {
         "title": "Apparaatverbruik",
         "description": "Instellingen voor {entity}. Energie en duur worden uit de historie geleerd. Een vaste start of prijsblok verplaatst het geleerde profiel; dit schakelt geen apparaten. Kies voor continue verwarming een prijsresponsief aandeel onder 1 om de overige klokgebonden basis te behouden; 0 schakelt verschuiving uit. Dit aandeel is ingesteld, niet uit actuele prijzen afgeleid.",
@@ -104,6 +117,9 @@
       "unsupported_planner_kind": "Dit plannertype wordt niet meer ondersteund. Verwijder deze integratieconfiguratie."
     },
     "error": {
+      "solar_source_required": "Kies eerst de Solcast-sensor voor vandaag of laat de lokale prognose aan voor de accu.",
+      "pv_count_invalid": "Kies voor de eigen prognose 1 tot 8 dakvlakken.",
+      "pv_meter_required": "Kies voor het leren de cumulatieve productiemeter (Wh of kWh), niet de teruglevering.",
       "duplicate_energy_source": "Dezelfde meter is meermaals geselecteerd.",
       "no_energy_sources": "Selecteer een totaalmeter of apparaatmeters.",
       "price_sensor_required": "Selecteer eerst een prijssensor voor een goedkoop prijsblok.",
@@ -126,6 +142,9 @@
           "battery_discharged_energy_sensor": "Totale ontlading accu (optioneel, kWh; stap ≤ 0,1, vertraging ≤ 60 s)",
           "weather_entity": "Weersverwachting (optioneel, per uur)",
           "solar_energy_sensor": "Gemeten zonneopbrengst (optioneel, kWh of Wh)",
+          "pv_count": "Dakvlakken voor eigen zonneprognose (0 = uit)",
+          "pv_limit": "Maximaal AC-vermogen omvormer in W (0 = onbeperkt)",
+          "pv_primary": "Eigen zonneprognose gebruiken in plaats van Solcast",
           "total_energy_sensor": "Totale energieverbruik sensor",
           "home_consumption_energy_sensor": "Energiemeter voor de verbruiksprognose",
           "price_resolution": "Prijsinterval energiecontract",
@@ -158,6 +177,16 @@
           "price_peak_min_duration_minutes": "Kortere toekomstige piekblokken worden overgeslagen, niet verlengd. Standaard 60 minuten; 0 schakelt dit filter uit. Een lopend blok blijft behouden. Alleen voor dure prijspieken."
         }
       },
+      "roof": {
+        "title": "Dakvlak {index}",
+        "description": "Open-Meteo ontvangt de HA-locatie afgerond op twee decimalen. Helling vanaf horizontaal. Oriëntatie: 0° noord, 90° oost, 180° zuid, 270° west.",
+        "data": {
+          "panels": "Aantal panelen",
+          "wp": "Wp per paneel",
+          "tilt": "Helling (°)",
+          "orientation": "Oriëntatie (°)"
+        }
+      },
       "device": {
         "title": "Apparaatverbruik",
         "description": "Instellingen voor {entity}. Energie en duur worden uit de historie geleerd. Een vaste start of prijsblok verplaatst het geleerde profiel; dit schakelt geen apparaten. Kies voor continue verwarming een prijsresponsief aandeel onder 1 om de overige klokgebonden basis te behouden; 0 schakelt verschuiving uit. Dit aandeel is ingesteld, niet uit actuele prijzen afgeleid.",
@@ -180,6 +209,9 @@
       "unsupported_planner_kind": "Dit plannertype wordt niet meer ondersteund. Verwijder deze integratieconfiguratie."
     },
     "error": {
+      "solar_source_required": "Kies eerst de Solcast-sensor voor vandaag of laat de lokale prognose aan voor de accu.",
+      "pv_count_invalid": "Kies voor de eigen prognose 1 tot 8 dakvlakken.",
+      "pv_meter_required": "Kies voor het leren de cumulatieve productiemeter (Wh of kWh), niet de teruglevering.",
       "duplicate_energy_source": "Dezelfde meter is meermaals geselecteerd.",
       "no_energy_sources": "Selecteer een totaalmeter of apparaatmeters.",
       "price_sensor_required": "Selecteer eerst een prijssensor voor een goedkoop prijsblok.",

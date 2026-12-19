@@ -306,6 +306,13 @@ async def _async_setup_household(hass, entry):
     await _async_register_frontend(hass)
     shared = SharedSources()
     children = {}
+    config = {**entry.data, **entry.options}
+    if config.get('pv_count'):
+        from .solar_source import SolarSource
+        shared.solar = SolarSource(hass, config)
+        solar_sources = hass.data.setdefault(f'{DOMAIN}_solar', {})
+        solar_sources[entry.entry_id] = shared.solar
+        entry.async_on_unload(lambda: solar_sources.pop(entry.entry_id, None))
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = children
     root = dr.async_get(hass).async_get_or_create(
         config_entry_id=entry.entry_id, identifiers={(DOMAIN, entry.entry_id)},
@@ -360,6 +367,8 @@ async def _async_setup_household(hass, entry):
     if tracked:
         entry.async_on_unload(async_track_state_change_event(hass, list(tracked), source_changed))
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    if getattr(shared, 'solar', None):
+        await shared.solar.start(entry, children)
     entry.async_on_unload(entry.add_update_listener(_async_update_listener))
     return True
 

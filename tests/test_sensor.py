@@ -636,6 +636,22 @@ class HomeDemandDetailsTest(unittest.TestCase):
         self.assertIn('estimated_hourly_home_demand',entity._unrecorded_attributes)
 
 
+class LocalSolarSensorTest(unittest.TestCase):
+    def test_quarter_data_on_separate_device(self):
+        from custom_components.smart_energy_planner import sensor
+        now = sensor.dt_util.now()
+        current = int(now.timestamp()) // 900 * 900
+        source = types.SimpleNamespace(primary=False, listeners=set(), fetched=current,
+            current=lambda at: dict(today=2.1, samples=5, quarters={current: .12, current+86400*2: .4}))
+        entity = sensor.LocalSolarSensor('house', source, 'today', 'Today', 'kWh')
+        self.assertIn((sensor.DOMAIN, 'house_solar'), entity._attr_device_info['identifiers'])
+        self.assertAlmostEqual(entity.native_value, 2.1)
+        self.assertEqual(len(entity.extra_state_attributes['quarters']), 1)
+        source.current = lambda at: None
+        self.assertFalse(entity.available)
+        self.assertIsNone(entity.native_value)
+
+
 class IndependentDemandSensorTest(unittest.TestCase):
     def test_hourly_totals_keep_both_fall_back_hours_separate(self):
         from datetime import timedelta, timezone

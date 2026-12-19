@@ -25,6 +25,9 @@
           "solcast_today_sensor": "Solcast solar forecast for today",
           "weather_entity": "Weather forecast (optional, hourly)",
           "solar_energy_sensor": "Measured solar generation (optional, kWh or Wh)",
+          "pv_count": "Roof planes for local PV forecast (0 = off)",
+          "pv_limit": "Inverter AC limit in W (0 = unlimited)",
+          "pv_primary": "Use local PV forecast instead of Solcast",
           "price_resolution": "Energy contract price interval",
           "total_energy_sensor": "Total home energy sensor",
           "home_consumption_energy_sensor": "Energy meter for the home consumption forecast",
@@ -82,6 +85,16 @@
           "price_peak_min_duration_minutes": "Skip shorter future peak blocks instead of extending them. Default 60 minutes; 0 disables this filter. Active blocks are retained. Expensive peaks only."
         }
       },
+      "roof": {
+        "title": "Roof plane {index}",
+        "description": "Open-Meteo receives the HA location rounded to two decimals. Tilt from horizontal. Bearing: 0° north, 90° east, 180° south, 270° west.",
+        "data": {
+          "panels": "Number of panels",
+          "wp": "Wp per panel",
+          "tilt": "Tilt (°)",
+          "orientation": "Bearing (°)"
+        }
+      },
       "device": {
         "title": "Appliance consumption",
         "description": "Settings for {entity}. Energy and duration are learned from history. A fixed start or price block moves the learned profile; this does not control devices. For continuous heating, set a price-responsive fraction below 1 to keep the remaining clock-time base; 0 disables shifting. The fraction is configured, not inferred from current prices.",
@@ -104,6 +117,9 @@
       "unsupported_planner_kind": "This planner type is no longer supported. Remove this integration entry."
     },
     "error": {
+      "solar_source_required": "Select the Solcast sensor for today or keep local forecasting enabled for the battery.",
+      "pv_count_invalid": "Choose 1 to 8 roof planes for local forecasting.",
+      "pv_meter_required": "Select the cumulative production meter (Wh or kWh), not export, for learning.",
       "duplicate_energy_source": "The same meter is selected more than once.",
       "no_energy_sources": "Select a household total or appliance meters.",
       "price_sensor_required": "A price sensor is required for a cheapest block.",
@@ -126,6 +142,9 @@
           "battery_discharged_energy_sensor": "Gross discharge meter (optional, kWh; step ≤ 0.1, lag ≤ 60 s)",
           "weather_entity": "Weather forecast (optional, hourly)",
           "solar_energy_sensor": "Measured solar generation (optional, kWh or Wh)",
+          "pv_count": "Roof planes for local PV forecast (0 = off)",
+          "pv_limit": "Inverter AC limit in W (0 = unlimited)",
+          "pv_primary": "Use local PV forecast instead of Solcast",
           "total_energy_sensor": "Total home energy sensor",
           "home_consumption_energy_sensor": "Energy meter for the home consumption forecast",
           "price_resolution": "Energy contract price interval",
@@ -158,6 +177,16 @@
           "price_peak_min_duration_minutes": "Skip shorter future peak blocks instead of extending them. Default 60 minutes; 0 disables this filter. Active blocks are retained. Expensive peaks only."
         }
       },
+      "roof": {
+        "title": "Roof plane {index}",
+        "description": "Open-Meteo receives the HA location rounded to two decimals. Tilt from horizontal. Bearing: 0° north, 90° east, 180° south, 270° west.",
+        "data": {
+          "panels": "Number of panels",
+          "wp": "Wp per panel",
+          "tilt": "Tilt (°)",
+          "orientation": "Bearing (°)"
+        }
+      },
       "device": {
         "title": "Appliance consumption",
         "description": "Settings for {entity}. Energy and duration are learned from history. A fixed start or price block moves the learned profile; this does not control devices. For continuous heating, set a price-responsive fraction below 1 to keep the remaining clock-time base; 0 disables shifting. The fraction is configured, not inferred from current prices.",
@@ -180,6 +209,9 @@
       "unsupported_planner_kind": "This planner type is no longer supported. Remove this integration entry."
     },
     "error": {
+      "solar_source_required": "Select the Solcast sensor for today or keep local forecasting enabled for the battery.",
+      "pv_count_invalid": "Choose 1 to 8 roof planes for local forecasting.",
+      "pv_meter_required": "Select the cumulative production meter (Wh or kWh), not export, for learning.",
       "duplicate_energy_source": "The same meter is selected more than once.",
       "no_energy_sources": "Select a household total or appliance meters.",
       "price_sensor_required": "A price sensor is required for a cheapest block.",

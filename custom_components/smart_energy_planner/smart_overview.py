@@ -199,7 +199,13 @@ async def async_overview_metrics(coordinator, now, result):
         await coordinator._async_persist_runtime_state({**runtime, WEEK_STATE: week})
         runtime[WEEK_STATE] = week
 
-    solar_total, solar = _solar(state(CONF_SOLCAST_TODAY_SENSOR), now)
+    local = getattr(getattr(coordinator, 'shared_sources', None), 'solar', None)
+    if local and local.primary:
+        forecast = local.current(now)
+        solar_total = forecast['today'] if forecast else None
+        solar = [(w.start, w.end, w.forecast_kwh) for w in local.windows(now)]
+    else:
+        solar_total, solar = _solar(state(CONF_SOLCAST_TODAY_SENSOR), now)
     metrics['estimated_solar_today'] = solar_total
     metrics['estimated_home_demand_today'] = (result.estimated_total_home_demand_kwh
         if result.status in ('ready', 'ready_with_warnings') else None)

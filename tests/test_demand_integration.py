@@ -49,6 +49,31 @@ class DemandIntegrationTest(unittest.TestCase):
         lookup.start()
         self.addCleanup(lookup.stop)
 
+    def test_primary_pv_supplies_battery_and_fails_closed(self):
+        from custom_components.smart_energy_planner.battery_models import SolarWindow
+        now = fixtures()[0]
+        c = coordinator()
+        c.config_entry = SimpleNamespace(entry_id='battery', options={}, data=dict(
+            planner_kind='battery', demand_forecast_sensor='forecast', price_sensor='prices',
+            solcast_today_sensor='sun', battery_soc_sensor='soc'))
+        states = {'sun': SimpleNamespace(state='90', attributes={}),
+                  'soc': SimpleNamespace(state='65', attributes={})}
+        c.hass = SimpleNamespace(states=SimpleNamespace(get=states.get, async_all=lambda: []))
+        c._schedule_source_error_retry = Mock()
+        c._cancel_source_error_retry = Mock()
+        source = SimpleNamespace(primary=True, current=Mock(return_value=None), windows=Mock())
+        c.shared_sources = SimpleNamespace(solar=source)
+        with patch.object(c._async_update_data.__globals__['dt_util'], 'now', return_value=now):
+            result = asyncio.run(c._async_update_data())
+            self.assertEqual(result.status, 'waiting_for_solar_forecast', result.source_errors)
+            self.assertFalse(result.planned_battery_mode_windows)
+            source.current.return_value = dict(today=1.5, tomorrow=2.)
+            source.windows.return_value = [SolarWindow(now, now+timedelta(minutes=15), 1.5, None, None)]
+            result = asyncio.run(c._async_update_data())
+            self.assertEqual(result.source_status['local_solar'], 'ok')
+            self.assertNotIn('solcast_today_sensor', result.source_status)
+            self.assertAlmostEqual(sum(r['estimated_kwh'] for r in result.estimated_hourly_solar_forecast), 1.5)
+
     def test_waiting_forecast_preserves_other_live_sources_without_commands(self):
         now, _, prices, _=fixtures()
         c=coordinator()
@@ -88,7 +113,30 @@ class DemandIntegrationTest(unittest.TestCase):
                                       {'sensor.meter'},'hour',{'energy':'kWh'},{'sum'})
         self.assertEqual(result,{'sensor.meter':[]})
 
+    def test_ready_battery_uses_local_quarters_not_solcast(self):
+        from custom_components.smart_energy_planner.battery_models import SolarWindow
+        now = fixtures()[0]
+        windows = [SolarWindow(now + timedelta(minutes=15*i), now + timedelta(minutes=15*(i+1)),
+                               .25 if 48 <= i < 52 else 0, None, None) for i in range(192)]
+        local = SimpleNamespace(primary=True, current=lambda at: dict(today=1., tomorrow=0.),
+                                windows=lambda at: windows)
+        result = self._run_external_forecast(local)
+        self.assertIn(result.status, ('ready', 'ready_with_warnings'), result.source_errors)
+        self.assertEqual(result.source_status['local_solar'], 'ok')
+        self.assertAlmostEqual(sum(r['estimated_kwh'] for r in result.estimated_hourly_solar_forecast), 1.)
+
+    def test_comparison_only_does_not_replace_solcast(self):
+        local = SimpleNamespace(primary=False, current=Mock(), windows=Mock())
+        result = self._run_external_forecast(local)
+        self.assertNotIn('local_solar', result.source_status)
+        self.assertEqual(result.source_status['solcast_today_sensor'], 'ok')
+        local.current.assert_not_called()
+        local.windows.assert_not_called()
+
     def test_selected_forecast_skips_internal_learning_in_coordinator(self):
+        self._run_external_forecast()
+
+    def _run_external_forecast(self, local=None):
         now, histories, prices, devices = fixtures()
         forecast, _, _ = build_demand_forecast(histories, devices, total_entity='house', now=now, prices=prices)
         c=coordinator()
@@ -101,6 +149,10 @@ class DemandIntegrationTest(unittest.TestCase):
             'prices':SimpleNamespace(state='.4',attributes={'raw_today':[
                 dict(start=p.start.isoformat(),end=p.end.isoformat(),value=p.price) for p in prices]})}
         c.hass=SimpleNamespace(data={},states=SimpleNamespace(get=states.get,async_all=lambda:[]))
+        if local:
+            c.config_entry.data['solcast_today_sensor'] = 'sun'
+            states['sun'] = SimpleNamespace(state='90', attributes={})
+            c.shared_sources = SimpleNamespace(solar=local)
         c._start_background_battery_search=Mock()
         c._schedule_source_error_retry=Mock()
         c._cancel_source_error_retry=Mock()
@@ -115,6 +167,7 @@ class DemandIntegrationTest(unittest.TestCase):
         self.assertNotEqual(result.status,'planner_runtime_error',result.source_errors)
         self.assertEqual(result.source_status['demand_forecast_sensor'],'ok')
         c._async_get_average_daily_usage.assert_not_called()
+        return result
 
     def test_external_intervals_ignore_removed_demand_margin(self):
         now, forecast, result = demand_plan()

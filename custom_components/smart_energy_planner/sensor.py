@@ -85,6 +85,64 @@ async def async_setup_entry(
     """Set up Smart Energy Planner sensors."""
     from .household import async_setup_platform
     await async_setup_platform(hass, entry, async_add_entities, _async_setup_planner_sensors)
+    source = hass.data.get(f'{DOMAIN}_solar', {}).get(entry.entry_id)
+    if source:
+        async_add_entities([LocalSolarSensor(entry.entry_id, source, *description) for description in (
+            ('power', 'Verwacht vermogen', 'W'), ('today', 'Vandaag', 'kWh'),
+            ('remaining', 'Resterend vandaag', 'kWh'), ('tomorrow', 'Morgen', 'kWh'),
+            ('day_after', 'Overmorgen', 'kWh'), ('factor', 'Leerfactor', None),
+            ('mae', 'Gemiddelde absolute uurfout', 'kWh'), ('reliability', 'Kwaliteitsscore', '%'),
+        )])
+
+
+class LocalSolarSensor(SensorEntity):
+    _attr_has_entity_name = True
+    _attr_should_poll = False
+    _attr_attribution = 'Weather data by Open-Meteo.com (CC BY 4.0)'
+
+    def __init__(self, entry_id, source, key, name, unit):
+        self.source = source
+        self.key = key
+        self._attr_name = name
+        self._attr_native_unit_of_measurement = unit
+        self._attr_unique_id = f'{entry_id}_solar_{key}'
+        self._attr_device_info = {
+            'identifiers': {(DOMAIN, entry_id + '_solar')}, 'name': 'Zonneprognose',
+            'manufacturer': 'Smart Energy Planner', 'via_device': (DOMAIN, entry_id),
+        }
+
+    async def async_added_to_hass(self):
+        await super().async_added_to_hass()
+        self.source.listeners.add(self.async_write_ha_state)
+        self.async_on_remove(lambda: self.source.listeners.discard(self.async_write_ha_state))
+
+    @property
+    def available(self):
+        return self.source.current(dt_util.now()) is not None
+
+    @property
+    def native_value(self):
+        data = self.source.current(dt_util.now())
+        value = data.get(self.key) if data else None
+        return None if value is None else round(value, 3)
+
+    @property
+    def extra_state_attributes(self):
+        now = dt_util.now()
+        data = self.source.current(now)
+        if not data:
+            return {}
+        attrs = dict(samples=data['samples'], used_for_planning=self.source.primary,
+                     weather_updated=datetime.fromtimestamp(self.source.fetched, now.tzinfo).isoformat())
+        days = ('today', 'tomorrow', 'day_after')
+        if self.key in days:
+            day = now.date() + timedelta(days=days.index(self.key))
+            attrs['quarters'] = [dict(start=at.isoformat(), kwh=round(value, 6))
+                                 for t, value in data['quarters'].items()
+                                 if (at := datetime.fromtimestamp(t, now.tzinfo)).date() == day]
+        if self.key == 'mae':
+            attrs['comparison'] = data['comparison']
+        return attrs
 
 
 async def _async_setup_planner_sensors(hass, entry, async_add_entities):
@@ -456,6 +514,10 @@ class BatteryStrategySensor(BatteryPlannerSensor):
                 'battery_soc_sensor')
         sources = {key: value for key in keys
                    if (value := _configured_source_entity(self.coordinator, key))}
+        local = getattr(getattr(self.coordinator, 'shared_sources', None), 'solar', None)
+        if local and local.primary:
+            sources.pop('solcast_today_sensor', None)
+            sources.pop('solcast_tomorrow_sensor', None)
         attributes = super().extra_state_attributes | {
             'status': getattr(self.coordinator.data, 'status', None),
             'source_entities': sources,
