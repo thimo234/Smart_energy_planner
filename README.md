@@ -95,6 +95,15 @@ sunset. The midnight reset does not count as production.
 If the selected device is removed, select a new source before planning resumes.
 Existing household solar settings migrate automatically.
 
+To show the learned forecast as a dashed line in Home Assistant's **Energy**
+dashboard, edit your existing solar production source in the Energy settings.
+Keep the actual production meter. Select the **Smart Energy Planner** household
+(by its configured title) in the forecast list and save. No battery is required.
+Select only one forecast for the same panels: Home Assistant adds forecasts
+together. If several meters cover one installation, select the household only
+once. The dashboard uses the same corrected forecast as the solar device;
+missing or expired forecasts are omitted rather than reported as zero.
+
 Choose an optional weather entity for outdoor temperature history and forecasts.
 The planner reads temperature attributes from Recorder weather states and uses
 Home Assistant's hourly `weather.get_forecasts` API for forecast temperatures.
