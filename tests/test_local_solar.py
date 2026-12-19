@@ -211,6 +211,9 @@ class SourceTest(unittest.IsolatedAsyncioTestCase):
                                states=SimpleNamespace(get=lambda key: meter if key == 'sensor.day' else None))
         source = SolarSource(hass, dict(pv_roofs=[ROOF], solar_daily_energy_sensor='sensor.day',
                                         solar_energy_sensor='sensor.all'))
+        self.assertEqual(source.meter, 'sensor.all')
+        self.assertFalse(source.daily)
+        source = SolarSource(hass, dict(pv_roofs=[ROOF], solar_daily_energy_sensor='sensor.day'))
         source.store = AsyncMock()
         source.fetch = AsyncMock(return_value=pv.combine([(ROOF, weather())]))
         for minutes, wh in [(45, 0), (60, 1000), (120, 1900)]:
@@ -237,7 +240,7 @@ class SourceTest(unittest.IsolatedAsyncioTestCase):
                                states=SimpleNamespace(get=lambda key: meter))
         for daily, offset in ((True, -10), (True, 0), (False, -10)):
             with self.subTest(daily=daily, report_seconds=offset):
-                source = SolarSource(hass, dict(pv_roofs=[ROOF], solar_energy_sensor='sensor.all',
+                source = SolarSource(hass, dict(pv_roofs=[ROOF], solar_energy_sensor=None if daily else 'sensor.all',
                                                 solar_daily_energy_sensor='sensor.day' if daily else None))
                 source.store = AsyncMock()
                 source.fetch = AsyncMock(return_value=pv.combine([(ROOF, weather(midnight))]))

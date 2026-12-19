@@ -27,8 +27,7 @@
           "export_price_sensor": "Terugleverprijs sensor",
           "weather_entity": "Weersverwachting (optioneel, per uur)",
           "price_resolution": "Prijsinterval energiecontract",
-          "total_energy_sensor": "Totale energieverbruik sensor",
-          "home_consumption_energy_sensor": "Energiemeter voor de verbruiksprognose",
+          "home_consumption_energy_sensor": "Totaal zelf gebruikte energie (Wh of kWh)",
           "demand_energy_sensors": "Energiemeters van apparaten",
           "price_window_duration_hours": "Duur goedkoop blok voor verbruiksprognose (uur)",
           "price_window_whole_hour_start": "Start goedkoop blok voor verbruiksprognose op het hele uur",
@@ -125,7 +124,7 @@
           "battery_discharged_energy_sensor": "Totale ontlading accu (optioneel, kWh; stap ≤ 0,1, vertraging ≤ 60 s)",
           "weather_entity": "Weersverwachting (optioneel, per uur)",
           "total_energy_sensor": "Totale energieverbruik sensor",
-          "home_consumption_energy_sensor": "Energiemeter voor de verbruiksprognose",
+          "home_consumption_energy_sensor": "Totaal zelf gebruikte energie (Wh of kWh)",
           "price_resolution": "Prijsinterval energiecontract",
           "price_window_type": "Type prijsvenster",
           "price_window_duration_hours": "Duur aaneengesloten prijsvenster (uren)",
@@ -472,19 +471,18 @@
     "solar": {
       "entry_type": "Zonneprognose",
       "initiate_flow": {
-        "user": "Zonneforecast toevoegen"
+        "user": "Zonne-energieprognose toevoegen"
       },
       "step": {
         "user": {
-          "title": "Zonneforecast toevoegen"
+          "title": "Zonne-energieprognose toevoegen"
         },
         "configure": {
           "title": "Zonneprognose",
-          "description": "Kies de dagteller of de doorlopende teller van alle panelen, niet de teruglevering aan het net. De dagteller begint elke nacht opnieuw. Als je beide kiest, leert de prognose van de toename per uur op de dagteller.",
+          "description": "Kies de doorlopende productieteller van alle panelen. De prognose leert van de toename per uur. De lijst gebruikt de naam en het entiteits-ID om zonneproductie te herkennen (bijvoorbeeld PV of zonneopbrengst).",
           "data": {
             "planner_name": "Naam",
-            "solar_energy_sensor": "Cumulatieve zonneopbrengst (Wh of kWh)",
-            "solar_daily_energy_sensor": "Werkelijke zonneopbrengst vandaag (Wh of kWh)",
+            "solar_energy_sensor": "Totale zonneopbrengst (Wh of kWh)",
             "pv_count": "Aantal dakvlakken (1–8)",
             "pv_limit": "Maximaal AC-vermogen omvormer in W (0 = onbeperkt)"
           }
@@ -506,7 +504,7 @@
       },
       "error": {
         "pv_count_invalid": "Kies 1 tot 8 dakvlakken.",
-        "unsupported_energy_meter": "Kies een beschikbare energieteller met eenheid Wh of kWh en state_class total of total_increasing."
+        "unsupported_energy_meter": "Kies een beschikbare doorlopende zonneproductieteller in Wh of kWh, geen dagteller of teruglevering."
       },
       "abort": {
         "already_configured": "Er is al een zonneprognose. Pas het bestaande apparaat aan."

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 import math
+import re
 from uuid import uuid4
 
 import voluptuous as vol
@@ -27,7 +28,7 @@ def _build_household_schema(hass, data=None):
     fields = {}
     for marker, value in _build_battery_schema(hass, data).schema.items():
         key = marker.schema
-        if key not in SHARED_SOURCE_KEYS and key != CONF_PLANNER_NAME:
+        if key == CONF_TOTAL_ENERGY_SENSOR or (key not in SHARED_SOURCE_KEYS and key != CONF_PLANNER_NAME):
             continue
         if key in SHARED_SOURCE_KEYS - {CONF_PRICE_SENSOR, CONF_EXPORT_PRICE_TAX_DEDUCTION, CONF_PRICE_RESOLUTION}:
             current = (data or {}).get(key)
@@ -38,7 +39,7 @@ def _build_household_schema(hass, data=None):
         selector.EntitySelectorConfig(domain='weather'))
     data = data or {}
     meter = data.get(CONF_HOME_CONSUMPTION_ENERGY_SENSOR)
-    fields[vol.Optional(CONF_HOME_CONSUMPTION_ENERGY_SENSOR, **({'default': meter} if meter else {}))] = (
+    fields[_optional_sensor(CONF_HOME_CONSUMPTION_ENERGY_SENSOR, meter)] = (
         _demand_meter_selector(hass, current=[meter] if meter else []))
     meters = data.get(CONF_DEMAND_ENERGY_SENSORS) or []
     fields[vol.Optional(CONF_DEMAND_ENERGY_SENSORS, default=meters)] = (
@@ -222,8 +223,6 @@ def _merge_options_data(
         CONF_PLANNER_KIND: planner_kind,
     }
 
-
-SOLAR_METER_KEYS = (CONF_SOLAR_ENERGY_SENSOR, 'solar_daily_energy_sensor')
 
 
 def _optional_sensor(key, current):
@@ -486,11 +485,45 @@ def _demand_meter_ids(hass):
     return result
 
 
-def _demand_meter_selector(hass, multiple=False, current=()):
+# HA energy metadata describes units and aggregation, not the energy source.
+# Match both the entity ID and display name, rejecting known non-production counters.
+_PV_SOURCE = re.compile(r'^(pv[0-9]*|solar.*|zonne.*|zon|omvormer|inverter|opwek.*|photovoltaic.*|yield)$')
+# Keep short words like "net" token-bound so SolarNet remains a valid source.
+_NOT_PV_TOTAL = re.compile(
+    r'^(day|hourly|weekly|monthly|yearly|annual|month|year|week|hour|'
+    r'dag.*|uur|maand.*|jaar.*|forecast.*|predicted|prognose|verwacht.*|solcast|'
+    r'grid|net|feedin|feed|levering|consumed|battery|accu|batterij|charge|discharge|load|self|kosten|cost)$')
+_NOT_PV_COMPOUND = re.compile(
+    r'today|yesterday|daily|vandaag|gisteren|etmaal|(?<!\d)24[\s_-]*(?:h|hrs?|hours?|uur)(?![a-z0-9])|'
+    r'import|export|teruglever|netlevering|verbruik|consumption')
+
+
+def _solar_meter_ids(hass):
+    """Return available, cumulative gross PV generation meters only."""
+    result = []
+    for entity in _demand_meter_ids(hass):
+        state = hass.states.get(entity)
+        if state is None:
+            continue
+        attrs = state.attributes
+        if (attrs.get('device_class') not in (None, 'energy') or float(state.state) < 0
+                or attrs.get('last_reset') or 'last_period' in attrs or 'next_reset' in attrs):
+            continue
+        name = f"{entity} {attrs.get('friendly_name', '')}".lower()
+        if _NOT_PV_COMPOUND.search(name):
+            continue
+        words = re.findall(r'[a-z0-9]+', name)
+        if any(map(_PV_SOURCE.match, words)) and not any(map(_NOT_PV_TOTAL.match, words)):
+            result.append(entity)
+    return result
+
+
+def _demand_meter_selector(hass, multiple=False, current=(), *, allowed=None):
     # A closed select also stays closed when no meters match. An empty entity
     # include_entities list otherwise permits all entities in HA.
     options = []
-    for entity in dict.fromkeys([*_demand_meter_ids(hass), *current]):
+    meters = _demand_meter_ids(hass) if allowed is None else allowed
+    for entity in dict.fromkeys([*meters, *current]):
         state = hass.states.get(entity)
         name = state.attributes.get('friendly_name', entity) if state else entity
         options.append(selector.SelectOptionDict(value=entity, label=f'{name} ({entity})'))
@@ -508,6 +541,9 @@ class DemandDeviceFlow:
         self._demand_queue = list(data.get(CONF_DEMAND_ENERGY_SENSORS, []))
         self._demand_rules = []
         total = data.get(CONF_HOME_CONSUMPTION_ENERGY_SENSOR if household else CONF_TOTAL_ENERGY_SENSOR)
+        if household:
+            # Both overview learning and existing planner bindings use this one selection.
+            self._demand_data[CONF_TOTAL_ENERGY_SENSOR] = total
         error = ('duplicate_energy_source' if total in self._demand_queue or len(set(self._demand_queue)) != len(self._demand_queue)
                  else 'no_energy_sources' if not household and not total and not self._demand_queue else None)
         selected = self._demand_queue + ([total] if total else [])
@@ -591,17 +627,22 @@ class PlannerSubentryFlow(DemandDeviceFlow, ConfigSubentryFlow):
     def _solar_schema(self, data):
         fields = {vol.Required(CONF_PLANNER_NAME, default=data.get(CONF_PLANNER_NAME, 'Zonneprognose')):
                   selector.TextSelector()}
-        allowed = _demand_meter_ids(self.hass)
-        for key in SOLAR_METER_KEYS:
-            offline = self._offline_meter(key)
-            meter = data.get(key)
-            current = meter if meter in allowed or meter == offline else None
-            fields[_optional_sensor(key, current)] = _demand_meter_selector(
-                self.hass, current=[offline] if offline else [])
+        allowed = self._solar_meters()
+        meter = data.get(CONF_SOLAR_ENERGY_SENSOR)
+        default = {'default': meter} if meter in allowed else {}
+        fields[vol.Required(CONF_SOLAR_ENERGY_SENSOR, **default)] = _demand_meter_selector(
+            self.hass, allowed=allowed)
         for key, low, high in (('pv_count', 1, 8), ('pv_limit', 0, 1000000)):
             fields[vol.Required(key, default=data.get(key, low))] = selector.NumberSelector(
                 selector.NumberSelectorConfig(min=low, max=high, step=1, mode=selector.NumberSelectorMode.BOX))
         return vol.Schema(fields)
+
+    def _solar_meters(self):
+        meters = _solar_meter_ids(self.hass)
+        offline = self._offline_meter(CONF_SOLAR_ENERGY_SENSOR)
+        if offline:
+            meters.append(offline)
+        return meters
 
     def _offline_meter(self, key):
         editing = getattr(self, '_editing', None)
@@ -613,7 +654,7 @@ class PlannerSubentryFlow(DemandDeviceFlow, ConfigSubentryFlow):
         choices = {}
         device = solar_device(self._get_entry())
         if device:
-            choices['local:' + device.subentry_id] = device.title
+            choices['local:' + device.subentry_id] = device.title or 'Zonneprognose'
         for entity in _filter_solcast_sensors(self.hass):
             state = self.hass.states.get(entity)
             choices[entity] = state.attributes.get('friendly_name') or entity
@@ -658,16 +699,14 @@ class PlannerSubentryFlow(DemandDeviceFlow, ConfigSubentryFlow):
         errors = {}
         if user_input is not None:
             data = _normalize_selector_values(user_input)
-            meters = {key: data[key] for key in SOLAR_METER_KEYS if data.get(key)}
-            allowed = _demand_meter_ids(self.hass)
+            meter = data.get(CONF_SOLAR_ENERGY_SENSOR)
             if data.get('pv_count') not in range(1, 9):
                 errors['base'] = 'pv_count_invalid'
-            elif not meters or any(value not in allowed and value != self._offline_meter(key)
-                                   for key, value in meters.items()):
+            elif meter not in self._solar_meters():
                 errors['base'] = 'unsupported_energy_meter'
             else:
                 settings = {k: data[k] for k in (CONF_PLANNER_NAME, 'pv_count', 'pv_limit') if k in data}
-                self._solar_data = {**settings, **meters, 'pv_roofs': []}
+                self._solar_data = {**settings, CONF_SOLAR_ENERGY_SENSOR: meter, 'pv_roofs': []}
                 return await self.async_step_roof()
         return self.async_show_form(step_id='configure', data_schema=self._child_schema(user_input), errors=errors)
 
@@ -949,7 +988,8 @@ class SmartEnergyPlannerOptionsFlow(DemandDeviceFlow, OptionsFlow):
         if planner_kind == PLANNER_KIND_HOUSEHOLD:
             current = household_overview(self.config_entry).data
             merged.update({k: current[k] for k in DEMAND_SETTINGS if k in current and k != CONF_TOTAL_ENERGY_SENSOR})
-            merged[CONF_HOME_CONSUMPTION_ENERGY_SENSOR] = current.get(CONF_TOTAL_ENERGY_SENSOR)
+            merged[CONF_HOME_CONSUMPTION_ENERGY_SENSOR] = _normalize_selector_value(
+                current.get(CONF_TOTAL_ENERGY_SENSOR) or merged.get(CONF_TOTAL_ENERGY_SENSOR))
             if user_input is not None:
                 data = {**{key: None for key in SHARED_SOURCE_KEYS},
                         CONF_DEMAND_ENERGY_SENSORS: [],
@@ -958,10 +998,13 @@ class SmartEnergyPlannerOptionsFlow(DemandDeviceFlow, OptionsFlow):
                         **_normalize_selector_values(user_input), CONF_PLANNER_KIND: PLANNER_KIND_HOUSEHOLD}
                 if not getattr(self, '_demand_devices_complete', False):
                     data[CONF_DEMAND_DEVICES] = current.get(CONF_DEMAND_DEVICES, [])
-                    self._previous_demand_meters = [current.get(CONF_TOTAL_ENERGY_SENSOR),
+                    self._previous_demand_meters = [merged[CONF_HOME_CONSUMPTION_ENERGY_SENSOR],
                                                    *current.get(CONF_DEMAND_ENERGY_SENSORS, [])]
                     return await self._start_demand_devices(data, 'init', household=True)
-                self.hass.config_entries.async_update_entry(self.config_entry, title=data[CONF_PLANNER_NAME])
+                # Publish one consistent snapshot to the reload listener. The options
+                # manager's subsequent write of identical options is a no-op in HA.
+                self.hass.config_entries.async_update_entry(
+                    self.config_entry, title=data[CONF_PLANNER_NAME], options=data)
                 return self.async_create_entry(title='', data=data)
             return self.async_show_form(step_id='init', data_schema=_build_household_schema(self.hass, merged))
         if planner_kind not in (PLANNER_KIND_BATTERY, PLANNER_KIND_PRICE_WINDOW, PLANNER_KIND_DEMAND):

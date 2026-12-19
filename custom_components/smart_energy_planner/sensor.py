@@ -88,9 +88,11 @@ async def async_setup_entry(
     source = hass.data.get(f'{DOMAIN}_solar', {}).get(entry.entry_id)
     if source:
         async_add_entities([LocalSolarSensor(entry.entry_id, source, *description) for description in (
-            ('power', 'Verwacht vermogen', 'W'), ('today', 'Vandaag', 'kWh'),
-            ('remaining', 'Resterend vandaag', 'kWh'), ('tomorrow', 'Morgen', 'kWh'),
-            ('day_after', 'Overmorgen', 'kWh'), ('factor', 'Leerfactor', None),
+            ('power', 'Verwacht zonnevermogen', 'W'),
+            ('today', 'Verwachte zonneopbrengst vandaag', 'kWh'),
+            ('remaining', 'Resterende zonneopbrengst vandaag', 'kWh'),
+            ('tomorrow', 'Verwachte zonneopbrengst morgen', 'kWh'),
+            ('day_after', 'Verwachte zonneopbrengst overmorgen', 'kWh'), ('factor', 'Leerfactor', None),
             ('mae', 'Gemiddelde absolute uurfout', 'kWh'), ('reliability', 'Kwaliteitsscore', '%'),
         )], config_subentry_id=source.subentry_id)
 

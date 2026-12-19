@@ -47,8 +47,9 @@ class SolarSource:
         self.title = 'Zonneprognose'
         self.roofs = config['pv_roofs']
         self.limit = config.get('pv_limit', 0)
-        self.daily = bool(config.get('solar_daily_energy_sensor'))
-        self.meter = config.get('solar_daily_energy_sensor') or config['solar_energy_sensor']
+        # Keep daily-only installations running until a lifetime meter is chosen.
+        self.daily = not config.get('solar_energy_sensor') and bool(config.get('solar_daily_energy_sensor'))
+        self.meter = config['solar_daily_energy_sensor'] if self.daily else config['solar_energy_sensor']
         self.location = [round(hass.config.latitude, 2), round(hass.config.longitude, 2)]
         self.signature = [self.roofs, self.limit, self.meter, self.location, hass.config.time_zone]
         self.capacity = sum(r['panels'] * r['wp'] for r in self.roofs) / 1000

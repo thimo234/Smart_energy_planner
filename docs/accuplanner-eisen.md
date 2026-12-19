@@ -668,13 +668,16 @@ de winsteis bij onbekende voorraad, teruglevering of nieuw ingekochte energie.
     per paneel in. Leg bij de velden uit: helling vanaf horizontaal (0° plat,
     90° verticaal) en kijkrichting (0° noord, 90° oost, 180° zuid, 270° west).
     Geef zo nodig de gezamenlijke omvormergrens in W op (0 = geen grens).
-    Kies de dagteller of de doorlopende productieteller van alle vlakken in Wh
-    of kWh met `state_class` `total` of `total_increasing`, niet de teruglevering.
-    Als beide zijn gekozen, leert het apparaat alleen van de dagteller en
-    blijft de doorlopende teller beschikbaar voor de grafiek. Gebruik de
-    dagteller alleen om te leren, niet als doorlopende grafiekbron. De dagteller
-    moet gedurende de dag actuele meterstanden melden. Gebruik nooit het
-    verschil tussen twee kalenderdagen als uurproductie.
+    Kies één doorlopende productieteller van alle vlakken in Wh of kWh met
+    `state_class` `total` of `total_increasing`. De naam of het entiteits-ID
+    moet zonneproductie herkenbaar maken (bijvoorbeeld PV of zonneopbrengst).
+    Sluit onder meer dagtellers, netteruglevering en verbruik uit. Gebruik de
+    toename per uur voor de correctie en dezelfde teller voor de grafiek.
+    Een bestaande configuratie met alleen een dagteller blijft werken totdat
+    de gebruiker een totaalteller kiest. Bij beide heeft de totaalteller voorrang.
+  - Vraag totaal zelf gebruikte energie één keer in de hoofdinstellingen.
+    Gebruik deze meter voor zowel de verbruiksprognose als de planners.
+    Sla naam en opties tegelijk op en herlaad alleen de integratie.
   - Het apparaat vraagt per vlak instraling, temperatuur en bewolking op bij
     [Open-Meteo](https://open-meteo.com/). Alleen de HA-coördinaten afgerond op
     twee decimalen, helling en richting en de opvraagparameters gaan naar buiten.

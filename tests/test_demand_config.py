@@ -112,6 +112,8 @@ class DemandConfigTest(unittest.IsolatedAsyncioTestCase):
             NumberSelectorMode=SimpleNamespace(BOX='box'), BooleanSelector=lambda: 'boolean')
         build=load_function('config_flow.py','_build_household_schema',vol=vol,selector=selector,
             _build_battery_schema=lambda hass,data:SimpleNamespace(schema={Marker('price_resolution', default='hourly'): 'contract'}),
+            _optional_sensor=lambda key, current: Marker(key),
+            CONF_TOTAL_ENERGY_SENSOR='total_energy_sensor',
             _demand_meter_ids=lambda hass:['sensor.pv_total'],
             _demand_meter_selector=lambda hass, **kw: kw,
             CONF_HOME_CONSUMPTION_ENERGY_SENSOR='home_consumption_energy_sensor',

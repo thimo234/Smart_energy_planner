@@ -27,8 +27,7 @@
           "export_price_sensor": "Export price sensor",
           "weather_entity": "Weather forecast (optional, hourly)",
           "price_resolution": "Energy contract price interval",
-          "total_energy_sensor": "Total home energy sensor",
-          "home_consumption_energy_sensor": "Energy meter for the home consumption forecast",
+          "home_consumption_energy_sensor": "Total household consumption (Wh or kWh)",
           "demand_energy_sensors": "Appliance energy meters",
           "price_window_duration_hours": "Cheap block duration for the consumption forecast (hours)",
           "price_window_whole_hour_start": "Start the consumption forecast cheap block on the whole hour",
@@ -125,7 +124,7 @@
           "battery_discharged_energy_sensor": "Gross discharge meter (optional, kWh; step ≤ 0.1, lag ≤ 60 s)",
           "weather_entity": "Weather forecast (optional, hourly)",
           "total_energy_sensor": "Total home energy sensor",
-          "home_consumption_energy_sensor": "Energy meter for the home consumption forecast",
+          "home_consumption_energy_sensor": "Total household consumption (Wh or kWh)",
           "price_resolution": "Energy contract price interval",
           "price_window_type": "Price window type",
           "price_window_duration_hours": "Contiguous price window duration (hours)",
@@ -480,11 +479,10 @@
         },
         "configure": {
           "title": "Solar forecast",
-          "description": "Select a daily or lifetime generation meter for all panels, not grid export. The daily meter resets at midnight. If you select both, the forecast learns from hourly increases on the daily meter.",
+          "description": "Select the lifetime generation meter for all panels. The forecast learns from hourly increases. The list identifies solar generation by name or entity ID (for example PV or solar).",
           "data": {
             "planner_name": "Name",
-            "solar_energy_sensor": "Cumulative solar production (Wh or kWh)",
-            "solar_daily_energy_sensor": "Actual solar production today (Wh or kWh)",
+            "solar_energy_sensor": "Total solar production (Wh or kWh)",
             "pv_count": "Number of roof planes (1–8)",
             "pv_limit": "Inverter AC limit in W (0 = unlimited)"
           }
@@ -506,7 +504,7 @@
       },
       "error": {
         "pv_count_invalid": "Choose 1 to 8 roof planes.",
-        "unsupported_energy_meter": "Choose an available Wh/kWh energy counter with state_class total or total_increasing."
+        "unsupported_energy_meter": "Choose an available lifetime solar production meter in Wh or kWh, not daily energy or grid export."
       },
       "abort": {
         "already_configured": "A solar forecast already exists. Edit the existing device."

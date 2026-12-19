@@ -315,7 +315,7 @@ async def _async_setup_household(hass, entry):
         solar_config = {k: v for k, v in device.data.items() if not k.startswith('solcast_')}
         shared.solar = SolarSource(hass, solar_config)
         shared.solar.subentry_id = device.subentry_id
-        shared.solar.title = device.title
+        shared.solar.title = device.title or 'Zonneprognose'
         shared.solar.primary = any(s.subentry_type == 'battery' and s.data.get('solar_subentry_id') == device.subentry_id
                                    for s in entry.subentries.values())
         solar_sources = hass.data.setdefault(f'{DOMAIN}_solar', {})
