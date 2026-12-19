@@ -2885,6 +2885,14 @@ start geen nieuwe poging per aansluitend kwartier met dezelfde modus.
 
 ### Prijsbalken op de grote kaart en de minikaart
 
+- Beide kaarten tonen ook de beschikbare prijzen van eerder vandaag. De grote
+  kaart opent rond nu; terugscrollen verkort de vooruitblik niet. De rollende
+  minikaart behoudt bekende prijzen over middernacht zolang de planner draait.
+- De grote kaart toont aaneengesloten kwartieren met dezelfde modus en
+  vrijgavestatus als één selecteerbaar blok met waarden over de hele periode.
+  Een pauze, moduswissel of overgang naar een vooruitblik blijft een grens.
+  Dit verandert niets aan de afzonderlijke stuurmomenten.
+
 - Door PriceWindow geselecteerde uren behouden hun felle kleur. Overige
   prijsbalken krijgen een subtiel zachtere tint van dezelfde kleur.
 - De minikaart toont alleen de grafiek. Toekomstige prijsbalken blijven iets

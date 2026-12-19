@@ -373,9 +373,12 @@ Assistant's entity registry. Existing cards using `planner_entity` still work
 without changes. Old separate price/forecast selections are ignored. The card reads
 `upcoming_energy_price_windows`, `estimated_hourly_home_demand`, and
 `planned_battery_mode_schedule` from that selected planner entity. By default
-the graph starts one hour before the current hour and continues to the last
-known energy price. Add `max_hours_to_show` only if you want to cap the visible
-horizon. The integration registers the Lovelace resource automatically in
+the graph opens one hour before the current slot and continues to the last
+known energy price. Scroll left for earlier prices from today. The rolling mini
+card retains known prices across midnight while the planner is running.
+`max_hours_to_show` caps the horizon from the default starting point, not the
+scrollback. Adjacent slots with the same battery mode form one selectable block;
+previews remain separate from confirmed actions. The integration registers the Lovelace resource automatically in
 storage mode as `/smart_energy_planner/smart-energy-planner-card.js`. YAML-mode
 dashboards still need a manual resource entry.
 

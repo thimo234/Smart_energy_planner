@@ -140,8 +140,58 @@ class DemandIntegrationTest(unittest.TestCase):
     def test_selected_forecast_skips_internal_learning_in_coordinator(self):
         self._run_external_forecast()
 
-    def _run_external_forecast(self, local=None):
+    def test_strategy_retains_morning_prices_for_both_cards(self):
+        midnight = fixtures()[0]
+        result = self._run_external_forecast(elapsed_hours=15)
+        prices = {p['start']: p['price'] for p in result.upcoming_energy_price_windows if p['price_known']}
+        self.assertEqual(prices.get(midnight.isoformat()), .4)
+        self.assertEqual(prices.get((midnight + timedelta(hours=11)).isoformat()), .1)
+        self.assertEqual(prices.get((midnight + timedelta(hours=16)).isoformat()), .4)
+
+    def test_rolling_card_keeps_only_recent_known_prices_across_midnight(self):
+        from custom_components.smart_energy_planner.price_models import PlannerWindow
+        midnight, _, prices, _ = fixtures()
+        c = coordinator()
+        def previous(hour, known=True):
+            return PlannerWindow(midnight + timedelta(hours=hour), midnight + timedelta(hours=hour+1), -.08, known)
+        prior = c._serialize_card_prices(
+            [previous(-25), previous(-2, False), previous(-1), previous(0)],
+            now=midnight - timedelta(minutes=15), horizon_end=midnight + timedelta(hours=1))
+        rows = c._serialize_card_prices(prices, now=midnight + timedelta(minutes=7),
+                                        horizon_end=midnight + timedelta(hours=1))
+        self.assertEqual(rows[:-1], [prior[-2]])
+        self.assertEqual(rows[-1]['price'], .4)
+
+    def test_midnight_prices_survive_waiting_for_soc_without_replaying_plan(self):
+        now, c, states = self._external_forecast_coordinator(elapsed_hours=23.75)
+        raw = states['prices'].attributes['raw_today']
+        states['prices'].attributes['raw_today'] = raw[:24]
+
+        def refresh(at):
+            with patch.object(c._async_update_data.__globals__['dt_util'], 'now', return_value=at):
+                c.data = asyncio.run(c._async_update_data())
+            return c.data
+
+        ready = refresh(now)
+        self.assertIn(ready.status, ('ready', 'ready_with_warnings'), ready.source_errors)
+        self.assertTrue(ready.upcoming_energy_price_windows)
+        states['prices'].attributes['raw_today'] = raw[24:48]
+        states['soc'].state = 'unavailable'
+        waiting = refresh(now + timedelta(minutes=16))
+        self.assertEqual(waiting.status, 'waiting_for_battery_soc', waiting.source_errors)
+        self.assertFalse(waiting.planned_battery_mode_windows)
+        self.assertFalse(waiting.estimated_hourly_home_demand)
+
+        states['soc'].state = '60'
+        recovered = refresh(now + timedelta(minutes=22))
+        self.assertIn(recovered.status, ('ready', 'ready_with_warnings'), recovered.source_errors)
+        prices = {p['start']: p['price'] for p in recovered.upcoming_energy_price_windows if p['price_known']}
+        self.assertEqual(prices.get(raw[23]['start']), raw[23]['value'])
+        self.assertEqual(prices.get(raw[24]['start']), raw[24]['value'])
+
+    def _external_forecast_coordinator(self, local=None, *, elapsed_hours=0):
         now, histories, prices, devices = fixtures()
+        now += timedelta(hours=elapsed_hours)
         forecast, _, _ = build_demand_forecast(histories, devices, total_entity='house', now=now, prices=prices)
         c=coordinator()
         c.config_entry=SimpleNamespace(entry_id='battery', options={}, data=dict(
@@ -165,6 +215,10 @@ class DemandIntegrationTest(unittest.TestCase):
         c._async_persist_runtime_state=AsyncMock()
         c._async_update_battery_profit_tracking=AsyncMock()
         c._async_get_average_daily_usage=AsyncMock(side_effect=AssertionError('internal learning called'))
+        return now, c, states
+
+    def _run_external_forecast(self, local=None, *, elapsed_hours=0):
+        now, c, _ = self._external_forecast_coordinator(local, elapsed_hours=elapsed_hours)
         ns=c._async_update_data.__globals__
         with patch.object(ns['dt_util'],'now',return_value=now), patch.dict(ns, {
             'build_hourly_home_demand_forecast':Mock(side_effect=AssertionError('internal forecast called')),

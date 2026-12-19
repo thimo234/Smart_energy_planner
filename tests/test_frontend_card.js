@@ -437,6 +437,22 @@ assert.equal(previewState.attributes.planned_battery_mode_schedule[1].mode, 'acc
 delete previewState.attributes.estimated_battery_mode_windows;
 assert.equal(card.extractModeSchedule(previewState, horizonStart, horizonEnd)[1].mode, 'accu_uit');
 console.log("frontend card solar forecast and estimated schedule checks passed");
+// Only adjacent intervals of the same kind and release status form one selectable block.
+{
+  const view = new Card();
+  view.setConfig({planner_entity:'sensor.strategy'});
+  const at = n => new Date(+new Date('2026-11-28T13:00:00+01:00') + n * 900000);
+  const commands = ['laden_van_net','laden_van_net','ontladen','ontladen','accu_uit',
+    'ontladen','accu_uit'].map((mode,i) => ({at:at(i).toISOString(),mode}));
+  const previews = [6,7,9].map(i => ({start:at(i),end:at(i+1),mode:'ontladen',execute_until:at(i)}));
+  const state = {state:'accu_uit',attributes:{planned_battery_mode_schedule:commands,planned_battery_mode_windows:previews}};
+  const bands = view.modeBands(view.extractModeSchedule(state,at(0),at(10)),at(0),at(10));
+  assert.deepEqual(Array.from(bands,b => [+b.start,+b.end,b.mode,b.preview]), [
+    [0,2,'laden_van_net',false],[2,4,'ontladen',false],[4,5,'accu_uit',false],
+    [5,6,'ontladen',false],[6,8,'ontladen',true],[8,9,'accu_uit',false],[9,10,'ontladen',true],
+  ].map(([a,b,mode,preview])=>[+at(a),+at(b),mode,preview]));
+  assert.equal(commands.length,7);
+}
 // A real dispatch forecast is not the executable schedule. Keep the two separate.
 for (const view of [card, mini]) {
   const start = '2026-12-18T15:15:00+01:00', end = '2026-12-18T15:30:00+01:00';

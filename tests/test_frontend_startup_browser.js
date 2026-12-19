@@ -6,7 +6,7 @@ const { chromium } = require('playwright-core');
 async function main() {
   const browser = await chromium.launch({executablePath: process.env.CHROMIUM_BIN});
   try {
-    const page = await browser.newPage({viewport:{width:390,height:900},timezoneId:'Europe/Amsterdam'});
+    const page = await browser.newPage({viewport:{width:390,height:900},timezoneId:'Europe/Amsterdam',locale:'nl-NL'});
     const errors = [];
     page.on('pageerror', error => errors.push(error.message));
     await page.clock.install({time: new Date('2026-11-28T12:30:00+01:00')});
@@ -86,6 +86,61 @@ async function main() {
     assert.deepEqual(ready.regular,['rgb(219, 116, 129)']);
     assert.equal(ready.futureFilter,'brightness(0.86)');
     console.log('Chromium startup and recovery: both cards and their sibling stay 320px wide; mini stays 105px and recovers before history resolves.');
+
+    const history = await page.evaluate(() => {
+      const large = document.querySelector('smart-energy-planner-card');
+      const mini = document.querySelector('smart-energy-planner-mini-card');
+      const id = 'sensor.full_day';
+      large.setConfig({planner_entity:id});
+      mini.setConfig({planner_entity:id,height:105});
+      const at = q => new Date(+new Date('2026-11-28T00:00:00+01:00') + q*900000).toISOString();
+      const send = price => {
+        const attributes = {price_resolution:'quarter_hourly',
+          upcoming_energy_price_windows:Array.from({length:96},(_,i)=>({start:at(i),end:at(i+1),price:i>=32 && i<36 ? .17 : i<54?price:.4})),
+          planned_battery_mode_schedule:['laden_van_net','laden_van_net','laden_van_net','laden_van_net',
+            'ontladen','ontladen','accu_uit'].map((mode,i)=>({at:at(52+i),mode}))};
+        large.hass = mini.hass = {states:{[id]:{state:'accu_uit',attributes}},callApi:async()=>[]};
+      };
+      large.hass = {states:{}};
+      send(.2);
+      const scroll = large.querySelector('.chart-scroll');
+      const boxes = mode => large.querySelectorAll(`.mode-box[data-mode="${mode}"]`);
+      boxes('laden_van_net')[0].click();
+      const snapshot = {
+        first:new Date(+large.querySelector('.price-bar').dataset.windowStartMs).toISOString(), midnight:at(0),
+        miniBars:mini.querySelectorAll('[data-price-bar="past"]').length,
+        initial:scroll.scrollLeft, modeScroll:large.querySelector('.mode-scroll').scrollLeft,
+        charging:boxes('laden_van_net').length,discharging:boxes('ontladen').length,
+        period:large.querySelector('[data-selected-time]').textContent,
+        price:large.querySelector('[data-selected-price]').textContent,
+      };
+      scroll.scrollLeft = 0;
+      large.querySelector(`.price-bar[data-window-start-ms="${Date.parse(at(32))}"]`)
+        .dispatchEvent(new MouseEvent('click', {bubbles:true}));
+      snapshot.pastMode = large.querySelector('[data-selected-mode-pill]').textContent;
+      snapshot.pastPrice = large.querySelector('[data-selected-price]').textContent;
+      const slot = mini.querySelector('[data-slot="8"]');
+      slot.dispatchEvent(new PointerEvent('pointerdown', {bubbles:true}));
+      snapshot.miniTooltip = mini.querySelector('[data-tooltip]').textContent;
+      const bar = mini.querySelectorAll('[data-price-bar="past"]')[8].getBBox();
+      const clip = mini.querySelector('clipPath[id$="-past"] rect').getBBox();
+      snapshot.miniVisible = bar.height > 0 && bar.x >= clip.x && bar.x + bar.width <= clip.x + clip.width;
+      send(.21);
+      return {...snapshot,afterRefresh:large.querySelector('.chart-scroll').scrollLeft};
+    });
+    assert.equal(history.first,history.midnight);
+    assert.equal(history.miniBars,24);
+    assert.ok(history.miniVisible);
+    assert.match(history.miniTooltip,/08:00–09:00 .*Prijs: 0[,.]170* €\/kWh/);
+    assert.equal(Number(history.pastPrice.replace(',','.')),.17);
+    assert.equal(history.pastMode,'-');
+    assert.ok(history.initial > 0);
+    assert.equal(history.initial,history.modeScroll);
+    assert.equal(history.afterRefresh,0);
+    assert.equal(history.charging,1);
+    assert.equal(history.discharging,1);
+    assert.equal(history.period,'13:00 - 14:00');
+    assert.equal(Number(history.price.replace(',','.')),.3);
 
     await page.clock.pauseAt(new Date('2026-11-29T00:07:00+01:00'));
     await page.evaluate(() => {

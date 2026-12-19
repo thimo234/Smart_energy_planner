@@ -1312,8 +1312,8 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                 result.battery_soc_percent = battery_soc_percent
                 start = now.replace(hour=0, minute=0, second=0, microsecond=0)
                 end = battery_price_horizon_end
-                result.upcoming_energy_price_windows = self._serialize_price_windows(
-                    all_windows, horizon_start=start, horizon_end=end)
+                result.upcoming_energy_price_windows = self._serialize_card_prices(
+                    all_windows, now=now, horizon_end=end)
                 result.upcoming_export_price_windows = self._serialize_price_windows(
                     all_export_windows, horizon_start=start, horizon_end=end)
                 result.estimated_hourly_solar_forecast = self._serialize_solar_windows(
@@ -2670,9 +2670,9 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
             lookback_daily_average_kwh=lookback_average_kwh,
             total_energy_daily_average_kwh=round(total_energy_daily_average_kwh, 2),
             non_heating_daily_average_kwh=round(non_heating_daily_average_kwh, 2),
-            upcoming_energy_price_windows=self._serialize_price_windows(
+            upcoming_energy_price_windows=self._serialize_card_prices(
                 all_windows,
-                horizon_start=now - timedelta(hours=1),
+                now=now,
                 horizon_end=planning_horizon_end,
             ),
             current_export_price=next((w.price for w in all_export_windows if w.start <= now < w.end), None),
@@ -2767,6 +2767,33 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
             }
             for window in windows
         ]
+
+    def _serialize_card_prices(
+        self, windows: list[PlannerWindow], *, now: datetime, horizon_end: datetime,
+    ) -> list[dict[str, str | float | bool]]:
+        """Keep the local day and the rolling mini card's history out of dispatch inputs."""
+        midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
+        cutoff = min(midnight.timestamp(), now.timestamp() - 24 * 3600)
+        rows = self._serialize_price_windows(
+            windows, horizon_start=datetime.fromtimestamp(cutoff, tz=now.tzinfo), horizon_end=horizon_end,
+        )
+        # raw_today rolls over at midnight. Retain only confirmed, elapsed
+        # intervals before the fresh feed, never yesterday's forecast tail.
+        if not rows:
+            return rows
+        before = min(now.timestamp(), datetime.fromisoformat(str(rows[0]["start"])).timestamp())
+        history = [
+            row for row in getattr(self, "_card_price_history", ())
+            if cutoff < datetime.fromisoformat(str(row["end"])).timestamp() <= before
+        ]
+        # A missing SOC replaces self.data. Keep only confirmed card prices
+        # through today, including the last interval before it expires.
+        tomorrow = (midnight + timedelta(days=1)).timestamp()
+        self._card_price_history = history + [
+            row for row in rows
+            if row["price_known"] and datetime.fromisoformat(str(row["start"])).timestamp() < tomorrow
+        ]
+        return history + rows
 
     def _serialize_price_windows(
         self,

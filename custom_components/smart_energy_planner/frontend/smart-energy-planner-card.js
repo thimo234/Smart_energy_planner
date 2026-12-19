@@ -106,18 +106,24 @@ class SmartEnergyPlannerCard extends HTMLElement {
 
     const now = new Date();
     now.setSeconds(0, 0);
-    const horizonStart = this.getHorizonStart(plannerState, now);
+    const defaultStart = this.getHorizonStart(plannerState, now);
     const allPriceWindows = this.extractAllPriceWindows(plannerState, priceState);
-    const fallbackHorizonEnd = this.getFallbackHorizonEnd(plannerState, demandState, horizonStart);
-    const horizonEnd = this.getHorizonEnd(allPriceWindows, horizonStart, fallbackHorizonEnd);
+    const fallbackHorizonEnd = this.getFallbackHorizonEnd(plannerState, demandState, defaultStart);
+    const horizonEnd = this.getHorizonEnd(allPriceWindows, defaultStart, fallbackHorizonEnd);
+    // Extend only the scrollback, not the configured forward horizon.
+    const midnight = new Date(now);
+    midnight.setHours(0, 0, 0, 0);
+    const firstPrice = allPriceWindows[0]?.start || defaultStart;
+    const horizonStart = new Date(Math.min(+defaultStart, Math.max(+midnight, +firstPrice)));
     let priceWindows = this.clipPriceWindows(allPriceWindows, horizonStart, horizonEnd);
     if (!priceWindows.length) {
       priceWindows = this.neutralPriceWindows(plannerState, horizonStart, horizonEnd);
     }
     const demandPoints = this.extractDemandPoints(plannerState, demandState, horizonStart, horizonEnd);
     const solarPoints = this.extractSolarPoints(plannerState, horizonStart, horizonEnd);
-    const modeSchedule = this.extractModeSchedule(plannerState, horizonStart, horizonEnd);
-    const modeBands = this.modeBands(modeSchedule, horizonStart, horizonEnd);
+    // The published plan describes current/future modes, not recorded history.
+    const modeSchedule = this.extractModeSchedule(plannerState, now, horizonEnd);
+    const modeBands = this.modeBands(modeSchedule, now, horizonEnd);
     const chartWidth = this.chartWidth(priceWindows, horizonStart, horizonEnd);
 
     this.updateHtml(`
@@ -132,7 +138,7 @@ class SmartEnergyPlannerCard extends HTMLElement {
         </div>
       </ha-card>
       ${this.renderStyles()}
-    `);
+    `, +defaultStart);
   }
 
   dispatchNotice(plannerState) {
@@ -436,13 +442,13 @@ class SmartEnergyPlannerCard extends HTMLElement {
               const barWidth = Math.max(7, xEnd - xStart - 4);
               const yValue = yPrice(window.price);
               const barHeight = Math.max(2, (pad.top + plotHeight) - yValue);
-              const selectTime = new Date((window.start.getTime() + window.end.getTime()) / 2);
+              const isCurrentWindow = window.start <= now && window.end > now;
+              const selectTime = isCurrentWindow ? now : new Date((window.start.getTime() + window.end.getTime()) / 2);
               const values = {
                 ...this.selectionValues(selectTime, priceWindows, demandPoints, solarPoints),
                 price: window.price,
               };
-              const selectedMode = this.modeAtTime(modeBands, selectTime) || this.currentMode(plannerState, modeBands, selectTime);
-              const isCurrentWindow = window.start <= now && window.end > now;
+              const selectedMode = this.modeAtTime(modeBands, selectTime);
               const priceCategory = this.priceClass(window.price, lowThreshold, highThreshold, window.priceKnown);
               const tone = selectedWindows.length && window.priceKnown !== false ? this.priceWindowTone(window, selectedWindows) : undefined;
               const fill = tone && this.priceWindowFill(priceCategory, tone);
@@ -463,7 +469,7 @@ class SmartEnergyPlannerCard extends HTMLElement {
                   data-selected-price="${this.formatSelectedValue(values.price)}"
                   data-selected-demand="${this.formatSelectedValue(values.demand)}"
                   data-selected-solar="${this.formatSelectedValue(values.solar, "0.00")}"
-                  data-selected-mode="${this.escape(this.modeLabel(selectedMode) + (this.isPreviewTime(plannerState, selectTime, modeBands) ? ' (vooruitblik)' : window.priceKnown === false ? ' (schatting)' : ''))}"
+                  data-selected-mode="${selectedMode ? this.escape(this.modeLabel(selectedMode) + (this.isPreviewTime(plannerState, selectTime, modeBands) ? ' (vooruitblik)' : window.priceKnown === false ? ' (schatting)' : '')) : '-'}"
                   ${isCurrentWindow ? "data-now-selection" : ""}
                 ></rect>
               `;
@@ -875,7 +881,13 @@ class SmartEnergyPlannerCard extends HTMLElement {
       const start = new Date(Math.max(current.at.getTime(), horizonStart.getTime()));
       const end = new Date(Math.min(next.at.getTime(), horizonEnd.getTime()));
       if (end > start) {
-        bands.push({ start, end, mode: current.mode, preview: !!current.preview });
+        const previous = bands.at(-1);
+        if (previous && +previous.end === +start && previous.mode === current.mode
+            && previous.preview === !!current.preview) {
+          previous.end = end;
+        } else {
+          bands.push({ start, end, mode: current.mode, preview: !!current.preview });
+        }
       }
     }
     return bands;
@@ -1142,16 +1154,18 @@ class SmartEnergyPlannerCard extends HTMLElement {
     </ha-card>`;
   }
 
-  updateHtml(html) {
+  updateHtml(html, defaultStart) {
     if (html === this._lastHtml) {
       return;
     }
-    const anchor = this.captureScrollAnchor();
+    const chart = this.querySelector(".chart-scroll");
+    const followDefault = !chart || chart.scrollLeft === this._defaultScroll;
+    const anchor = followDefault ? undefined : this.captureScrollAnchor();
     this._lastHtml = html;
     this.innerHTML = html;
     this.attachSelectionHandlers();
     this.attachScrollSync();
-    this.restoreScrollPosition(anchor);
+    this.restoreScrollPosition(anchor, followDefault ? defaultStart : undefined);
     this.restoreSelection();
   }
 
@@ -1165,18 +1179,23 @@ class SmartEnergyPlannerCard extends HTMLElement {
   captureScrollAnchor() {
     const chart = this.querySelector(".chart-scroll");
     const scale = this.chartScrollScale(chart);
-    // Keep the unscrolled default following the beginning of the horizon.
+    // A manually selected left edge remains at the start of the chart.
     if (!scale || chart.scrollLeft <= 0) return undefined;
     const plotX = chart.scrollLeft - this.chartPadding().left;
     return scale.start + plotX / scale.pxPerMs;
   }
 
-  restoreScrollPosition(anchor) {
+  restoreScrollPosition(anchor, defaultStart) {
     const chart = this.querySelector(".chart-scroll");
     const scale = this.chartScrollScale(chart);
-    if (!scale || !Number.isFinite(anchor)) return;
-    const wanted = this.chartPadding().left + (anchor - scale.start) * scale.pxPerMs;
+    this._defaultScroll = undefined;
+    if (!scale) return;
+    const wanted = Number.isFinite(anchor)
+      ? this.chartPadding().left + (anchor - scale.start) * scale.pxPerMs
+      : (defaultStart - scale.start) * scale.pxPerMs;
+    if (!Number.isFinite(wanted)) return;
     chart.scrollLeft = Math.max(0, Math.min(wanted, chart.scrollWidth - chart.clientWidth));
+    if (Number.isFinite(defaultStart)) this._defaultScroll = chart.scrollLeft;
     const mode = this.querySelector(".mode-scroll");
     if (mode) mode.scrollLeft = chart.scrollLeft;
   }
