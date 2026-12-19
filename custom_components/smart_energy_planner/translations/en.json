@@ -15,10 +15,13 @@
     }
   },
   "config": {
+    "initiate_flow": {
+      "user": "Add household"
+    },
     "step": {
       "user": {
         "title": "Household",
-        "description": "Configure shared sources and the built-in home consumption forecast. Add batteries and price-window planners separately under Smart Energy Planner.",
+        "description": "Configure shared sources and the built-in home consumption forecast. Add the solar forecast, batteries and price-window planners separately under Smart Energy Planner.",
         "data": {
           "price_sensor": "Energy price sensor",
           "export_price_sensor": "Export price sensor",
@@ -472,16 +475,18 @@
         "user": "Add solar forecast"
       },
       "step": {
+        "user": {
+          "title": "Add solar forecast"
+        },
         "configure": {
           "title": "Solar forecast",
-          "description": "Select total panel generation, not grid export. The forecast learns from measured production. Choose the forecast in the battery settings.",
+          "description": "Select a daily or lifetime generation meter for all panels, not grid export. The daily meter resets at midnight. If you select both, the forecast learns from hourly increases on the daily meter.",
           "data": {
             "planner_name": "Name",
             "solar_energy_sensor": "Cumulative solar production (Wh or kWh)",
+            "solar_daily_energy_sensor": "Actual solar production today (Wh or kWh)",
             "pv_count": "Number of roof planes (1–8)",
-            "pv_limit": "Inverter AC limit in W (0 = unlimited)",
-            "solcast_today_sensor": "Solcast solar forecast for today (optional, for comparison)",
-            "solcast_tomorrow_sensor": "Solcast solar forecast for tomorrow (optional, for comparison)"
+            "pv_limit": "Inverter AC limit in W (0 = unlimited)"
           }
         },
         "roof": {

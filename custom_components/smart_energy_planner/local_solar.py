@@ -41,7 +41,7 @@ def combine(responses):
     return combined or {}
 
 
-def read_meter(state, now):
+def read_meter(state, now, *, daily=False):
     """Return a cumulative kWh reading and its JSON-safe reset marker, or None."""
     if not state or state.attributes.get('restored'):
         return None
@@ -51,6 +51,8 @@ def read_meter(state, now):
         return None
     reported = getattr(state, 'last_reported', None) or getattr(state, 'last_updated', None)
     if not isinstance(reported, datetime) or reported.tzinfo is None:
+        return None
+    if daily and reported.astimezone(now.tzinfo).date() < now.date():
         return None
     age = now.timestamp() - reported.timestamp()
     if age < -5 or age > 600:

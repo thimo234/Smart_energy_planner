@@ -667,11 +667,14 @@ de winsteis bij onbekende voorraad, teruglevering of nieuw ingekochte energie.
   - Kies op het apparaat 1–8 dakvlakken. Vul per vlak het aantal panelen en Wp
     per paneel in. Leg bij de velden uit: helling vanaf horizontaal (0° plat,
     90° verticaal) en kijkrichting (0° noord, 90° oost, 180° zuid, 270° west).
-    Geef zo nodig de gezamenlijke
-    omvormergrens in W op (0 = geen grens). Gebruik een cumulatieve productiemeter
-    van alle vlakken in Wh of kWh met `state_class` `total` of `total_increasing`,
-    niet de teruglevering aan het net. Alleen zulke meters zijn selecteerbaar
-    en bruikbaar voor het leren.
+    Geef zo nodig de gezamenlijke omvormergrens in W op (0 = geen grens).
+    Kies de dagteller of de doorlopende productieteller van alle vlakken in Wh
+    of kWh met `state_class` `total` of `total_increasing`, niet de teruglevering.
+    Als beide zijn gekozen, leert het apparaat alleen van de dagteller en
+    blijft de doorlopende teller beschikbaar voor de grafiek. Gebruik de
+    dagteller alleen om te leren, niet als doorlopende grafiekbron. De dagteller
+    moet gedurende de dag actuele meterstanden melden. Gebruik nooit het
+    verschil tussen twee kalenderdagen als uurproductie.
   - Het apparaat vraagt per vlak instraling, temperatuur en bewolking op bij
     [Open-Meteo](https://open-meteo.com/). Alleen de HA-coördinaten afgerond op
     twee decimalen, helling en richting en de opvraagparameters gaan naar buiten.
@@ -679,11 +682,11 @@ de winsteis bij onbekende voorraad, teruglevering of nieuw ingekochte energie.
     overmorgen plus het resterende deel van vandaag. Dagtotaal is een actuele
     prognose voor de hele dag, niet de gemeten productie.
   - Kies per accu naast de verbruiksprognose het zonneapparaat op naam of de
-    Solcast-sensor van vandaag (morgen optioneel). Een vergelijkingssensor
-    bepaalt nooit de bronkeuze. Bij een verdwenen gekozen apparaat wacht de
+    Solcast-sensor van vandaag. De sensor voor morgen is optioneel en
+    moet na een eerdere keuze gewist kunnen worden. Bij een verdwenen gekozen apparaat wacht de
     accu op een expliciete nieuwe keuze. Een geldig Solcast-
-    dagtotaal (`estimate`) kan de planner zoals voorheen over de dag verdelen;
-    dat is geen uurprognose voor de vergelijking. Een eerder gekoppeld en nu
+    dagtotaal (`estimate`) kan de planner zoals voorheen over de dag verdelen.
+    Een eerder gekoppeld en nu
     verweesd accuarchief zonder zonnebron blijft na bevestiging herstelbaar.
     Stel de bron in bij de eerstvolgende configuratiewijziging.
     Bij ontbrekende of te oude weerdata (3 uur) wacht de accu;
@@ -698,15 +701,13 @@ de winsteis bij onbekende voorraad, teruglevering of nieuw ingekochte energie.
     De lokale historie hoort bij de installatie en meetbron. Verwijder gegevens
     ouder dan 120 dagen vóór de voorspelling, ook na herstel en bij weeruitval.
     Het kwaliteitssignaal is een indicatie, geen kans of planningsmarge.
-  - Vergelijk beide bronnen alleen over dezelfde complete uren en dagen op
-    gemiddelde absolute fout (MAE, kWh; lager is beter). Vanaf :45 wordt het
-    volgende uur vastgelegd, vanaf 23:45 ook morgen. Voor dagvergelijkingen
-    zijn volledige Solcast-details en elk uur een recente meterstand nodig,
-    ook 's nachts. Bij de controle om :00:15 mag de tijdstempel van de
-    meterstand maximaal 60 seconden afwijken van het hele uur (:00:00).
-    Gebruik geen standen zonder tijdstempel, onderbrekingen of tellerresets.
-    Bij een andere Solcast-entiteit voor vandaag of morgen beginnen de uur- en
-    dagvergelijkingen opnieuw; de lokale leerhistorie blijft behouden.
+  - Geef de toevoegknop een eigen tekst en toon op het zonneapparaat
+    geen externe vergelijkingssensoren of vergelijkingsattributen meer.
+    Behoud de eigen gemiddelde absolute fout (MAE, kWh; lager is beter).
+    Vanaf :45 wordt het volgende uur vastgelegd, vanaf 23:45 ook morgen.
+    Bij de controle om :00:15 mag de tijdstempel van de meterstand maximaal
+    60 seconden afwijken van het hele uur (:00:00). Gebruik geen standen
+    zonder tijdstempel, onderbrekingen of tellerresets.
     De berekening en bronkeuze zijn lokaal getest. Nauwkeurigheid op een echte
     installatie en werking in een draaiende HA vereisen praktijkcontrole.
 

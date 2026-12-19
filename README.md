@@ -78,7 +78,7 @@ intervals, verify the household setting after updating. A unanimous saved interv
 is preserved.
 
 Add **Solar forecast** as a separate device alongside the battery and price
-window planners. Set the cumulative generation meter (Wh or kWh, not grid
+window planners. Set a daily or lifetime generation meter (Wh or kWh, not grid
 export), optional inverter limit and 1–8 roof planes. For each plane enter the
 panel count, Wp per panel, tilt (0° flat, 90° vertical) and compass direction
 (0° north, 90° east, 180° south, 270° west). Open-Meteo receives the Home
@@ -87,7 +87,11 @@ production. An explicit card-level `solar_entity` overrides the meter.
 
 In each battery, choose **Solar production forecast** next to the demand
 forecast: the named device or today's Solcast sensor (tomorrow optional).
-Comparison sensors on the solar device never switch a battery's source.
+The solar device itself needs no external forecast sensors. If both meters are
+set, it learns from hourly differences on the daily meter and uses the lifetime
+meter for charts. A daily meter alone feeds learning only, not the historical
+power chart. Use a meter that reports throughout the day, not just at
+sunset. The midnight reset does not count as production.
 If the selected device is removed, select a new source before planning resumes.
 Existing household solar settings migrate automatically.
 

@@ -203,6 +203,58 @@ class SolarTest(unittest.TestCase):
         self.assertAlmostEqual(c['solcast_day'], 7.2)
 
 class SourceTest(unittest.IsolatedAsyncioTestCase):
+    async def test_day_meter_learns_hourly_without_bridging_dates(self):
+        from unittest.mock import AsyncMock
+        from custom_components.smart_energy_planner.solar_source import SolarSource
+        meter = SimpleNamespace(attributes=dict(unit_of_measurement='Wh', state_class='total_increasing'))
+        hass = SimpleNamespace(config=SimpleNamespace(latitude=52., longitude=5., time_zone='UTC'),
+                               states=SimpleNamespace(get=lambda key: meter if key == 'sensor.day' else None))
+        source = SolarSource(hass, dict(pv_roofs=[ROOF], solar_daily_energy_sensor='sensor.day',
+                                        solar_energy_sensor='sensor.all'))
+        source.store = AsyncMock()
+        source.fetch = AsyncMock(return_value=pv.combine([(ROOF, weather())]))
+        for minutes, wh in [(45, 0), (60, 1000), (120, 1900)]:
+            meter.last_updated = START + timedelta(minutes=minutes)
+            meter.state = str(wh)
+            await source.update(meter.last_updated)
+        self.assertEqual(source.result['samples'], 1)
+        self.assertLess(source.result['factor'], 1.)
+        self.assertEqual(list(source.log['actual'].values()), [.9])
+        source.log = {}
+        for hour, wh in [(23, 100), (24, 200), (25, 500)]:
+            meter.last_updated = START + timedelta(hours=hour)
+            meter.state = str(wh)
+            await source.update(meter.last_updated)
+        self.assertEqual(list(source.log['actual'].values()), [.3])
+
+
+    async def test_pre_midnight_report_cannot_seed_next_day_meter(self):
+        from unittest.mock import AsyncMock
+        from custom_components.smart_energy_planner.solar_source import SolarSource
+        midnight = datetime(2026, 5, 1, tzinfo=ZoneInfo('Europe/Amsterdam'))
+        meter = SimpleNamespace(attributes=dict(unit_of_measurement='kWh', state_class='total_increasing'))
+        hass = SimpleNamespace(config=SimpleNamespace(latitude=52., longitude=5., time_zone='Europe/Amsterdam'),
+                               states=SimpleNamespace(get=lambda key: meter))
+        for daily, offset in ((True, -10), (True, 0), (False, -10)):
+            with self.subTest(daily=daily, report_seconds=offset):
+                source = SolarSource(hass, dict(pv_roofs=[ROOF], solar_energy_sensor='sensor.all',
+                                                solar_daily_energy_sensor='sensor.day' if daily else None))
+                source.store = AsyncMock()
+                source.fetch = AsyncMock(return_value=pv.combine([(ROOF, weather(midnight))]))
+                meter.last_reported = (midnight + timedelta(seconds=offset)).astimezone(timezone.utc)
+                meter.state = '0.2'
+                await source.update(midnight + timedelta(seconds=15))
+                baseline = source.log['reading'][1]
+                # No visible decrease reveals the daily reset between the two reports.
+                meter.last_reported = (midnight + timedelta(hours=1)).astimezone(timezone.utc)
+                meter.state = '0.5'
+                await source.update(midnight + timedelta(hours=1, seconds=15))
+                if daily and offset < 0:
+                    self.assertFalse(source.log.get('actual'))
+                    self.assertIsNone(baseline)
+                else:
+                    self.assertEqual(source.log['actual'], {str(int(midnight.timestamp())): .3})
+
     async def test_expired_restored_history_is_pruned_without_weather(self):
         from unittest.mock import AsyncMock
         from custom_components.smart_energy_planner.solar_source import SolarSource

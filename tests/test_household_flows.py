@@ -27,9 +27,12 @@ class EnergyUnit(StrEnum):
     KILO_WATT_HOUR = 'kWh'
 
 
+UNSET = object()
+
+
 class Marker:
-    def __init__(self, schema, default=None):
-        self.schema, self.default = schema, default
+    def __init__(self, schema, default=UNSET, description=None):
+        self.schema, self.default, self.description = schema, default, description
 
 
 class Schema:
@@ -124,6 +127,50 @@ class FlowContractTest(unittest.IsolatedAsyncioTestCase):
         flow = self.module.PlannerSubentryFlow()
         flow.hass, flow.handler, flow.context = self.hass, ('home', kind), {}
         return flow
+
+    async def test_add_labels_and_solar_form(self):
+        import json
+        for name in ('strings.json', 'translations/en.json', 'translations/nl.json'):
+            texts = json.loads((ROOT / name).read_text())
+            solar = texts['config_subentries']['solar']
+            self.assertTrue(texts['config']['initiate_flow']['user'].strip())
+            self.assertTrue(solar['initiate_flow']['user'].strip())
+            self.assertTrue(solar['step']['user']['title'].strip())
+            self.assertNotIn('solcast', json.dumps(solar).lower())
+        form = await self.flow('solar').async_step_user()
+        keys = {k.schema for k in form['data_schema'].schema}
+        self.assertIn('solar_daily_energy_sensor', keys)
+        self.assertFalse(any('solcast' in k for k in keys))
+
+    async def test_daily_sensor_can_replace_lifetime_meter(self):
+        from custom_components.smart_energy_planner.household import household_overview
+        flow = self.flow('solar')
+        data = dict(planner_name='Dak', pv_count=1)
+        for meters in ({}, dict(solar_energy_sensor='sensor.house', solar_daily_energy_sensor='sensor.sun')):
+            result = await flow.async_step_configure(dict(data, **meters))
+            self.assertEqual(result['errors'], {'base': 'unsupported_energy_meter'})
+        result = await flow.async_step_configure(dict(data, solar_daily_energy_sensor='sensor.house',
+                                                       solcast_today_sensor='sensor.sun'))
+        self.assertEqual(result['step_id'], 'roof')
+        result = await flow.async_step_roof(dict(panels=10, wp=400, tilt=30, orientation=180))
+        self.assertNotIn('solcast_today_sensor', result['data'])
+        self.home.subentries['pv'] = sub('pv', 'solar', **result['data'])
+        self.assertEqual(result['data']['solar_daily_energy_sensor'], 'sensor.house')
+        self.assertIsNone(household_overview(self.home).data.get('solar_energy_sensor'))
+
+    async def test_optional_tomorrow_can_be_cleared(self):
+        for submitted in ({}, {'solcast_tomorrow_sensor': ''}):
+            battery = sub('a', 'battery', solcast_today_sensor='sensor.sun', solcast_tomorrow_sensor='sensor.sun')
+            self.home.subentries['a'] = battery
+            flow = self.flow()
+            flow.context = {'subentry_id': 'a'}
+            form = await flow.async_step_reconfigure()
+            key = next(k for k in form['data_schema'].schema if k.schema == 'solcast_tomorrow_sensor')
+            self.assertIs(key.default, UNSET)
+            self.assertEqual(key.description['suggested_value'], 'sensor.sun')
+            await flow.async_step_configure(dict(planner_name='Battery', total_energy_sensor='sensor.house',
+                                                 solar_forecast='sensor.sun', **submitted))
+            self.assertNotIn('solcast_tomorrow_sensor', battery.data)
 
     async def test_device_meter_only_allows_its_own_offline_selection(self):
         data = dict(planner_name='Dak', solar_energy_sensor='sensor.pv', pv_count=1)

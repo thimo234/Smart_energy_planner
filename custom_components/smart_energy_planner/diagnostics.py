@@ -37,7 +37,7 @@ _SOURCE_KEYS = (
     'battery_home_cutoff_mode', 'battery_grid_cutoff_mode', 'battery_isolated_sensor', 'battery_fault_sensor',
     'price_sensor', 'export_price_sensor', 'solcast_today_sensor',
     'solcast_tomorrow_sensor', 'total_energy_sensor', 'battery_soc_sensor',
-    'demand_forecast_sensor', 'weather_entity', 'solar_energy_sensor',
+    'demand_forecast_sensor', 'weather_entity', 'solar_energy_sensor', 'solar_daily_energy_sensor',
 )
 _CYCLE_KEYS = (
     'charge_session_started', 'discharge_session_started', 'initialized',

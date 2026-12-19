@@ -311,7 +311,9 @@ async def _async_setup_household(hass, entry):
     device = solar_device(entry)
     if device:
         from .solar_source import SolarSource
-        shared.solar = SolarSource(hass, device.data)
+        # Older solar devices may still store optional comparison entities.
+        solar_config = {k: v for k, v in device.data.items() if not k.startswith('solcast_')}
+        shared.solar = SolarSource(hass, solar_config)
         shared.solar.subentry_id = device.subentry_id
         shared.solar.title = device.title
         shared.solar.primary = any(s.subentry_type == 'battery' and s.data.get('solar_subentry_id') == device.subentry_id

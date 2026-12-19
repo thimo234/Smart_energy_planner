@@ -15,10 +15,13 @@
     }
   },
   "config": {
+    "initiate_flow": {
+      "user": "Huishouden toevoegen"
+    },
     "step": {
       "user": {
         "title": "Huishouden",
-        "description": "Stel de gedeelde bronnen en de ingebouwde verbruiksprognose in. Voeg accu’s en prijsvensterplanners apart toe onder Smart Energy Planner.",
+        "description": "Stel de gedeelde bronnen en de ingebouwde verbruiksprognose in. Voeg de zonneprognose, accu’s en prijsvensterplanners apart toe onder Smart Energy Planner.",
         "data": {
           "price_sensor": "Energieprijs sensor",
           "export_price_sensor": "Terugleverprijs sensor",
@@ -469,19 +472,21 @@
     "solar": {
       "entry_type": "Zonneprognose",
       "initiate_flow": {
-        "user": "Zonneprognose toevoegen"
+        "user": "Zonneforecast toevoegen"
       },
       "step": {
+        "user": {
+          "title": "Zonneforecast toevoegen"
+        },
         "configure": {
           "title": "Zonneprognose",
-          "description": "Kies de productiemeter van alle panelen, niet de teruglevermeter. De prognose leert van de gemeten opbrengst. Kies bij de accu welke prognose je gebruikt.",
+          "description": "Kies de dagteller of de doorlopende teller van alle panelen, niet de teruglevering aan het net. De dagteller begint elke nacht opnieuw. Als je beide kiest, leert de prognose van de toename per uur op de dagteller.",
           "data": {
             "planner_name": "Naam",
             "solar_energy_sensor": "Cumulatieve zonneopbrengst (Wh of kWh)",
+            "solar_daily_energy_sensor": "Werkelijke zonneopbrengst vandaag (Wh of kWh)",
             "pv_count": "Aantal dakvlakken (1–8)",
-            "pv_limit": "Maximaal AC-vermogen omvormer in W (0 = onbeperkt)",
-            "solcast_today_sensor": "Solcast zonneverwachting voor vandaag (optioneel, ter vergelijking)",
-            "solcast_tomorrow_sensor": "Solcast-zonvoorspelling voor morgen (optioneel, ter vergelijking)"
+            "pv_limit": "Maximaal AC-vermogen omvormer in W (0 = onbeperkt)"
           }
         },
         "roof": {

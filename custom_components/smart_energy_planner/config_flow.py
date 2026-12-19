@@ -223,6 +223,14 @@ def _merge_options_data(
     }
 
 
+SOLAR_METER_KEYS = (CONF_SOLAR_ENERGY_SENSOR, 'solar_daily_energy_sensor')
+
+
+def _optional_sensor(key, current):
+    # Suggest the stored selection without reinstating it when the picker is cleared.
+    return vol.Optional(key, description={'suggested_value': current} if current else {})
+
+
 def _build_battery_schema(hass: HomeAssistant, user_input: dict[str, Any] | None = None) -> vol.Schema:
     """Build the battery planner schema."""
     user_input = _base_defaults(user_input)
@@ -253,9 +261,8 @@ def _build_battery_schema(hass: HomeAssistant, user_input: dict[str, Any] | None
             vol.Required(
                 CONF_SOLCAST_TODAY_SENSOR, default=user_input.get(CONF_SOLCAST_TODAY_SENSOR)
             ): _solcast_selector(solcast, user_input.get(CONF_SOLCAST_TODAY_SENSOR)),
-            vol.Optional(
-                CONF_SOLCAST_TOMORROW_SENSOR, default=user_input.get(CONF_SOLCAST_TOMORROW_SENSOR)
-            ): _solcast_selector(solcast, user_input.get(CONF_SOLCAST_TOMORROW_SENSOR)),
+            _optional_sensor(CONF_SOLCAST_TOMORROW_SENSOR, user_input.get(CONF_SOLCAST_TOMORROW_SENSOR)):
+                _solcast_selector(solcast, user_input.get(CONF_SOLCAST_TOMORROW_SENSOR)),
             vol.Optional(
                 CONF_TOTAL_ENERGY_SENSOR, default=user_input.get(CONF_TOTAL_ENERGY_SENSOR)
             ): _entity_selector(
@@ -581,26 +588,24 @@ class DemandDeviceFlow:
 class PlannerSubentryFlow(DemandDeviceFlow, ConfigSubentryFlow):
     """Add, explicitly adopt, or reconfigure a planner under its household."""
 
-    def _solar_schema(self, data, offline):
+    def _solar_schema(self, data):
         fields = {vol.Required(CONF_PLANNER_NAME, default=data.get(CONF_PLANNER_NAME, 'Zonneprognose')):
                   selector.TextSelector()}
         allowed = _demand_meter_ids(self.hass)
-        meter = data.get(CONF_SOLAR_ENERGY_SENSOR)
-        default = {'default': meter} if meter and (meter in allowed or meter == offline) else {}
-        fields[vol.Required(CONF_SOLAR_ENERGY_SENSOR, **default)] = _demand_meter_selector(
-            self.hass, current=[offline] if offline else [])
+        for key in SOLAR_METER_KEYS:
+            offline = self._offline_meter(key)
+            meter = data.get(key)
+            current = meter if meter in allowed or meter == offline else None
+            fields[_optional_sensor(key, current)] = _demand_meter_selector(
+                self.hass, current=[offline] if offline else [])
         for key, low, high in (('pv_count', 1, 8), ('pv_limit', 0, 1000000)):
             fields[vol.Required(key, default=data.get(key, low))] = selector.NumberSelector(
                 selector.NumberSelectorConfig(min=low, max=high, step=1, mode=selector.NumberSelectorMode.BOX))
-        candidates = _filter_solcast_sensors(self.hass)
-        for key in (CONF_SOLCAST_TODAY_SENSOR, CONF_SOLCAST_TOMORROW_SENSOR):
-            value = data.get(key)
-            fields[vol.Optional(key, **({'default': value} if value else {}))] = _solcast_selector(candidates, value)
         return vol.Schema(fields)
 
-    def _offline_meter(self):
+    def _offline_meter(self, key):
         editing = getattr(self, '_editing', None)
-        meter = _normalize_selector_value(editing.data.get(CONF_SOLAR_ENERGY_SENSOR)) if editing else None
+        meter = _normalize_selector_value(editing.data.get(key)) if editing else None
         state = self.hass.states.get(meter) if meter else None
         return meter if state is None or state.state in ('unknown', 'unavailable') else None
 
@@ -624,7 +629,7 @@ class PlannerSubentryFlow(DemandDeviceFlow, ConfigSubentryFlow):
         if self._subentry_type in ('solar', PLANNER_KIND_BATTERY):
             data = _normalize_selector_values(data or {})
         if self._subentry_type == 'solar':
-            return self._solar_schema(data, self._offline_meter())
+            return self._solar_schema(data)
         schema = _schema_for_kind(self.hass, self._subentry_type, data).schema
         fields = {k: v for k, v in schema.items() if k.schema not in SHARED_SOURCE_KEYS}
         if self._subentry_type != PLANNER_KIND_BATTERY:
@@ -653,13 +658,16 @@ class PlannerSubentryFlow(DemandDeviceFlow, ConfigSubentryFlow):
         errors = {}
         if user_input is not None:
             data = _normalize_selector_values(user_input)
-            meter = data.get(CONF_SOLAR_ENERGY_SENSOR)
+            meters = {key: data[key] for key in SOLAR_METER_KEYS if data.get(key)}
+            allowed = _demand_meter_ids(self.hass)
             if data.get('pv_count') not in range(1, 9):
                 errors['base'] = 'pv_count_invalid'
-            elif not meter or (meter != self._offline_meter() and meter not in _demand_meter_ids(self.hass)):
+            elif not meters or any(value not in allowed and value != self._offline_meter(key)
+                                   for key, value in meters.items()):
                 errors['base'] = 'unsupported_energy_meter'
             else:
-                self._solar_data = {**data, 'pv_roofs': []}
+                settings = {k: data[k] for k in (CONF_PLANNER_NAME, 'pv_count', 'pv_limit') if k in data}
+                self._solar_data = {**settings, **meters, 'pv_roofs': []}
                 return await self.async_step_roof()
         return self.async_show_form(step_id='configure', data_schema=self._child_schema(user_input), errors=errors)
 
@@ -860,6 +868,8 @@ class PlannerSubentryFlow(DemandDeviceFlow, ConfigSubentryFlow):
                 data.pop(CONF_SOLAR_ENERGY_SENSOR, None)
                 data.pop('solar_subentry_id', None)
                 data.pop(CONF_SOLCAST_TODAY_SENSOR, None)
+                if not data.get(CONF_SOLCAST_TOMORROW_SENSOR):
+                    data.pop(CONF_SOLCAST_TOMORROW_SENSOR, None)
                 if choice not in self._solar_choices():
                     errors['base'] = 'solar_source_required'
                 elif choice.startswith('local:'):
@@ -959,6 +969,8 @@ class SmartEnergyPlannerOptionsFlow(DemandDeviceFlow, OptionsFlow):
 
         if user_input is not None:
             user_input = _normalize_selector_values(user_input)
+            if planner_kind == PLANNER_KIND_BATTERY:
+                user_input[CONF_SOLCAST_TOMORROW_SENSOR] = user_input.get(CONF_SOLCAST_TOMORROW_SENSOR) or None
             options_data = _merge_options_data(
                 merged,
                 user_input,

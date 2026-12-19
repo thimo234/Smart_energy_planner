@@ -140,8 +140,6 @@ class LocalSolarSensor(SensorEntity):
             attrs['quarters'] = [dict(start=at.isoformat(), kwh=round(value, 6))
                                  for t, value in data['quarters'].items()
                                  if (at := datetime.fromtimestamp(t, now.tzinfo)).date() == day]
-        if self.key == 'mae':
-            attrs['comparison'] = data['comparison']
         return attrs
 
 

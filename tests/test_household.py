@@ -267,6 +267,20 @@ class SolarMigrationTest(unittest.TestCase):
 
 
 class CompositionTest(unittest.TestCase):
+    def test_daily_solar_meter_is_not_published_as_lifetime_history(self):
+        from custom_components.smart_energy_planner.household import household_overview
+        home = entry()
+        home.subentries = {'b': sub('b', solar_subentry_id='pv'),
+                           'pv': sub('pv', 'solar', solar_daily_energy_sensor='sensor.day')}
+        battery, = planner_bindings(home)
+        overview = household_overview(home)
+        for binding in (battery, overview):
+            with self.subTest(binding=binding.entry_id):
+                self.assertIsNone(binding.data.get('solar_energy_sensor'))
+        home.subentries['pv'].data['solar_energy_sensor'] = 'sensor.lifetime'
+        for binding in (battery, overview):
+            self.assertEqual(binding.data['solar_energy_sensor'], 'sensor.lifetime')
+
     def test_move_solar_to_subentry_resumes_after_partial_migration(self):
         from custom_components.smart_energy_planner.household import migrate_household_solar
         from unittest.mock import patch

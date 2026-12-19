@@ -47,7 +47,8 @@ class SolarSource:
         self.title = 'Zonneprognose'
         self.roofs = config['pv_roofs']
         self.limit = config.get('pv_limit', 0)
-        self.meter = config['solar_energy_sensor']
+        self.daily = bool(config.get('solar_daily_energy_sensor'))
+        self.meter = config.get('solar_daily_energy_sensor') or config['solar_energy_sensor']
         self.location = [round(hass.config.latitude, 2), round(hass.config.longitude, 2)]
         self.signature = [self.roofs, self.limit, self.meter, self.location, hass.config.time_zone]
         self.capacity = sum(r['panels'] * r['wp'] for r in self.roofs) / 1000
@@ -89,7 +90,7 @@ class SolarSource:
         @callback
         def changed(event):
             if not self.closed:
-                sample = pv.read_meter(event.data.get('new_state'), self.clock())
+                sample = pv.read_meter(event.data.get('new_state'), self.clock(), daily=self.daily)
                 pv.observe(self.log, sample)
 
         entry.async_on_unload(async_track_state_change_event(self.hass, [self.meter], changed))
@@ -131,7 +132,11 @@ class SolarSource:
     async def update(self, now):
         stamp = now.timestamp()
         meter = self.hass.states.get(self.meter)
-        pv.measure(self.log, now, pv.read_meter(meter, now), self.capacity)
+        # A day meter starts a new series at local midnight, even if a reset
+        # does not produce a visible decrease (e.g. after a zero-yield day).
+        if self.daily and 'reading' in self.log and self.log['reading'][0] < pv.bounds(now)[0]:
+            self.log.pop('reading')
+        pv.measure(self.log, now, pv.read_meter(meter, now, daily=self.daily), self.capacity)
         sampled = now
         if self.fetched is None or stamp - self.fetched >= 3600:
             try:
