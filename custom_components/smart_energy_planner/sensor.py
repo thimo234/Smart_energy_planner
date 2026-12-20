@@ -557,9 +557,14 @@ class BatteryStrategySensor(BatteryPlannerSensor):
 
     @callback
     def _soc_changed(self, event) -> None:
-        # Do not wait for a debounced replan or an existing execution deadline.
+        # Invalidate an older standby level even between commands or before
+        # a debounced replan. The next accepted observation replaces it.
+        state = event.data.get('new_state')
+        source = _configured_source_entity(self.coordinator, 'battery_soc_sensor')
+        if isinstance(source, str) and source:
+            self.coordinator.revoke_standby_soc(source, state)
         if self.available and self._revoked_plan is not self.coordinator.data:
-            if self._stop_at_limit(event.data.get('new_state')):
+            if self._stop_at_limit(state):
                 self._cancel_boundary()
                 self.async_write_ha_state()
 
@@ -570,9 +575,17 @@ class BatteryStrategySensor(BatteryPlannerSensor):
         charging = first in ('laden_van_net', 'laden_met_zonne_energie')
         if not charging and first not in ('ontladen', 'ontladen_naar_net'):
             return False
+        source = _configured_source_entity(self.coordinator, 'battery_soc_sensor')
+        standby = self.coordinator.standby_soc(source, state, now) if isinstance(source, str) else None
         try:
-            if state and not state.attributes.get('restored'):
+            if standby is not None and standby == data.battery_soc_percent:
+                # A sleeping inverter need not confirm a still-valid command.
+                readings = (standby, standby)
+            elif state and not state.attributes.get('restored'):
                 readings = (float(state.state), float(data.battery_soc_percent))
+            else:
+                readings = ()
+            if readings:
                 floor = max(float(getattr(data, key, 0) or 0) for key in (
                     'battery_min_soc_percent', 'battery_no_charge_min_soc_percent'))
                 if (all(0 <= v < 100 for v in readings) if charging
@@ -580,6 +593,8 @@ class BatteryStrategySensor(BatteryPlannerSensor):
                     return False
         except (ValueError, TypeError):
             pass  # An invalid SOC cannot authorize a command.
+        if isinstance(source, str) and source:
+            self.coordinator.revoke_standby_soc(source, state)
         self._stop_status = 'battery_charge_stopped' if charging else 'battery_discharge_stopped'
         self._revoked_plan = data
         self._stopped_at = now.isoformat()

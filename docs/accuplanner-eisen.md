@@ -1,5 +1,22 @@
 # Eisen aan de accuplanner
 
+## Accu – de omvormer begrenst het laden (20 december 2026, R3)
+
+De gebruiker bevestigt voor zijn Growatt APX de autonome stop bij 100% voor
+zowel zonneladen als netladen. HA publiceert het plan; de omvormer regelt de
+uitvoering en beveiligingen. Dit is een installatieafspraak, geen hardwaretest.
+
+Vanaf 0.2.40 vervangt dit voor expliciet ingeschakelde APX-sturing de eerdere
+laadruimtemarge voor naloop. Geef het actuele aaneengesloten laadvenster door,
+ook bij 94% zonder nieuwe melding, tot het geplande einde of uiterlijk 960 s
+zonder herplanning. Een gemeten 100% beëindigt de laadopdracht. Een weggevallen
+SOC-bron mag voor de planning terugvallen op de laatste geldige stand van
+dezelfde bron, zonder die als nieuwe meting te boeken. Geen stand verzinnen en
+geen ongeldige of herstelde waarde als meting accepteren. De ontlaadreserve,
+omkeerpauze en economische selectie blijven gelden. Niet-gemeten lading geeft
+geen extra ontlaadbudget. Test de strategiesensor en eindtijd, niet alleen de
+grafiek. Controle op de echte installatie volgt na afzonderlijke installatie.
+
 ## Accu – gelijke uitvoering bij starten en doorlopen (20 december 2026, R2)
 
 Deze eis vervangt de eerdere startbeveiliging, inclusief de proefduur,
@@ -112,7 +129,7 @@ voor het reservebeleid; onderstaande uitzondering betreft alleen de start.
 
 Voor het APX-profiel (10 kWh, minimum 20%, plangrens 60% of 20%, rekenmodel
 6 kW) kan de eerste geplande ontlading ook zonder recente verandering starten.
-Ga voor dit profiel uit van autonome hardwarestops 20% HOME en 100% GRID;
+Ga voor dit profiel uit van autonome hardwarestops 20% HOME en 100% GRID en SUN;
 deze worden niet afgeleid uit een modusveld. Eis een geldige stand van maximaal
 24 uur oud en voldoende ruimte boven de reserve. Een ingestelde isolatiesensor
 volgt de strengere eigen route, zonder terugval op deze schatting.

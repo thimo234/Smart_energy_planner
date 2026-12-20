@@ -900,6 +900,108 @@ class HomeStandbyTest(unittest.TestCase):
                 self.assertEqual(self.tick(60, 73, report).battery_strategy, OFF)
                 self.assertIsNone(self.c._soc_seen[3])
 
+    def near_full(self, grid=False):
+        self.start = datetime.fromisoformat('2026-12-20T13:15:15+01:00')
+        self.setUp()
+        self.old = datetime.fromisoformat('2026-12-20T11:49:22+01:00')
+        self.options = {'battery_apx_control': True}
+        if grid:
+            self.fixture['upcoming_energy_price_windows'][0]['price'] = -.10
+        else:
+            self.fixture['estimated_hourly_solar_forecast'] = [
+                dict(self.fixture['estimated_hourly_home_demand'][0], estimated_kwh=2.5)]
+            for slot in self.fixture['upcoming_energy_price_windows'][:3]:
+                slot['price'] = .10
+
+    def test_inverter_limits_charging_not_the_planner(self):
+        for mode in (SUN, GRID):
+            for measured in (False, True):
+                with self.subTest(mode=mode, measured=measured):
+                    self.near_full(grid=mode == GRID)
+                    if measured:
+                        self.c._soc_observation('sensor.soc', 93, self.old, False, self.old)
+                    report = self.start if measured else self.old
+                    result = self.tick(0, 94, report)
+                    first = result.planned_battery_mode_windows[0]
+                    self.assertEqual(first['mode'], mode)
+                    self.assertEqual(first['execute_until'], first['end'])
+                    self.assertEqual(result.battery_strategy, mode)
+                    schedule = result.planned_battery_mode_schedule
+                    self.assertEqual([row['mode'] for row in schedule], [mode, OFF])
+                    self.assertLessEqual(datetime.fromisoformat(schedule[1]['at']),
+                                         self.start + timedelta(seconds=960))
+                    self.snapshot(0)
+                    self.reload_snapshot(60)
+                    self.assertEqual(self.tick(60, 94, report).battery_strategy, mode)
+                    self.assertAlmostEqual(self.c._dispatch_energy[1], .1)
+                    self.assertEqual(self.tick(600, 94, report).battery_strategy, mode)
+                    full = self.start + timedelta(seconds=660)
+                    self.assertEqual(self.tick(660, 100, full).battery_strategy, OFF)
+
+    def test_missing_soc_uses_same_source_without_faking_a_measurement(self):
+        from types import SimpleNamespace
+        self.near_full()
+        absent = SimpleNamespace(state='unavailable', attributes={})
+        self.assertEqual(self.c._planning_soc('sensor.soc', absent, self.start), (None, None))
+        self.tick(0, 94)
+        self.snapshot(0)
+        self.reload_snapshot(60)
+        now = self.start + timedelta(seconds=60)
+        for state in (None, absent, SimpleNamespace(state='unknown', attributes={})):
+            soc, sample = self.c._planning_soc('sensor.soc', state, now)
+            self.assertEqual((soc, sample), (94, None))
+            self.assertEqual(self.c._soc_seen[2], self.old)
+        result = replay_full_plan(timestamp=now.isoformat(), soc=soc, profit=.02,
+            reserve=60, soc_step=1, isolated_cycles=True, live_battery_replan=True,
+            sample_at=sample, instance=self.c, legacy_options=self.options, fixture_data=self.fixture)[2]
+        self.assertEqual(result.battery_strategy, SUN)
+        self.assertAlmostEqual(self.c._dispatch_energy[1], .1)
+        delayed = SimpleNamespace(state='95', last_changed=self.old - timedelta(seconds=1), attributes={})
+        self.assertIsNone(self.c._planning_soc('sensor.soc', delayed, now)[1])
+        self.assertIsNone(self.c._soc_seen)
+        self.assertEqual(self.c._planning_soc('sensor.other', absent, now), (None, None))
+        for raw in ('101', 'bad', '-1'):
+            invalid = SimpleNamespace(state=raw, attributes={})
+            self.assertEqual(self.c._planning_soc('sensor.soc', invalid, now), (None, None))
+        self.c.planner_entry.options['battery_apx_control'] = False
+        self.assertEqual(self.c._planning_soc('sensor.soc', absent, now), (None, None))
+
+    def test_missing_soc_preserves_reported_step_and_discharge_deadline(self):
+        from types import SimpleNamespace
+        for reload in (False, True):
+            with self.subTest(reload=reload):
+                self.setUp()
+                self.options = {'battery_apx_control': True}
+                state = SimpleNamespace(state='90', attributes={'step': 5}, last_changed=self.old)
+                self.c._planning_soc('sensor.soc', state, self.start)
+                self.c.data = replay_full_plan(timestamp=self.start.isoformat(), soc=90, profit=.02,
+                    reserve=60, soc_step=5, isolated_cycles=True, live_battery_replan=True,
+                    sample_at=None, instance=self.c, legacy_options=self.options, fixture_data=self.fixture)[2]
+                self.assertEqual(self.c.data.battery_strategy, HOME)
+                stop = self.c.data.planned_battery_mode_schedule[1]
+                if reload:
+                    self.snapshot(0)
+                    self.reload_snapshot(60)
+                now = self.start + timedelta(seconds=60)
+                soc, sample = self.c._planning_soc('sensor.soc', None, now)
+                result = replay_full_plan(timestamp=now.isoformat(), soc=soc, profit=.02,
+                    reserve=60, soc_step=getattr(self.c, '_soc_step', None), isolated_cycles=True,
+                    live_battery_replan=True, sample_at=sample, instance=self.c,
+                    legacy_options=self.options, fixture_data=self.fixture)[2]
+                self.assertEqual(result.planned_battery_mode_schedule[1], stop)
+                self.assertIsNone(sample)
+
+    def test_inverter_cutoff_requires_opt_in_and_valid_plan(self):
+        for options in ({'battery_apx_control': False}, ApxCapacityTest.limits):
+            self.near_full()
+            self.options = dict(options)
+            self.assertEqual(self.tick(0, 94).battery_strategy, OFF)
+        self.near_full()
+        self.assertEqual(self.tick(0, 94, restored=True).battery_strategy, OFF)
+        self.near_full()
+        self.c._last_direction = HOME, self.start.timestamp()
+        self.assertEqual(self.tick(0, 94).battery_strategy, OFF)
+
     def test_solar_charge_on_unchanged_soc_and_after_measured_reload(self):
         for measured in (False, True):
             with self.subTest(measured=measured):

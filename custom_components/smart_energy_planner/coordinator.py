@@ -64,6 +64,7 @@ from .battery_planner import (
     summarize_battery_cycles,
 )
 from .const import (
+    CONF_BATTERY_APX_CONTROL,
     CONF_BATTERY_NO_CHARGE_MIN_SOC_PERCENT,
     CONF_BATTERY_CAPACITY_KWH,
     CONF_BATTERY_MAX_CHARGE_KW,
@@ -246,6 +247,12 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                     and timestamp(baseline[2]) and timestamp(baseline[3])
                     and baseline[2] <= baseline[3] <= dt_util.now().timestamp()):
                 self._soc_baseline = tuple(baseline)
+                self._standby_revoked = state.get('standby_revoked', False) is not False
+                step = state.get('soc_step')
+                if type(step) in (float, int) and 0 < step <= 100:
+                    self._soc_step = step
+                elif step is not None:
+                    self._standby_revoked = True
             else:
                 self._invalid_energy = True
 
@@ -464,6 +471,8 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
             'dispatch_energy': getattr(self, '_dispatch_energy', None),
             'invalid_energy': getattr(self, '_invalid_energy', False),
             'soc_baseline': getattr(self, '_soc_baseline', None),
+            'standby_revoked': getattr(self, '_standby_revoked', False),
+            'soc_step': getattr(self, '_soc_step', None),
         }
 
     async def _async_update_data(self) -> PlannerResult:
@@ -671,12 +680,22 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
         """Bound the selected plan by energy, never by a start or acknowledgement."""
         seen = getattr(self, '_soc_seen', None)
         mode = windows[0]['mode'] if windows else OFF
-        if (mode not in (HOME, GRID, SUN) or reason != 'waiting_for_battery_soc'
+        if (mode not in (HOME, GRID, SUN) or reason not in ('waiting_for_battery_soc', 'forecast_cost')
                 or not limits or not seen or seen[1] != soc or getattr(self, '_invalid_energy', False)):
             return reason
         t = now.timestamp()
         age = t - seen[2].timestamp()
-        if age < 0 or (sample and t - sample.timestamp() < 1800):
+        if age < 0:
+            return reason
+        # With explicit APX control the inverter enforces full charge for both
+        # sources. Do not subtract stop tails from an already selected charge.
+        if (mode in (SUN, GRID) and windows[0].get('end') and soc < 100
+                and self._config.get(CONF_BATTERY_APX_CONTROL) is True):
+            # Measured dispatch may have skipped this charge and released a
+            # later reversal instead. Only release the current contiguous run.
+            self._hold_for_stop(windows)
+            return self._release_run(windows, mode, now, 960., reason)
+        if reason != 'waiting_for_battery_soc' or (sample and t - sample.timestamp() < 1800):
             return reason
         home = mode == HOME
         _, filled, drawn, fill_kw, draw_kw = self._dispatch_energy
@@ -712,8 +731,12 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
             if home and not self._config.get('battery_isolated_sensor'):
                 return 'battery_home_energy_uncertain'
             return reason
-        # Same rolling refresh horizon as measured dispatch. Without a new
-        # plan the published schedule still expires, including across reload.
+        return self._release_run(windows, mode, now, seconds, reason)
+
+    @staticmethod
+    def _release_run(windows, mode, now, seconds, reason):
+        """Keep the rolling expiry even if no further plan arrives."""
+        t = now.timestamp()
         deadline = t + min(960., seconds)
         end = t
         for window in windows:
@@ -794,6 +817,51 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
             return None
         return since, reported
 
+    def revoke_standby_soc(self, entity, state):
+        """A changed reading can precede both the next replan and telemetry loss."""
+        baseline = getattr(self, '_soc_baseline', None)
+        if (not baseline or baseline[0] != entity or state is None
+                or state.state in (STATE_UNKNOWN, STATE_UNAVAILABLE, '')
+                or _coerce_float(state.state) == baseline[1]):
+            return
+        self._standby_revoked = True
+        runtime = self.hass.data.get(RUNTIME_STATE, {}).get(self.planner_entry.entry_id, {})
+        if _BATTERY_CYCLE_STATE_KEY in runtime:
+            runtime[_BATTERY_CYCLE_STATE_KEY]['standby_revoked'] = True
+
+    def standby_soc(self, entity, state, now):
+        """Use a known APX level only for a missing reading, never a bad one."""
+        if state is not None and (state.state not in (STATE_UNKNOWN, STATE_UNAVAILABLE, '')
+                                  or state.attributes.get('restored')):
+            return None
+        baseline = getattr(self, '_soc_baseline', None)
+        if (not entity or not baseline or baseline[0] != entity or baseline[3] > now.timestamp()
+                or getattr(self, '_standby_revoked', False)
+                or getattr(self, '_invalid_energy', False)):
+            return None
+        config = self._config
+        if config.get(CONF_BATTERY_APX_CONTROL) is True and battery_control_limits(config):
+            return baseline[1]
+        return None
+
+    def _planning_soc(self, entity, state, now):
+        percent = self.standby_soc(entity, state, now)
+        if percent is not None:
+            # Preserve the observation time and ledger across gaps and reloads.
+            # No permission to spend energy from an assumed charge.
+            changed = datetime.fromtimestamp(self._soc_baseline[2], now.tzinfo)
+            self._soc_seen = (entity, percent, changed, None)
+            self._pending_soc_sample = None
+            return percent, None
+        percent = _coerce_float(state.state if state else None)
+        if percent is None or not 0 <= percent <= 100:
+            percent = None
+        sample = self._soc_observation(entity, percent, getattr(state, 'last_changed', None),
+                                       bool(state and state.attributes.get('restored')), now)
+        if self._soc_seen is not None:
+            self._soc_step = window_receipts.soc_step_percent(state.state, state.attributes)
+        return percent, sample
+
     def _soc_observation(self, entity, percent, changed, restored, now):
         """Retain the age and cumulative exposure of an unchanged SOC."""
         prior = getattr(self, '_soc_seen', None)
@@ -814,6 +882,7 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
             # After reload the exact live report may still be eligible, but
             # an older or contradictory report cannot seed a transition.
             if stamp < baseline[3] or (stamp == baseline[3] and percent != baseline[1]):
+                self._soc_seen = None
                 return None
         if high is not None and stamp <= high:
             if stamp == high and prior and prior[0] == entity and prior[1] == percent:
@@ -839,6 +908,8 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
             if hasattr(self, '_dispatch_energy'):
                 _, _, _, fill_kw, draw_kw = self._dispatch_energy
                 self._dispatch_energy = changed.timestamp(), 0., 0., fill_kw, draw_kw
+        if not baseline or baseline[0] != entity or stamp > baseline[3]:
+            self._standby_revoked = False
         self._soc_baseline = (entity, percent, changed.timestamp(), stamp)
         self._soc_seen = (entity, percent, changed, sample)
         return sample
@@ -1026,15 +1097,8 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                 solar_tomorrow_state.attributes.get("estimate") if solar_tomorrow_state else None,
                 default=_coerce_float(solar_tomorrow_state.state, default=0.0) if solar_tomorrow_state else 0.0,
             )
-            battery_soc_percent = _coerce_float(battery_soc_state.state if battery_soc_state else None)
-            # Standby may leave SOC unchanged overnight. Keep the forecast,
-            # but a repeated HA report alone must not extend an instruction.
-            if battery_soc_percent is None or not 0 <= battery_soc_percent <= 100:
-                battery_soc_percent = None
-            window_sample = self._soc_observation(
-                battery_soc_sensor, battery_soc_percent,
-                getattr(battery_soc_state, 'last_changed', None),
-                bool(battery_soc_state and battery_soc_state.attributes.get('restored')), now,
+            battery_soc_percent, window_sample = self._planning_soc(
+                battery_soc_sensor, battery_soc_state, now,
             )
             solar_windows = extract_solar_windows(solar_state.attributes if solar_state else {})
             solar_windows.extend(
@@ -1231,8 +1295,7 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                 source_status=source_status,
                 source_errors=self._collect_source_errors(source_status),
                 live_battery_replan=planner_kind == PLANNER_KIND_BATTERY,
-                **({'window_sample_at': window_sample, 'window_soc_step': window_receipts.soc_step_percent(
-                    battery_soc_state.state, battery_soc_state.attributes) if battery_soc_state else None}
+                **({'window_sample_at': window_sample, 'window_soc_step': getattr(self, '_soc_step', None)}
                    if planner_kind == PLANNER_KIND_BATTERY else {}),
             )
             if planner_kind == PLANNER_KIND_BATTERY and battery_soc_percent is not None:

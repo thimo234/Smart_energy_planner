@@ -194,6 +194,71 @@ class BatteryStrategyBoundaryTest(unittest.IsolatedAsyncioTestCase):
         self.assertGreaterEqual(self.now.astimezone(timezone.utc), scheduled)
         action(scheduled)
 
+    async def test_solar_plan_near_full_reaches_sensor_then_expires(self):
+        from test_battery_dispatch import HomeStandbyTest, SUN, OFF
+        replay = HomeStandbyTest()
+        replay.near_full()
+        self.now = replay.start
+        self.coordinator.data = replay.tick(0, 94)
+        self.entity.hass = Mock()
+        await self.entity.async_added_to_hass()
+        self.assertEqual(self.entity.native_value, SUN)
+        self.fire_at(self.coordinator.data.planned_battery_mode_schedule[1]['at'])
+        self.assertEqual(self.entity.native_value, OFF)
+
+    async def test_soc_limit_survives_missing_report_and_replan(self):
+        from test_battery_dispatch import HomeStandbyTest, SUN, GRID, HOME, OFF
+        for mode, limit, expired in (
+            (SUN, 100, False), (GRID, 100, False), (HOME, 60, False),
+            (SUN, 100, True), (HOME, 60, True), (HOME, 61, False),
+        ):
+            with self.subTest(mode=mode, limit=limit, expired=expired):
+                replay = HomeStandbyTest()
+                if mode == HOME:
+                    replay.setUp()
+                    replay.options = {'battery_apx_control': True}
+                else:
+                    replay.near_full(grid=mode == GRID)
+                self.now = replay.start
+                self.coordinator.data = replay.tick(0, 94)
+                self.coordinator._config = {'battery_soc_sensor': 'sensor.soc'}
+                self.coordinator.standby_soc = replay.c.standby_soc
+                self.coordinator.revoke_standby_soc = replay.c.revoke_standby_soc
+                state = types.SimpleNamespace(state='94', attributes={}, last_changed=replay.old)
+                self.entity.hass = types.SimpleNamespace(states={'sensor.soc': state})
+                self.assertEqual(self.entity.native_value, mode)
+                if expired:
+                    self.now = datetime.fromisoformat(self.coordinator.data.planned_battery_mode_schedule[1]['at'])
+                    self.assertEqual(self.entity.native_value, OFF)
+                state.state, state.last_changed = str(limit), self.now
+                self.entity._soc_changed(types.SimpleNamespace(data={'new_state': state}))
+                self.assertEqual(self.entity.native_value, HOME if limit == 61 else OFF)
+                state.state = 'unavailable'
+                for reload in (False, True):
+                    if reload:
+                        replay.snapshot(0)
+                        replay.reload_snapshot(60)
+                    self.assertEqual(replay.c._planning_soc('sensor.soc', state, self.now), (None, None))
+                state.state = '93'
+                self.assertEqual(replay.c._planning_soc('sensor.soc', state, self.now)[0], 93)
+                self.assertEqual(replay.c.standby_soc('sensor.soc', None, self.now), 93)
+
+    async def test_unavailable_inverter_does_not_cancel_apx_plan(self):
+        from test_battery_dispatch import HomeStandbyTest, SUN, OFF
+        replay = HomeStandbyTest()
+        replay.near_full()
+        self.now = replay.start
+        self.coordinator.data = replay.tick(0, 94)
+        self.coordinator._config = {'battery_soc_sensor': 'sensor.soc'}
+        self.coordinator.standby_soc = replay.c.standby_soc
+        state = types.SimpleNamespace(state='unavailable', attributes={})
+        self.entity.hass = types.SimpleNamespace(states={'sensor.soc': state})
+        self.assertEqual(self.entity.native_value, SUN)
+        state.state = '100'
+        self.assertEqual(self.entity.native_value, OFF)
+        state.state = 'unavailable'
+        self.assertEqual(self.entity.native_value, OFF)
+
     async def test_retired_fault_cannot_revoke_grid_start(self):
         from test_battery_dispatch import GridWakeTest
         replay = GridWakeTest()
