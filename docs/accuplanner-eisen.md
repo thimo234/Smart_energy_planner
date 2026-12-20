@@ -1,5 +1,22 @@
 # Eisen aan de accuplanner
 
+## Accu – ontladen volgens het gekozen venster (20 december 2026, R4)
+
+Vanaf 0.2.41 geldt bij expliciet ingeschakelde APX-sturing ook voor het
+actuele aaneengesloten ontlaadvenster de afspraak uit R3. Vervang de eerdere
+tijdsgrens op basis van maximaal vermogen, verstreken tijd en naloop door het
+geplande einde. Stop eerder zodra de gemelde SOC de gekozen reserve bereikt
+of onderschrijdt, of een nieuw plan geen ontlading meer kiest. Zonder nieuw
+plan vervalt de opdracht nog steeds na uiterlijk 960 seconden. De omkeerpauze,
+boekhouding, economische selectie en grenzen voor oudere DC-sturing blijven.
+
+De omvormer verzorgt regeling en beveiliging volgens de gebruiker. De
+planreserve (bijvoorbeeld 60%) is geen gegarandeerde fysieke ondergrens bij
+vertraagde of ontbrekende metingen. Controle op de installatie staat nog open.
+Offline regressie met voorbeeldprijzen en 417 W vraag: bij 74% om 19:25:05 en
+herplanning om 19:30 blijft de strategiesensor om 19:33:05 op ontladen tot
+19:45, tenzij de reserve eerder is bereikt. Geen volledige historische replay.
+
 ## Accu – de omvormer begrenst het laden (20 december 2026, R3)
 
 De gebruiker bevestigt voor zijn Growatt APX de autonome stop bij 100% voor

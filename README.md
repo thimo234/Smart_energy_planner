@@ -24,11 +24,13 @@ Create one household configuration and add battery, price-window and consumption
 
 For the 10 kWh Growatt APX profile, enable APX control to issue commands;
 leave it off for forecast only. Existing installations with both legacy DC
-limits positive retain control. The model assumes 6 kW and independent
-inverter/BMS stops at 20% in HOME and 100% in GRID. Verify these limits
-on the hardware. The planner no longer reads fault codes, inverter status
-or mode sensors. A forecast is not confirmation of delivery: without
-feedback a start attempt expires and is not renewed on the same reading.
+limits positive retain control with their original power-based time limits.
+With explicit APX control the planner publishes the current run until its
+planned end, a reported SOC limit (reserve or 100%), or expiry of the plan
+(at most 16 minutes without refresh). An unchanged SOC is not a failed start.
+The inverter regulates power and must enforce its own limits. Verify the
+20% discharge and 100% charge cutoffs on the hardware. A planning reserve
+above 20% is not a physical guarantee when SOC updates are delayed or lost.
 
 Add the integration from the Home Assistant UI and create a household, for example `Energieplanner Thuis`. Configure the shared import price sensor, optional export price sensor and export tax deduction, and total home energy meter there. Select the solar forecast and optional external consumption forecast per battery. The total home meter must measure cumulative energy in kWh, not instantaneous power in W.
 

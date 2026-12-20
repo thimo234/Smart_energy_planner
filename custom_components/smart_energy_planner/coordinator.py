@@ -687,12 +687,12 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
         age = t - seen[2].timestamp()
         if age < 0:
             return reason
-        # With explicit APX control the inverter enforces full charge for both
-        # sources. Do not subtract stop tails from an already selected charge.
-        if (mode in (SUN, GRID) and windows[0].get('end') and soc < 100
+        # APX regulates power. A selected run ends at the planned boundary
+        # or a reported SOC limit, not after an estimated time at full power.
+        within_limit = soc * capacity > floor * 100 if mode == HOME else soc < 100
+        if (within_limit and windows[0].get('end')
                 and self._config.get(CONF_BATTERY_APX_CONTROL) is True):
-            # Measured dispatch may have skipped this charge and released a
-            # later reversal instead. Only release the current contiguous run.
+            # Clear any later releases before authorizing only this run.
             self._hold_for_stop(windows)
             return self._release_run(windows, mode, now, 960., reason)
         if reason != 'waiting_for_battery_soc' or (sample and t - sample.timestamp() < 1800):

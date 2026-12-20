@@ -194,6 +194,25 @@ class BatteryStrategyBoundaryTest(unittest.IsolatedAsyncioTestCase):
         self.assertGreaterEqual(self.now.astimezone(timezone.utc), scheduled)
         action(scheduled)
 
+    async def test_apx_discharge_sensor_stays_on_until_end_of_peak(self):
+        from test_battery_dispatch import HomeStandbyTest, HOME, OFF
+        replay = HomeStandbyTest()
+        replay.evening_peak()
+        self.now = replay.start
+        self.coordinator.data = replay.tick(0, 74, replay.start)
+        self.entity.hass = Mock()
+        await self.entity.async_added_to_hass()
+        self.fire_at('2026-12-20T19:30:00+01:00')
+        self.assertEqual(self.entity.native_value, HOME)
+        self.coordinator.data = replay.tick(295, 74, replay.start)
+        self.entity._schedule_boundary()
+        self.now = datetime.fromisoformat('2026-12-20T19:33:05+01:00')
+        self.assertEqual(self.entity.native_value, HOME)
+        end = '2026-12-20T19:45:00+01:00'
+        self.assertEqual(self.track.call_args.args[2], datetime.fromisoformat(end))
+        self.fire_at(end)
+        self.assertEqual(self.entity.native_value, OFF)
+
     async def test_solar_plan_near_full_reaches_sensor_then_expires(self):
         from test_battery_dispatch import HomeStandbyTest, SUN, OFF
         replay = HomeStandbyTest()

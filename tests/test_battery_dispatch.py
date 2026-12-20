@@ -730,9 +730,13 @@ class HomeStandbyTest(unittest.TestCase):
                     result = self.tick(elapsed, 94, self.start)
                     self.assertEqual(result.battery_strategy, HOME)
                     stop = result.planned_battery_mode_schedule[1]
-                    self.assertEqual(stop['at'], (self.start + timedelta(seconds=1351)).isoformat())
+                    self.assertEqual(stop['at'], (self.start + timedelta(seconds=elapsed + 960)).isoformat())
+                    # Keep accounting for the old command, its tail and the new
+                    # run, without using that estimate as the APX deadline.
+                    drawn_seconds = 69 + 300 + (elapsed - 400)
+                    self.assertAlmostEqual(self.c._dispatch_energy[2], drawn_seconds * 6 / 3600)
                     self.snapshot(elapsed)
-                self.assertEqual(self.tick(1351, 94, self.start).battery_strategy, OFF)
+                self.assertEqual(self.tick(1351, 94, self.start).battery_strategy, HOME)
 
     def test_legacy_stop_cannot_erase_an_earlier_opposite_run(self):
         self.options = {'battery_apx_control': True}
@@ -748,6 +752,8 @@ class HomeStandbyTest(unittest.TestCase):
         self.assertFalse(state['released_intervals'])
         self.assertAlmostEqual(state.pop('dispatch_energy')[2], 900 * 6 / 3600)
         self.reload_snapshot(1300)
+        # Legacy DC control must still enforce the reconstructed bound.
+        self.options = ApxCapacityTest.limits.copy()
         result = self.tick(1300, 50, self.start, reserve=20)
         _, filled, drawn, *_ = self.c._dispatch_energy
         self.assertGreaterEqual(drawn, 900 * 6 / 3600)
@@ -851,8 +857,47 @@ class HomeStandbyTest(unittest.TestCase):
                 now = self.start + timedelta(seconds=1301)
                 self.assertEqual(self.tick(1301, 93, now).battery_strategy, HOME)
 
-    def test_reload_matches_measured_home_deadline_without_renewing_sample(self):
+    def evening_peak(self):
+        # Reported times and SOC; synthetic tariffs and constant 417 W demand.
+        self.start = datetime.fromisoformat('2026-12-20T19:25:05+01:00')
+        self.setUp()
         self.options = {'battery_apx_control': True}
+        for row in self.fixture['estimated_hourly_home_demand']:
+            row['estimated_kwh'] = .417
+        for i, row in enumerate(self.fixture['upcoming_energy_price_windows']):
+            at = self.start.replace(minute=15, second=0) + timedelta(minutes=15*i)
+            row.update(start=at.isoformat(), end=(at + timedelta(minutes=15)).isoformat(),
+                       price=.45 if i < 2 else .18)
+        self.c._soc_observation('sensor.soc', 75, self.old, False, self.old)
+
+    def test_apx_evening_peak_follows_plan_not_full_power_timer(self):
+        self.evening_peak()
+        end = self.start.replace(minute=45, second=0)
+        for sec in (0, 295, 480, 1194):
+            if sec == 480:
+                self.snapshot(295)
+                self.reload_snapshot(sec)
+            result = self.tick(sec, 74, self.start)
+            self.assertEqual(self.c._soc_seen[3], self.start)
+            self.assertEqual(result.battery_strategy, HOME, sec)
+            now = self.start + timedelta(seconds=sec)
+            self.assertEqual(result.planned_battery_mode_schedule, [
+                dict(mode=HOME, at=now.isoformat()),
+                dict(mode=OFF, at=min(end, now + timedelta(seconds=960)).isoformat())])
+        self.assertEqual(self.tick(1195, 74, self.start).battery_strategy, OFF)
+
+    def test_apx_evening_peak_requires_opt_in_and_respects_reserve(self):
+        self.evening_peak()
+        self.options = ApxCapacityTest.limits.copy()
+        self.assertEqual(self.tick(0, 74, self.start).planned_battery_mode_schedule[1],
+                         dict(mode=OFF, at='2026-12-20T19:33:05+01:00'))
+        self.options = {'battery_apx_control': True}
+        self.assertEqual(self.tick(480, 74, self.start).battery_strategy, HOME)
+        for sec, soc in ((481, 60), (482, 59)):
+            self.assertEqual(self.tick(sec, soc, self.start + timedelta(seconds=sec)).battery_strategy, OFF)
+
+    def test_legacy_reload_matches_measured_home_deadline_without_renewing_sample(self):
+        self.options = ApxCapacityTest.limits.copy()
         self.c._soc_observation('sensor.soc', 74, self.old, False, self.old)
         self.assertEqual(self.tick(0, 73, self.start).battery_strategy, HOME)
         self.snapshot(0)
@@ -966,7 +1011,7 @@ class HomeStandbyTest(unittest.TestCase):
         self.c.planner_entry.options['battery_apx_control'] = False
         self.assertEqual(self.c._planning_soc('sensor.soc', absent, now), (None, None))
 
-    def test_missing_soc_preserves_reported_step_and_discharge_deadline(self):
+    def test_missing_soc_preserves_reported_step_and_renews_apx_plan(self):
         from types import SimpleNamespace
         for reload in (False, True):
             with self.subTest(reload=reload):
@@ -978,7 +1023,8 @@ class HomeStandbyTest(unittest.TestCase):
                     reserve=60, soc_step=5, isolated_cycles=True, live_battery_replan=True,
                     sample_at=None, instance=self.c, legacy_options=self.options, fixture_data=self.fixture)[2]
                 self.assertEqual(self.c.data.battery_strategy, HOME)
-                stop = self.c.data.planned_battery_mode_schedule[1]
+                self.assertEqual(self.c.data.planned_battery_mode_schedule[1],
+                                 dict(mode=OFF, at=(self.start + timedelta(seconds=960)).isoformat()))
                 if reload:
                     self.snapshot(0)
                     self.reload_snapshot(60)
@@ -988,7 +1034,9 @@ class HomeStandbyTest(unittest.TestCase):
                     reserve=60, soc_step=getattr(self.c, '_soc_step', None), isolated_cycles=True,
                     live_battery_replan=True, sample_at=sample, instance=self.c,
                     legacy_options=self.options, fixture_data=self.fixture)[2]
-                self.assertEqual(result.planned_battery_mode_schedule[1], stop)
+                self.assertEqual(result.planned_battery_mode_schedule[1],
+                                 dict(mode=OFF, at=(now + timedelta(seconds=960)).isoformat()))
+                self.assertEqual(self.c._soc_step, 5)
                 self.assertIsNone(sample)
 
     def test_inverter_cutoff_requires_opt_in_and_valid_plan(self):
