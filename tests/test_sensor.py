@@ -228,7 +228,9 @@ class BatteryStrategyBoundaryTest(unittest.IsolatedAsyncioTestCase):
         self.fire_at((replay.start + timedelta(minutes=15)).isoformat())
         self.assertEqual(self.entity.native_value, 'laden_van_net')
         self.assertNotIn('accu_uit', self.writes)
-        self.fire_at((replay.start + timedelta(minutes=24)).isoformat())
+        self.now = replay.start + timedelta(minutes=24)  # former trial cutoff
+        self.assertEqual(self.entity.native_value, 'laden_van_net')
+        self.fire_at((replay.start + timedelta(minutes=30)).isoformat())
         self.assertEqual(self.writes[-1], 'accu_uit')
 
     async def test_real_grid_start_expires_even_without_refresh(self):
@@ -243,8 +245,12 @@ class BatteryStrategyBoundaryTest(unittest.IsolatedAsyncioTestCase):
         with patch.object(sys.modules['homeassistant.helpers.event'], 'async_track_state_change_event', create=True):
             await self.entity.async_added_to_hass()
         self.assertEqual(self.entity.native_value, 'laden_van_net')
-        self.fire_at((self.now + timedelta(seconds=600)).isoformat())
-        self.assertEqual(self.writes, ['accu_uit'])
+        self.fire_at((replay.start + timedelta(minutes=15)).isoformat())
+        self.assertEqual(self.entity.native_value, 'laden_van_net')
+        deadline = replay.start + timedelta(minutes=16)
+        self.assertEqual(self.track.call_args.args[2], deadline)
+        self.fire_at(deadline.isoformat())
+        self.assertEqual(self.writes[-1], 'accu_uit')
 
     async def test_full_interrupts_grid_before_replanning(self):
         event = sys.modules['homeassistant.helpers.event']
@@ -358,10 +364,12 @@ class BatteryStrategyBoundaryTest(unittest.IsolatedAsyncioTestCase):
         self.coordinator.data = session.step(0)
         await self.entity.async_added_to_hass()
         self.assertEqual(self.entity.native_value, 'ontladen')
-        deadline = self.now + timedelta(seconds=360)
+        self.fire_at((session.start + timedelta(minutes=15)).isoformat())
+        self.assertEqual(self.entity.native_value, 'ontladen')
+        deadline = session.start + timedelta(minutes=16)
         self.assertEqual(self.track.call_args.args[2], deadline)
         self.fire_at(deadline.isoformat())
-        self.assertEqual(self.writes, ['accu_uit'])
+        self.assertEqual(self.writes[-1], 'accu_uit')
         self.coordinator.async_request_refresh.assert_not_called()
 
     async def test_reconnect_rechecks_once_after_guard_without_granting_a_start(self):

@@ -67,7 +67,8 @@ def _choice(stock, capacity, floor, options, future, continuing):
 
 
 def dispatch(slots, now, stock, capacity, floor, charge, discharge, margin, *,
-             continuing=OFF, reference=None, sample_at=None, soc_step=None, dc_limits=None):
+             continuing=OFF, reference=None, sample_at=None, soc_step=None, dc_limits=None,
+             exposure=(0., 0.), last_direction=(OFF, 0.)):
     """Minimize incremental energy cost plus acquisition margin and switch cost.
 
     Terminal energy retains replacement value at the cheapest known tariff.
@@ -137,22 +138,20 @@ def dispatch(slots, now, stock, capacity, floor, charge, discharge, margin, *,
         return commands, 'waiting_for_battery_soc' if stale else 'battery_preview_only'
     # Provisional one-point margin when the sensor omits its precision.
     uncertainty = capacity * abs(1.0 if soc_step is None else soc_step) / 100
-    available = max(0., (measured - floor - uncertainty) * 3600 / draw_kw - age - STOP_GUARD)
-    room = max(0., (capacity - measured - uncertainty) * 3600 / fill_kw - age - STOP_GUARD)
+    # Age and settled exposure cover the same elapsed time. The ledger can
+    # exceed the age estimate after a reduction in the configured power bound.
+    filled, drawn = exposure
+    available = ((measured - floor - uncertainty) * 3600 / draw_kw
+                 - max(age, drawn * 3600 / draw_kw) - STOP_GUARD)
+    room = ((capacity - measured - uncertainty) * 3600 / fill_kw
+            - max(age, filled * 3600 / fill_kw) - STOP_GUARD)
     # Allow one minute for refresh jitter; never outlive the source freshness limit.
     deadline = now.timestamp() + min(960, 1800 - age)
-    # Six minutes is a minimum command window, not a guarantee of SOC movement.
-    # Discharge can already be active while the percentage stays unchanged.
-    # Adjacent quarters of one mode are a single hardware instruction.
-    run_end = [0.] * len(commands)
-    for i in reversed(range(len(commands))):
-        if i + 1 < len(commands) and commands[i + 1]['mode'] == commands[i]['mode']:
-            run_end[i] = run_end[i + 1]
-        else:
-            run_end[i] = datetime.fromisoformat(commands[i]['end']).timestamp()
-    active = continuing
+    # Apply the same energy and expiry limits regardless of prior operation.
     direction = OFF
-    for command, block_end in zip(commands, run_end):
+    previous_end = None
+    last, stopped = last_direction
+    for command in commands:
         start = datetime.fromisoformat(command['start']).timestamp()
         end = datetime.fromisoformat(command['end']).timestamp()
         mode = command['mode']
@@ -161,18 +160,25 @@ def dispatch(slots, now, stock, capacity, floor, charge, discharge, margin, *,
         # across a price boundary must not switch direction autonomously.
         if direction != OFF and (direction == HOME) != (mode == HOME):
             budget = 0.
-        if mode == OFF or (mode != active and (budget < 900 or min(deadline, block_end) - start < 360)):
+        if mode == OFF or deadline - start <= 1:
             budget = 0.
+        # The budget already reserves the final stop tail. Between releases
+        # count only the part of the preceding tail not covered by the next run.
+        if previous_end is not None:
+            budget -= min(STOP_GUARD, max(0., start - previous_end))
+        elif last != OFF and (last == HOME) == (mode == HOME):
+            # Settlement already includes any part of the old tail before now.
+            budget -= max(0., min(start, stopped + STOP_GUARD) - now.timestamp())
         seconds = max(0., min(end - start, deadline - start, budget))
         command['execute_until'] = iso(start + seconds)
         if seconds > 0:
             direction = mode
-        active = mode if start + seconds >= end else OFF
-        if mode == HOME:
-            available -= seconds
-        elif mode != OFF:
-            room -= seconds
-    if 1800 - age < 360 and not any(
+            previous_end = start + seconds
+            if mode == HOME:
+                available = budget - seconds
+            else:
+                room = budget - seconds
+    if 1800 - age <= 1 and not any(
         w['mode'] != OFF and w['execute_until'] != w['start'] for w in commands
     ):
         return commands, 'waiting_for_battery_soc'

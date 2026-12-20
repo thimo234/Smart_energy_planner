@@ -1,5 +1,19 @@
 # Eisen aan de accuplanner
 
+## Accu – gelijke uitvoering bij starten en doorlopen (20 december 2026, R2)
+
+Deze eis vervangt de eerdere startbeveiliging, inclusief de proefduur,
+startregistratie en uitzonderingen voor herstart in de onderstaande historie.
+Bij gelijk plan en energiebudget gelden voor laden en ontladen dezelfde
+opdracht en eindtijd, ook na een gemiste start of herladen van de integratie.
+Een gelijkblijvend percentage of een oude startmarkering is geen startverbod.
+
+De planner rekent per richting met de maximaal mogelijke energie van al
+vrijgegeven opdrachten, inclusief naloop. Zonder nieuwe betrouwbare accustand
+levert stilstand of een ontbrekende bevestiging geen extra energie of laadruimte
+op. De energiereserve, vermogensgrenzen, omkeerpauze, geldigheid van opdrachten
+en economische afweging blijven gelden. Een prognose is geen uitvoeropdracht.
+
 ## Huisverbruik – aanpassing per verbruikscomponent (20 december 2026)
 
 Gewenst: voorkom een structureel te hoge schatting zonder vaste korting. Laat een veranderend verbruik ook omhoog kunnen bijstellen, behoud vaste weekpatronen en tel apparaten niet dubbel. De accuregels wijzigen niet.
