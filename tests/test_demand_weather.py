@@ -34,6 +34,19 @@ class DemandWeatherTest(unittest.TestCase):
         for i,row in enumerate(forecast):
             self.assertAlmostEqual(row['estimated_kwh'],sum(v[i]['estimated_kwh'] for v in components.values()),places=5)
 
+    def test_heating_threshold_below_18_does_not_inflate_mild_days(self):
+        temperatures = {t: 2 + i//24 % 11 for i, t in enumerate(self.hours)}
+        energy = {t: 2*(13-temp)/24 for t, temp in temperatures.items()}
+        # At 9 C the fitted daily load is 8 kWh. Outside the training range
+        # both hot and cold predictions still respect the existing bounds.
+        forecast = {t: (9, 20, -8)[(t.date()-self.now.date()).days] for t in self.future}
+        profile, metrics = correct_component(self.profile, energy, temperatures, forecast,
+                                             {'timing': 'cheap'}, now=self.now)
+        self.assertEqual(metrics['temperature_status'], 'active')
+        for offset, expected in enumerate((8, 4.8, 14.4)):
+            day = self.now.date()+timedelta(days=offset)
+            self.assertAlmostEqual(sum(v for t, v in profile.items() if t.date() == day), expected)
+
     def test_baseline_accuracy_available_without_weather(self):
         _,metrics=correct_component(self.profile,self.hours,{}, {}, {'timing':'cheap'},now=self.now)
         self.assertGreaterEqual(metrics['baseline_history']['validation_days'],7)

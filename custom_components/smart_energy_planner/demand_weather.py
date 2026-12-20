@@ -69,7 +69,9 @@ def _fit(rows):
         return None
     slope = sum((a-x)*(b-y) for a,b in zip(xs,ys))/variance
     intercept = y-slope*x
-    return (max(0, intercept), slope) if slope > 0 else None
+    # A heating threshold below 18 C implies a negative intercept. Clipping it
+    # lifts every prediction; bound the daily energy instead, also in validation.
+    return (intercept, slope) if slope > 0 else None
 
 
 def correct_component(profile, energy, temperatures, forecast, rule, *, now):

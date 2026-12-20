@@ -117,7 +117,9 @@ Historical completed-day component consumption is compared with same-day outdoor
 temperature. A bounded heating-degree correction is enabled **per component**
 only after at least 14 earlier complete training days, seven chronological
 held-out predictions, positive heating sensitivity, and held-out MAE reduced by
-more than 10% and 0.05 kWh against the historical baseline. This does not multiply
+more than 10% and 0.05 kWh against the historical baseline. The model bounds
+predicted energy, not the fitted intercept: heating may start below 18 °C.
+This does not multiply
 all appliances by a household-wide temperature factor: a temperature-independent
 dishwasher keeps
 its own learned/scheduled forecast. Fixed/cheap-start components retain their
@@ -126,6 +128,9 @@ Days with missing temperature coverage (including incomplete future forecasts)
 use the existing component forecast, never zero demand. DST transition days are
 excluded from the 24-hour daily fit rather than compressed or duplicated.
 
+An inconsistent historical day is excluded without discarding today's valid
+common hours. When learning a remainder, an inconsistent reading today excludes
+today's remainder from adjustment; missing device hours are not assumed zero.
 A separate intraday adjustment uses at least three **completed** observed hours,
 with at least 0.3 kWh of expected consumption. It adjusts only future hours today,
 by at most 20%, only for the aggregate/unassigned learned household component;
@@ -464,6 +469,11 @@ Wh/kWh meters (`total` or `total_increasing`), not W/kW power sensors.
   least two complete usable days are needed for every component, including
   the remainder. The previous 28 days are read once an hour; a repeated weekday
   uses up to four matching days, otherwise up to fourteen recent days are used.
+  With at least 21 complete days, the planner also tries adding the last seven
+  complete profiles to that sample, per component. A recent matching weekday
+  counts in both groups. The blend must cut mean absolute daily energy error
+  by more than 10% on the last seven complete days, using only earlier days
+  for each prediction. Otherwise the original pattern stays in use.
   Scheduled profiles are aligned using the first active historical hour.
   Multiple cycles, changing heating demand and hourly source resolution limit
   the accuracy; quarter-hour output does not imply quarter-hour measurements.

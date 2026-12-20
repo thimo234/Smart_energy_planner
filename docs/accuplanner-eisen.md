@@ -1,5 +1,13 @@
 # Eisen aan de accuplanner
 
+## Huisverbruik – aanpassing per verbruikscomponent (20 december 2026)
+
+Gewenst: voorkom een structureel te hoge schatting zonder vaste korting. Laat een veranderend verbruik ook omhoog kunnen bijstellen, behoud vaste weekpatronen en tel apparaten niet dubbel. De accuregels wijzigen niet.
+
+Implementatie 0.2.38: bij minimaal 21 complete dagen tellen de laatste zeven complete dagen extra mee als dat per component de gemiddelde absolute dagfout met meer dan 10% verlaagt over zeven opeenvolgende toetsmomenten met alleen eerdere meetdagen. Bij de temperatuurcorrectie wordt de voorspelde energie begrensd, niet het snijpunt van de regressielijn. Alleen een aantoonbaar betere temperatuurcorrectie mag worden gebruikt. Een afgekeurde historische dag mag geldige, afgesloten meeturen van vandaag niet blokkeren; een afgekeurde dag van vandaag levert geen restverbruik voor bijstelling.
+
+Controle: toets zowel stijgend als dalend verbruik, vaste weekpatronen, de grenzen bij zacht en koud weer en de scheiding tussen trainingsdagen en lopende uren. Nog te toetsen na afzonderlijk goedgekeurde installatie: voorspellingen per vooruitkijktermijn met werkelijk beschikbare weersverwachtingen tegenover latere meterstanden.
+
 ## E16-B6-R13 – Herstel van oude startregistraties (18 december 2026)
 
 Bij een oude registratie zonder versie kan een gemeten ontlading hetzelfde lijken als een verbruikte startpoging. Alleen als de historie van de eigen strategie en de accustand de daling tijdens normale thuisontlading en de daaropvolgende stop bevestigt, mag de bestaande startbeveiliging die ontlading als gemeten behandelen. De oorspronkelijke meettijd en de verstreken ontlaadtijd blijven gelden. Een korte onderbreking bij herladen mag één extra controle van de historie geven, geen extra start.

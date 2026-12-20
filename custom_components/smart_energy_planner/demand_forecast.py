@@ -88,10 +88,30 @@ def _days(hours, tz):
             and sum(h.astimezone(tz).date() == d for h in hours) == 24}
 
 
-def _samples(days, day):
-    previous = [(d, v) for d, v in sorted(days.items()) if d < day]
+def _weekday_samples(previous, day):
     same = [v for d, v in previous if d.weekday() == day.weekday()]
     return same[-4:] if len(same) >= 2 else [v for _, v in previous[-14:]]
+
+
+def _samples(days, day):
+    """Keep the weekday pattern unless recent profiles improve daily energy."""
+    previous = [(d, v) for d, v in sorted(days.items()) if d < day]
+    weekly = _weekday_samples(previous, day)
+    if len(previous) < 21:
+        return weekly
+    # Test the same blend we serve, always with at least 14 earlier days.
+    # A recent matching weekday intentionally contributes to both groups.
+    weekly_error = blended_error = 0.0
+    for i in range(len(previous)-7, len(previous)):
+        target, profile = previous[i]
+        actual = sum(profile)
+        regular = _weekday_samples(previous[:i], target)
+        blended = regular + [v for _, v in previous[i-7:i]]
+        weekly_error += abs(fmean(sum(v) for v in regular) - actual)
+        blended_error += abs(fmean(sum(v) for v in blended) - actual)
+    if blended_error < .9 * weekly_error:
+        return weekly + [v for _, v in previous[-7:]]
+    return weekly
 
 
 def component_forecast(hours, rule, *, now, prices, days=3, duration=5, whole_hour=True):
@@ -111,7 +131,7 @@ def component_forecast(hours, rule, *, now, prices, days=3, duration=5, whole_ho
             raise ValueError
     except (TypeError, ValueError) as err:
         raise ValueError('invalid_shiftable_fraction') from err
-    history = _days(hours, now.tzinfo)
+    history = {d: v for d, v in _days(hours, now.tzinfo).items() if d < now.date()}
     if len(history) < 2:
         raise ValueError(f'insufficient_history: {len(history)} complete days from {len(hours)} hourly values; at least 2 complete days required')
     start = now.replace(hour=0, minute=0, second=0, microsecond=0)
@@ -254,8 +274,12 @@ def build_demand_forecast(histories, devices, *, total_entity, now, prices,
                 hours = {entity: {t: v for t, v in values.items()
                                  if t.astimezone(now.tzinfo).date() in valid_days}
                          for entity, values in hours.items()}
+                # Today cannot be a training day. Keep only its reconciled,
+                # completed common hours as evidence for the intraday update.
                 residual = {t: v for t, v in consistent.items()
-                            if t.astimezone(now.tzinfo).date() in valid_days}
+                            if t.astimezone(now.tzinfo).date() in valid_days
+                            or (t.astimezone(now.tzinfo).date() == now.date()
+                                and t + timedelta(hours=1) <= now)}
                 accounting_warning += '; inconsistent days excluded from all components'
             else:
                 # The confirmed whole-house meter already includes all devices.

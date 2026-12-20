@@ -3,6 +3,7 @@ from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 import unittest
+from unittest.mock import patch
 
 from test_support import install_package_stub
 install_package_stub()
@@ -146,6 +147,56 @@ class DemandForecastTest(unittest.TestCase):
         self.assertEqual(set(components),{'house'})
         self.assertAlmostEqual(sum(w['estimated_kwh'] for w in forecast[:96]),1.3)
         self.assertIn('household_total_only',warnings['energy_accounting'][0])
+
+    def test_adaptive_history_tracks_changes_but_keeps_weekly_routines(self):
+        now = datetime(2026, 12, 20, tzinfo=timezone.utc)
+        for case in ('lower', 'higher', 'weekly'):
+            with self.subTest(case=case):
+                def demand(i):
+                    if case == 'weekly':
+                        return 2 if i % 7 == 0 else 0
+                    return 2 if (i > 7) == (case == 'lower') else 1
+
+                hours = {now-timedelta(days=i)+timedelta(hours=h): demand(i) if h == 16 else 0
+                         for i in range(1, 29) for h in range(24)}
+                profile, _ = component_forecast(hours, {}, now=now, prices=[])
+                today = sum(v for at, v in profile.items() if at.date() == now.date())
+                expected = (7*demand(1) + demand(7) + 3*demand(14))/11
+                self.assertAlmostEqual(today, 2 if case == 'weekly' else expected)
+                self.assertAlmostEqual(sum(profile.values()), 2 if case == 'weekly' else 3*expected)
+                # Even a complete target day must not leak into tomorrow's history.
+                hours.update({now+timedelta(hours=h): 100 for h in range(24)})
+                self.assertEqual(component_forecast(hours, {}, now=now, prices=[])[0], profile)
+
+    def test_completed_hours_survive_rejected_history_but_not_bad_readings_today(self):
+        now = datetime(2026, 12, 20, 12, tzinfo=ZoneInfo('Europe/Amsterdam'))
+        hour = timedelta(hours=1)
+        times = [(now - i*hour).astimezone(timezone.utc) for i in range(1, 18*24+13)]
+        for case, completed in [('clean', 12), ('old', 12), ('missing', 11), ('today', 0)]:
+            with self.subTest(case=case):
+                device = dict.fromkeys(times, .1)
+                total = {t: .6 if t in times[:12] else 1.1 for t in times}
+                if case != 'clean':
+                    device[times[60]] = 1.5
+                if case == 'missing':
+                    del device[times[0]]
+                if case == 'today':
+                    device[times[0]] = 1.5
+                diagnostics = {}
+                with patch('custom_components.smart_energy_planner.demand_forecast.meter_hours',
+                           side_effect=lambda states, now: states):
+                    rows, _, warnings = build_demand_forecast(
+                        {'house': total, 'device': device}, [{'entity_id': 'device'}],
+                        total_entity='house', now=now, prices=[], diagnostics=diagnostics)
+                if case != 'clean':
+                    self.assertIn('inconsistent days excluded', warnings['energy_accounting'][0])
+                metrics = diagnostics['remaining_home']
+                self.assertEqual(metrics.get('intraday_completed_hours', 0), completed)
+                self.assertEqual(metrics['intraday_factor'], .8 if completed else 1.)
+                self.assertAlmostEqual(sum(r['estimated_kwh'] for r in rows[:48]), 13.2)
+                self.assertAlmostEqual(sum(r['estimated_kwh'] for r in rows[48:96]),
+                                       10.8 if completed else 13.2)
+                self.assertAlmostEqual(sum(r['estimated_kwh'] for r in rows[96:192]), 26.4)
 
     def test_one_inconsistent_day_does_not_disable_forecast(self):
         now, histories, prices, devices=fixtures()
