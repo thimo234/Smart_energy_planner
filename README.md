@@ -139,6 +139,17 @@ by at most 20%, only for the aggregate/unassigned learned household component;
 it does not rescale individually scheduled appliances. Recorder energy and
 temperature caches refresh on each completed-hour boundary.
 
+When the same household has one unambiguous cheap and/or peak window sensor,
+`demand_accuracy.remaining_home.price_response` reports the status, shifted kWh
+and hourly MAE before/after a chronological replay (all affected days and
+hours overlapping either signal). It compares a clock-time baseline with the
+same baseline shifted using recorded switches, not archived live forecasts.
+The model compares the same local hours on up to 28 recent days, weighting
+recency, day type and available temperature. It requires repeated differences
+and a replay gain before moving future residual energy within a day. Missing
+history, ambiguous sensors and DST transition days require no user action.
+Scheduled devices and the predicted daily total are not adjusted by this step.
+
 The demand sensor exposes `demand_weather_sources` and per-component
 `demand_accuracy`: source availability, training/validation counts, baseline and
 candidate MAE, signed bias, WAPE, activation/fallback reason, and intraday factor.

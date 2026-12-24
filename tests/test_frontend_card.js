@@ -380,6 +380,65 @@ const points = card.extractSolarPoints(
   horizonEnd,
 );
 
+// Zero generation is a value, including the last interval and the open counter tail.
+{
+  const a = new Date('2026-08-07T01:15:00Z'), b = new Date('2026-08-07T01:30:00Z');
+  const rows = [{start:'2026-08-07T01:00:00Z',end:b.toISOString(),estimated_kw:0}];
+  const zero = card.extractSolarPoints({attributes:{estimated_hourly_solar_forecast:rows}},a,b);
+  assert.equal(zero.length,1);
+  assert.match(card.solarPath(zero, t => (+t - +a)/60000, v => v, b), /15\.00 0\.00$/);
+  const view = new Mini();
+  const pv = {state:'42',attributes:{unit_of_measurement:'kWh'}};
+  view._hass = {states:{'sensor.pv':pv}};
+  view._history = {'sensor.pv':[{...pv,last_changed:rows[0].start}]};
+  assert.equal(view.solarCurvePower('sensor.pv',a,b,rows),0);
+  assert.equal(view.recordedPower('sensor.pv',a,b),undefined);
+  assert.equal(view.solarCurvePower('sensor.pv',a,b,[]),undefined);
+  assert.equal(view.solarCurvePower('sensor.pv',a,b,[{...rows[0],estimated_kw:1}]),undefined);
+  pv.state = 'unavailable';
+  assert.equal(view.solarCurvePower('sensor.pv',a,b,rows),undefined);
+}
+
+// Only gaps outside the original Solcast series may be filled with zero.
+{
+  const base = Date.parse('2026-08-07T10:00:00Z');
+  const at = minutes => new Date(base + minutes * 60000);
+  const slot = (minutes, pv_estimate) => ({period_start:at(minutes).toISOString(), pv_estimate});
+  const visible = (rows, start, end) => card.extractSolarPoints(
+    {attributes:{detailedForecast:rows}}, at(start), at(end),
+  ).map(p => [(p.start - base) / 60000, !!p.synthetic]);
+  const gap = [slot(0,0), slot(120,0)];
+  assert.deepEqual({
+    unavailableEdges: visible([slot(0,'unavailable'), slot(30,0), slot(60,null)], -30, 120),
+    startsInGap: visible(gap, 60, 150),
+    endsInGap: visible(gap, 0, 90),
+  }, {
+    unavailableEdges: [[-30,true], [30,false], [90,true]],
+    startsInGap: [[120,false]],
+    endsInGap: [[0,false]],
+  });
+}
+
+// Partial hours still contribute to accounting, but must break the solar curve.
+{
+  const view = new Mini();
+  view.setConfig({planner_entity:'sensor.planner',solar_entity:'sensor.pv'});
+  view._hass = {states:{'sensor.pv':{state:'0',attributes:{unit_of_measurement:'W'}}}};
+  const at = time => new Date(`2026-08-07T${time}:00Z`);
+  const sample = (time, state) => ({last_changed:at(time).toISOString(),state});
+  view._history = {'sensor.pv':[
+    sample('09:00','0'), sample('10:00','0'), sample('10:15','unavailable'), sample('10:45','0'),
+  ]};
+  const slot = (time, pv_estimate) => ({period_start:at(time).toISOString(),pv_estimate});
+  const state = {attributes:{detailedForecast:[
+    slot('11:00',0), slot('11:30','unavailable'), slot('12:00',0), slot('12:30',0),
+    slot('13:00',2), slot('13:00',2), // duplicate is not coverage of 13:30
+  ]}};
+  const hours = view.miniHourlyPower(state, at('11:00'), at('09:00'), at('14:00'));
+  assert.deepEqual(hours.map(h => h.solar), [0,0,0,0,2]);
+  assert.deepEqual(hours.map(h => h.solarCurve), [0,undefined,undefined,0,undefined]);
+}
+
 const sourcePoints = points.filter((point) => !point.synthetic);
 const gapPoints = points.filter((point) => point.synthetic);
 assert.deepEqual(sourcePoints.map((point) => point.value), [2.0, 4.0]);

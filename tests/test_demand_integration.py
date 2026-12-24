@@ -37,6 +37,33 @@ def demand_plan(*, inconsistent_meters=False):
 
 
 class DemandIntegrationTest(unittest.TestCase):
+    def test_price_signals_cache_only_history_for_the_same_household(self):
+        from homeassistant.helpers import entity_registry as er
+        now = fixtures()[0]
+        entity = 'binary_sensor.cheap'
+        attrs = dict(planner_kind='price_window', price_window_type='cheapest',
+                     start=now.isoformat(), end=(now+timedelta(hours=1)).isoformat())
+        sensor = SimpleNamespace(entity_id=entity, attributes=attrs, state='off')
+        c = SimpleNamespace(hass=SimpleNamespace(states={entity: sensor}),
+                            planner_entry=SimpleNamespace(parent=SimpleNamespace(entry_id='home')))
+        async def load(fn):
+            return fn()
+        entry = SimpleNamespace(platform='smart_energy_planner', entity_id=entity)
+        yesterday = now-timedelta(days=1)
+        rows = [SimpleNamespace(last_updated=yesterday+timedelta(hours=h), state=v)
+                for h, v in [(0, 'off'), (1, 'on'), (2, 'off')]]
+        with (patch.object(er, 'async_entries_for_config_entry', return_value=[entry], create=True) as lookup,
+              patch.object(demand_coordinator, 'get_instance', return_value=SimpleNamespace(async_add_executor_job=load)),
+              patch.object(demand_coordinator.history, 'get_significant_states', return_value={entity: rows}, create=True) as query):
+            first = asyncio.run(demand_coordinator.async_price_signals(c, now))['cheap']
+            attrs['start'] = (now+timedelta(minutes=15)).isoformat()
+            second = asyncio.run(demand_coordinator.async_price_signals(c, now))['cheap']
+            self.assertEqual(lookup.call_args.args[1], 'home')
+            query.assert_called_once()
+        self.assertEqual(sum(first[yesterday.date()]), 4)
+        self.assertEqual(sum(first[now.date()]), 4)
+        self.assertEqual(sum(second[now.date()]), 3)
+
     def setUp(self):
         # A real registry always implements both async_get entry points.
         # Keep this module runnable independently of test_sensor's HA stubs.

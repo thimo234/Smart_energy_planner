@@ -87,6 +87,41 @@ def load_hourly_statistics(hass, entities, now):
                                     set(entities), 'hour', {'energy': 'kWh'}, {'sum'})
 
 
+async def async_price_signals(coordinator, now):
+    """Use only unambiguous price windows in this household; never require them."""
+    parent = getattr(getattr(coordinator, 'planner_entry', None), 'parent', None)
+    if parent is None:
+        return {}
+    from homeassistant.helpers import entity_registry as er
+    from .const import DOMAIN
+    from .demand_response import past_days, planned_days, select_sensors
+
+    hass = coordinator.hass
+    entries = er.async_entries_for_config_entry(er.async_get(hass), parent.entry_id)
+    sensors = select_sensors(hass.states.get(entry.entity_id) for entry in entries
+                             if entry.platform == DOMAIN and entry.entity_id.startswith('binary_sensor.'))
+    if not sensors:
+        return {}
+    ids = {kind: sensor.entity_id for kind, sensor in sensors.items()}
+    cache = getattr(coordinator, '_price_signal_days', None)
+    if not cache or cache[:2] != (ids, now.date()):
+        def load():
+            rows = history.get_significant_states(hass, now-timedelta(days=28), now,
+                list(ids.values()), include_start_time_state=True,
+                significant_changes_only=False, no_attributes=True)
+            return {k: past_days(rows.get(entity, []), now) for k, entity in ids.items()}
+
+        masks = await get_instance(hass).async_add_executor_job(load)
+        # Short Recorder retention: retain completed days in memory, not forecasts.
+        if cache and cache[0] == ids:
+            for k, previous in cache[2].items():
+                masks[k] = {**{d: v for d, v in previous.items() if 0 < (now.date()-d).days <= 28},
+                            **masks[k]}
+        cache = coordinator._price_signal_days = (ids, now.date(), masks)
+    return {k: {**cache[2][k], **planned_days(k, sensor.attributes, now)}
+            for k, sensor in sensors.items()}
+
+
 async def async_demand_result(coordinator, now):
     config, hass = coordinator._config, coordinator.hass
     devices = config.get(CONF_DEMAND_DEVICES, [])
@@ -137,6 +172,12 @@ async def async_demand_result(coordinator, now):
         result.source_status[CONF_WEATHER_ENTITY] = sources['forecast']
         result.source_status['weather_temperature_history'] = sources['history']
     result.demand_accuracy = {}
+    signals = {}
+    if total:
+        try:
+            signals = await async_price_signals(coordinator, now)
+        except Exception as err:  # Isolate optional switch history from the meter forecast.
+            result.demand_accuracy['price_signal_error'] = type(err).__name__
     try:
         forecast, components, warnings = build_demand_forecast(
             {e: histories.get(e, []) for e in entities}, devices, total_entity=total,
@@ -144,7 +185,7 @@ async def async_demand_result(coordinator, now):
             duration=float(config.get(CONF_PRICE_WINDOW_DURATION_HOURS, 5)),
             whole_hour=bool(config.get(CONF_PRICE_WINDOW_WHOLE_HOUR_START, True)),
             hourly_statistics=hourly_statistics, temperature_history=observed,
-            temperature_forecast=predicted, diagnostics=result.demand_accuracy)
+            temperature_forecast=predicted, diagnostics=result.demand_accuracy, switches=signals)
     except ValueError as err:
         result.source_status['demand_history'] = str(err)
         result.source_errors = coordinator._collect_source_errors(result.source_status)

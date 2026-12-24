@@ -394,7 +394,7 @@ class SmartEnergyPlannerCard extends HTMLElement {
     };
 
     const demandPath = this.linePath(demandPoints, x, yDemand);
-    const solarPath = this.linePath(solarPoints, x, yDemand);
+    const solarPath = this.solarPath(solarPoints, x, yDemand, horizonEnd);
     const hoursToShow = (horizonEnd.getTime() - horizonStart.getTime()) / (60 * 60 * 1000);
     const ticks = this.timeTicks(horizonStart, horizonEnd, hoursToShow);
     const priceTicks = this.valueTicks(minPrice, maxPrice, 4);
@@ -739,7 +739,7 @@ class SmartEnergyPlannerCard extends HTMLElement {
       const end = this.parseDate(slot.period_end || slot.end)
         || (start && new Date(+start + (attrs.detailedForecast ? 1800000 : 3600000)));
       const kw = this.parseNumber(slot.pv_estimate);
-      return start && end && end > start && kw !== undefined
+      return start && end && end > start
         ? {start: start.toISOString(), end: end.toISOString(), estimated_kw: kw} : null;
     }).filter(Boolean);
   }
@@ -775,23 +775,48 @@ class SmartEnergyPlannerCard extends HTMLElement {
       return [];
     }
 
-    const points = raw
-      .map((slot) => {
-        const start = this.parseDate(slot.start);
-        const end = this.parseDate(slot.end);
-        const energy = this.parseNumber(slot.estimated_kwh ?? slot.forecast_kwh);
-        const value = this.parseNumber(slot.estimated_kw ?? slot.pv_estimate)
-          ?? (start && end > start && energy !== undefined ? energy * 3600000 / (end - start) : undefined);
-        if (!start || !end || end <= start || value === undefined) {
-          return undefined;
-        }
-        // Solcast's detailed forecast is timestamped at period_start.  Plot
-        // that exact timestamp so this curve lines up with the source graph.
-        return { start, end, time: start, value: Math.max(0, value) };
-      })
-      .filter((point) => point && point.time >= horizonStart && point.time <= horizonEnd)
-      .sort((a, b) => a.time - b.time);
-    return this.fillEnergyPointGaps(points, horizonStart, horizonEnd);
+    // Bound the series before clipping: even an unavailable interval marks
+    // where the forecast starts or ends. Only pad outside those bounds.
+    let seriesStart = Infinity, seriesEnd = -Infinity;
+    const points = [];
+    for (const slot of raw) {
+      const start = this.parseDate(slot.start), end = this.parseDate(slot.end);
+      if (!start || !end || end <= start) continue;
+      seriesStart = Math.min(seriesStart, +start);
+      seriesEnd = Math.max(seriesEnd, +end);
+      if (end <= horizonStart || start >= horizonEnd) continue;
+      const energy = this.parseNumber(slot.estimated_kwh ?? slot.forecast_kwh);
+      const value = this.parseNumber(slot.estimated_kw ?? slot.pv_estimate)
+        ?? (energy !== undefined ? energy * 3600000 / (end - start) : undefined);
+      if (value === undefined) continue;
+      // Match Solcast's period_start timestamp unless clipped at the left edge.
+      points.push({start, end, time: start < horizonStart ? horizonStart : start, value: Math.max(0, value)});
+    }
+    if (!points.length) return [];
+    points.sort((a, b) => a.time - b.time);
+    return this.fillEnergyPointGaps(points, horizonStart, horizonEnd)
+      .filter(p => !p.synthetic || p.end <= seriesStart || p.start >= seriesEnd);
+  }
+
+  solarPath(points, x, y, horizonEnd) {
+    const runs = [];
+    let run = [];
+    const finish = () => {
+      if (!run.length) return;
+      const last = run.at(-1);
+      if (last.value === 0 || run.length === 1) {
+        run.push({time:new Date(Math.min(+last.end,+horizonEnd)), value:last.value});
+      }
+      runs.push(this.linePath(run,x,y));
+      run = [];
+    };
+    for (const point of points) {
+      if (run.length && run.at(-1).end < point.start) finish();
+      if (!run.length && point.synthetic) run.push({...point,time:point.start});
+      run.push(point);
+    }
+    finish();
+    return runs.join(' ');
   }
 
   fillEnergyPointGaps(points, horizonStart, horizonEnd) {
@@ -1936,6 +1961,10 @@ class SmartEnergyPlannerMiniCard extends SmartEnergyPlannerCard {
   }
 
   recordedPower(entity, start, end) {
+    return this.recordedPowerStats(entity, start, end).value;
+  }
+
+  recordedPowerStats(entity, start, end) {
     const rows = this._history[entity] || [];
     this._powerCache ||= new Map();
     let cache = this._powerCache.get(entity);
@@ -1974,20 +2003,55 @@ class SmartEnergyPlannerMiniCard extends SmartEnergyPlannerCard {
         total += row.value * (b - a); covered += b - a;
       }
     }
-    return covered ? total / covered : undefined;
+    // Recorder intervals never overlap. Keep partial averages for accounting.
+    return {value: covered ? total / covered : undefined, complete: covered === end - start};
+  }
+
+  solarCurvePower(entity, start, end, forecast, measured = this.recordedPowerStats(entity, start, end)) {
+    if (measured.value !== undefined) return measured.complete ? measured.value : undefined;
+    // Recorder has no closing sample while the PV total is stationary. Only
+    // extend that tail, never bridge a sensor outage or alter energy accounting.
+    const live = this._hass.states[entity], last = this._history[entity]?.at(-1);
+    if (this._historyError || !last || !['Wh','kWh'].includes(live?.attributes?.unit_of_measurement)
+        || this.parseNumber(live.state) === undefined || this.parseNumber(last.state) !== this.parseNumber(live.state)
+        || !(+new Date(last.last_changed || last.last_updated) <= +start)) return undefined;
+    if (+new Date(live.last_changed) <= +start && +new Date(live.last_reported) >= +end) return 0;
+    let cursor = +start;
+    for (const row of forecast || []) {
+      const a = +new Date(row.start), b = +new Date(row.end);
+      if (!(a < +end && b > +start)) continue;
+      if (a > cursor || this.parseNumber(row.estimated_kw ?? row.pv_estimate
+          ?? row.estimated_kwh ?? row.forecast_kwh) !== 0) return undefined;
+      cursor = Math.max(cursor, b);
+    }
+    return cursor >= +end ? 0 : undefined;
   }
 
   forecastPower(raw, start, end, solar = false) {
+    return this.forecastPowerStats(raw, start, end, solar).value;
+  }
+
+  forecastPowerStats(raw, start, end, solar) {
     let total = 0, covered = 0;
+    const spans = [];
     (raw || []).forEach(row => {
       const a = +new Date(row.start), b = +new Date(row.end);
       const overlap = Math.max(0, Math.min(+end, b) - Math.max(+start, a));
-      const kw = this.parseNumber(solar ? row.estimated_kw : undefined);
+      const kw = this.parseNumber(solar ? row.estimated_kw ?? row.pv_estimate : undefined);
       const kwh = this.parseNumber(row.estimated_kwh ?? row.forecast_kwh);
       const value = kw ?? (b > a && kwh !== undefined ? kwh * 3600000 / (b - a) : undefined);
-      if (overlap && value !== undefined) { total += value * overlap; covered += overlap; }
+      if (overlap && value !== undefined) {
+        total += value * overlap; covered += overlap;
+        spans.push({a,b});
+      }
     });
-    return covered ? total / covered : undefined;
+    // Overlapping forecast rows must not count twice toward curve coverage.
+    let cursor = +start;
+    for (const {a,b} of spans.sort((x,y) => x.a - y.a)) {
+      if (a > cursor) break;
+      cursor = Math.max(cursor, b);
+    }
+    return {value: covered ? total / covered : undefined, complete: cursor >= +end};
   }
 
   smoothMiniPath(points, x, y) {
@@ -2049,9 +2113,12 @@ class SmartEnergyPlannerMiniCard extends SmartEnergyPlannerCard {
       if (+now > a && +now < b) boundaries.splice(1,0,+now);
       for (let i=0;i<boundaries.length-1;i++) {
         const a = new Date(boundaries[i]), b = new Date(boundaries[i+1]), future = a>=now;
+        const pv = future ? this.forecastPowerStats(solarForecast,a,b,true) : this.recordedPowerStats(solar,a,b);
+        const solarCurve = future ? (pv.complete ? pv.value : undefined)
+          : this.solarCurvePower(solar,a,b,solarForecast,pv);
         points.push({start:a,end:b,future,
           demand:future ? this.forecastPower(demand,a,b) : this.recordedPower(consumption,a,b),
-          solar:future ? this.forecastPower(solarForecast,a,b,true) : this.recordedPower(solar,a,b)});
+          solar:pv.value, solarCurve});
       }
     }
     return points;
@@ -2128,7 +2195,7 @@ class SmartEnergyPlannerMiniCard extends SmartEnergyPlannerCard {
       if (last && last.mode === slot.mode && last.preview === slot.preview && +last.end === +slot.start) last.end = slot.end;
       else backgrounds.push({start:slot.start,end:slot.end,mode:slot.mode,preview:slot.preview});
     });
-    const curvePaths = {demand:curve('demand'),solar:curve('solar')};
+    const curvePaths = {demand:curve('demand'),solar:curve('solarCurve')};
     const rolling = this.config.rolling_window === true;
     const middle = new Date((+start + +end) / 2);
     const label = rolling ? 'Energie in een rollend venster van 24 uur' : 'Energie vandaag, 00:00 tot 23:59';

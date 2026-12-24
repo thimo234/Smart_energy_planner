@@ -1,5 +1,21 @@
 # Eisen aan de accuplanner
 
+## Verbruiksprognose en zonnelijn (24 december 2026, 0.2.42)
+
+Eis: volg de goedkope en dure schakelvensters waarop de gebruiker zelf stuurt.
+Toon bij nul opwek een zichtbare zonnelijn op nul, ook op de minikaart.
+
+Implementatie: leer alleen uit het resterende huisverbruik na aftrek van de
+apart gemodelleerde apparaten. Gebruik de geregistreerde schakelmomenten van
+hetzelfde huishouden en de gepubliceerde kwartieren, geen vaste tariefdrempel.
+Verplaats alleen toekomstig verbruik binnen dezelfde lokale dag. Laat het
+basisprofiel staan bij onduidelijke signalen, onvoldoende bewijs of geen winst
+in de chronologische vergelijking. Behoud meetgaten bij bekende uitval; de
+visuele verlenging van een stilstaande PV-teller telt niet mee als meting.
+
+Nog te toetsen na ingebruikname: de voorspelfout op de eigen meetgegevens.
+De vergelijking met historische schakelmomenten is geen besparingsclaim.
+
 ## Accu – ontladen volgens het gekozen venster (20 december 2026, R4)
 
 Vanaf 0.2.41 geldt bij expliciet ingeschakelde APX-sturing ook voor het

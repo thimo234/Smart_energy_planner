@@ -88,15 +88,15 @@ def _days(hours, tz):
             and sum(h.astimezone(tz).date() == d for h in hours) == 24}
 
 
-def _weekday_samples(previous, day):
-    same = [v for d, v in previous if d.weekday() == day.weekday()]
-    return same[-4:] if len(same) >= 2 else [v for _, v in previous[-14:]]
+def _weekday_dates(previous, day):
+    same = [d for d, _ in previous if d.weekday() == day.weekday()]
+    return same[-4:] if len(same) >= 2 else [d for d, _ in previous[-14:]]
 
 
-def _samples(days, day):
+def _sample_dates(days, day):
     """Keep the weekday pattern unless recent profiles improve daily energy."""
     previous = [(d, v) for d, v in sorted(days.items()) if d < day]
-    weekly = _weekday_samples(previous, day)
+    weekly = _weekday_dates(previous, day)
     if len(previous) < 21:
         return weekly
     # Test the same blend we serve, always with at least 14 earlier days.
@@ -105,13 +105,17 @@ def _samples(days, day):
     for i in range(len(previous)-7, len(previous)):
         target, profile = previous[i]
         actual = sum(profile)
-        regular = _weekday_samples(previous[:i], target)
-        blended = regular + [v for _, v in previous[i-7:i]]
-        weekly_error += abs(fmean(sum(v) for v in regular) - actual)
-        blended_error += abs(fmean(sum(v) for v in blended) - actual)
+        regular = _weekday_dates(previous[:i], target)
+        blended = regular + [d for d, _ in previous[i-7:i]]
+        weekly_error += abs(fmean(sum(days[d]) for d in regular) - actual)
+        blended_error += abs(fmean(sum(days[d]) for d in blended) - actual)
     if blended_error < .9 * weekly_error:
-        return weekly + [v for _, v in previous[-7:]]
+        return weekly + [d for d, _ in previous[-7:]]
     return weekly
+
+
+def _samples(days, day):
+    return [days[d] for d in _sample_dates(days, day)]
 
 
 def component_forecast(hours, rule, *, now, prices, days=3, duration=5, whole_hour=True):
@@ -243,7 +247,7 @@ def component_forecast(hours, rule, *, now, prices, days=3, duration=5, whole_ho
 
 def build_demand_forecast(histories, devices, *, total_entity, now, prices,
                          duration=5, whole_hour=True, hourly_statistics=None,
-                         temperature_history=None, temperature_forecast=None, diagnostics=None):
+                         temperature_history=None, temperature_forecast=None, diagnostics=None, switches=None):
     ids = [r['entity_id'] for r in devices]
     if len(ids) != len(set(ids)) or total_entity in ids:
         raise ValueError('duplicate_energy_source')
@@ -308,6 +312,12 @@ def build_demand_forecast(histories, devices, *, total_entity, now, prices,
                 profile, hours[entity], temperature_history or {},
                 temperature_forecast or {},
                 {**rule, 'intraday_allowed': entity in ('remaining_home', total_entity)}, now=now)
+        if entity == 'remaining_home' and switches:
+            from .demand_response import adjust
+            profile, response = adjust(profile, _days(hours[entity], now.tzinfo), switches,
+                                       temperature_history or {}, now)
+            if diagnostics is not None:
+                diagnostics[entity]['price_response'] = response
         components[entity] = profile
         warnings[entity] = notes
         for t, value in profile.items():
