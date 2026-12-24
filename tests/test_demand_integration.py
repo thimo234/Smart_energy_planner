@@ -296,6 +296,25 @@ class DemandIntegrationTest(unittest.TestCase):
         self.assertIsNone(c._background_battery_proposal)
         self.assertIsNone(c._published_battery_recipe)
 
+    def test_device_only_loads_signals_and_runs_replay_off_loop(self):
+        now, histories, _, _ = fixtures()
+        c = coordinator()
+        c.config_entry = SimpleNamespace(data={'demand_devices': [{'entity_id': 'dish'}]}, options={})
+        async def load(job):
+            return job()
+        executor = AsyncMock(side_effect=load)
+        c.hass = SimpleNamespace(states=SimpleNamespace(get=lambda entity: histories[entity][-1]),
+                                 async_add_executor_job=executor)
+        with patch.object(demand_coordinator, 'get_instance', return_value=SimpleNamespace(async_add_executor_job=load)), \
+             patch.object(demand_coordinator, 'load_hourly_statistics', return_value={}), \
+             patch.object(demand_coordinator.history, 'get_significant_states', return_value=histories, create=True), \
+             patch.object(demand_coordinator, 'async_price_signals', return_value={'cheap': {}}) as signals:
+            result = asyncio.run(async_demand_result(c, now))
+        signals.assert_awaited_once_with(c, now)
+        executor.assert_awaited_once()
+        info = result.demand_accuracy['dish']['price_response']
+        self.assertEqual(info['status'], 'insufficient_signal')
+
     def test_recorder_refreshes_on_completed_hour_boundary(self):
         now,histories,_,devices=fixtures()
         now=now+timedelta(minutes=50)

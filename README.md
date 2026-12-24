@@ -140,15 +140,21 @@ it does not rescale individually scheduled appliances. Recorder energy and
 temperature caches refresh on each completed-hour boundary.
 
 When the same household has one unambiguous cheap and/or peak window sensor,
-`demand_accuracy.remaining_home.price_response` reports the status, shifted kWh
-and hourly MAE before/after a chronological replay (all affected days and
-hours overlapping either signal). It compares a clock-time baseline with the
-same baseline shifted using recorded switches, not archived live forecasts.
+`demand_accuracy` reports `price_response` for each configured appliance meter
+and for `remaining_home` when available. New meters are checked automatically,
+even without a household total. `matched_signals` describes observed behaviour,
+not proof that using it improves predictions. Explicit schedules take precedence.
+
 The model compares the same local hours on up to 28 recent days, weighting
-recency, day type and available temperature. It requires repeated differences
-and a replay gain before moving future residual energy within a day. Missing
-history, ambiguous sensors and DST transition days require no user action.
-Scheduled devices and the predicted daily total are not adjusted by this step.
+recency, day type and available temperature. A chronological replay compares
+hourly errors with and without the correction using earlier days and recorded
+switches, not archived live forecasts. Learned devices can follow the window
+or a repeated short cycle at the start of a cheap block. A correction requires
+lower mean absolute error overall and in each evaluated signal group. Otherwise
+the original profile stays in place. Only future energy within a local day is
+redistributed; the daily total is unchanged. Check `status`, `model`, `replay`
+and `shifted_kwh` when available. Missing history, ambiguous signals and DST
+transition days require no user action.
 
 The demand sensor exposes `demand_weather_sources` and per-component
 `demand_accuracy`: source availability, training/validation counts, baseline and

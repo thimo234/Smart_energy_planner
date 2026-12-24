@@ -1,5 +1,21 @@
 # Eisen aan de accuplanner
 
+## Prijsrespons per apparaat (24 december 2026, 0.2.43)
+
+Eis: toets elk bestaand en nieuw apparaat automatisch op meeschakelen met de
+prijsvensters van de planner, ook zonder totaalmeter. Houd rekening met een
+kort programma dat bij het begin van een goedkoop blok start, zoals een vaatwas.
+
+Implementatie: toets per apparaat naast het restverbruik uit 0.2.42. Maak in
+de diagnose onderscheid tussen gemeten samenhang en voorspelwinst. Gebruik
+bij geleerde apparaten een sterkere venstercorrectie (1,5×) of een herhaald
+startpatroon rond het beoogde tijdstip. Vereis in de chronologische toets een
+lagere gemiddelde absolute uurfout over het geheel en per getoetst signaal.
+Behoud expliciete schema’s, verstreken kwartieren en de voorspelde dagenergie.
+
+Nog te toetsen na ingebruikname: de werkelijk vooraf afgegeven prognoses op
+nieuwe dagen. Historische vergelijkingen tonen geen gegarandeerde besparing.
+
 ## Verbruiksprognose en zonnelijn (24 december 2026, 0.2.42)
 
 Eis: volg de goedkope en dure schakelvensters waarop de gebruiker zelf stuurt.

@@ -312,10 +312,12 @@ def build_demand_forecast(histories, devices, *, total_entity, now, prices,
                 profile, hours[entity], temperature_history or {},
                 temperature_forecast or {},
                 {**rule, 'intraday_allowed': entity in ('remaining_home', total_entity)}, now=now)
-        if entity == 'remaining_home' and switches:
+        if not total_only and (switches or diagnostics is not None):
             from .demand_response import adjust
-            profile, response = adjust(profile, _days(hours[entity], now.tzinfo), switches,
-                                       temperature_history or {}, now)
+            profile, response = adjust(profile, _days(hours[entity], now.tzinfo), switches or {},
+                                       temperature_history or {}, now, device=entity != 'remaining_home',
+                                       scheduled=rule.get('timing', 'learned') != 'learned')
+
             if diagnostics is not None:
                 diagnostics[entity]['price_response'] = response
         components[entity] = profile

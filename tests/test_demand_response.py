@@ -53,6 +53,130 @@ def mixed_response():
 
 
 class Response(unittest.TestCase):
+    def test_short_program_requires_repeated_starts_near_target_and_not_elapsed(self):
+        from custom_components.smart_energy_planner.demand_response import _program
+        now = fixtures()[0]
+        d = now.date()
+        days, masks = {}, {}
+        for i in range(1, 10):
+            at = d-timedelta(days=i)
+            h = 1 if i%2 else 3
+            masks[at] = mask(4*h, 20)
+            days[at] = [0.] * 24
+            days[at][h] = 1.
+        values = [.01]*48 + [0.]*48
+        masks[d] = mask(76, 20)
+        self.assertEqual(_program(values, d, days, masks), values)
+        masks[d] = mask(5, 20)
+        self.assertEqual(_program(values, d, days, masks, 6), values)
+        moved = _program(values, d, days, masks, 5)
+        self.assertGreater(moved[5], values[5])
+        self.assertEqual(values[:5], moved[:5])
+        self.assertAlmostEqual(sum(values), sum(moved))
+
+    def test_program_at_2330_requires_a_known_off_quarter_before_midnight(self):
+        today = fixtures()[0]
+        now = today.replace(hour=23, minute=30)
+        midnight = today+timedelta(days=1)
+        days, masks = {}, {}
+        for i in range(1, 15):
+            d = today.date()-timedelta(days=i)
+            h = 1 if i%2 else 2
+            masks[d] = mask(4*h)
+            days[d] = [0.]*24
+            days[d][h] = 1.
+        profile = {midnight+timedelta(minutes=15*q): .125 if 4 <= q < 12 else 0.
+                   for q in range(96)}
+        window = dict(start=today.replace(hour=23).isoformat(),
+                      end=midnight.replace(hour=3).isoformat())
+        masks.update(planned_days('cheap', window, now))
+        for boundary in ('on', 'unknown', 'off'):
+            with self.subTest(boundary=boundary):
+                if boundary == 'unknown':
+                    del masks[today.date()]
+                elif boundary == 'off':
+                    masks[today.date()] = [0]*96
+                result, info = adjust(profile, days, {'cheap': masks}, {}, now, device=True)
+                if boundary == 'off':
+                    self.assertEqual(info.get('model'), 'cheap_start')
+                    self.assertGreater(result[midnight], 0.)
+                else:
+                    self.assertNotEqual(info.get('model'), 'cheap_start')
+
+    def test_program_training_requires_a_known_off_quarter_before_midnight(self):
+        from custom_components.smart_energy_planner.demand_response import _program
+        target = fixtures()[0].date()
+        values = [0.]*48 + [.01]*48
+        days, masks = {}, {target: mask(4)}
+        for i, h in enumerate((1, 1, 0), 1):
+            d = target-timedelta(days=i)
+            masks[d] = mask(4*h, 12)
+            days[d] = [0.]*24
+            days[d][h] = 1.
+        # Only a genuine midnight start supplies the third example and second start hour.
+        previous = min(days)-timedelta(days=1)
+        self.assertIs(_program(values, target, days, masks), values)
+        masks[previous] = mask(92)
+        self.assertIs(_program(values, target, days, masks), values)
+        masks[previous] = [0]*96
+        self.assertGreater(_program(values, target, days, masks)[4], values[4])
+
+    def test_program_follows_quarter_start_only_after_paired_gain(self):
+        now, history, prices, _, signals = sample()
+        del signals['expensive']
+        rows = history['dish']
+        counter = 100.
+        for i, row in enumerate(rows):
+            row.state = str(counter)
+            start = 2 if i//24 % 2 else 11
+            signals['cheap'][row.last_updated.date()] = mask(start*4, 20)
+            counter += {0: .7, 1: .3, 2: .4}.get(i%24-start, 0.)
+        signals['cheap'][now.date()] = mask(37, 20)
+        metrics = {}
+        def predict(switches, timing='learned'):
+            return build_demand_forecast({'new': rows}, [{'entity_id': 'new', 'timing': timing}],
+                total_entity=None, now=now, prices=prices, diagnostics=metrics, switches=switches)[0]
+        a, b = predict({}), predict(signals)
+        self.assertGreater(b[37]['estimated_kwh'], .07)
+        self.assertEqual(b[36], a[36])
+        self.assertAlmostEqual(sum(x['estimated_kwh'] for x in a),
+                               sum(x['estimated_kwh'] for x in b), places=4)
+        info = metrics['new']['price_response']
+        self.assertEqual(info['model'], 'cheap_start')
+        self.assertGreaterEqual(info['replay']['all']['hours'], 48)
+        self.assertEqual(predict({}, 'cheap'), predict(signals, 'cheap'))
+        info = metrics['new']['price_response']
+        self.assertIn('cheap', info['matched_signals'])
+        self.assertEqual(info['status'], 'scheduled')
+        del signals['cheap'][now.date()]
+        self.assertEqual(a, predict(signals))
+        self.assertIn('cheap', metrics['new']['price_response']['matched_signals'])
+
+    def test_new_learned_meter_without_house_gets_its_own_validated_shift(self):
+        now, history, prices, _, signals = sample()
+        # Unrecognised name; invert the known fixed appliance contributions.
+        rows = history['house']
+        for i, row in enumerate(rows):
+            row.state = str(float(row.state) - sum(float(history[k][i].state)
+                                                   for k in ('dish', 'pump', 'cook')) + 400)
+        metrics = {}
+        def predict(switches):
+            return build_demand_forecast({'new': rows}, [{'entity_id': 'new'}],
+                total_entity=None, now=now+timedelta(hours=1), prices=prices,
+                diagnostics=metrics, switches=switches)[0]
+        a, b = predict({}), predict(signals)
+        self.assertGreater(b[37]['estimated_kwh'], a[37]['estimated_kwh'])
+        self.assertLess(b[60]['estimated_kwh'], a[60]['estimated_kwh'])
+        self.assertEqual(a[:4], b[:4])
+        self.assertEqual(a[96:], b[96:])
+        self.assertAlmostEqual(sum(x['estimated_kwh'] for x in a),
+                               sum(x['estimated_kwh'] for x in b), places=4)
+        info = metrics['new']['price_response']
+        self.assertEqual(info['status'], 'active')
+        for band in ('cheap', 'expensive', 'all'):
+            row = info['replay'][band]
+            self.assertLess(row['after_mae_kwh'], row['before_mae_kwh'])
+
     def test_one_validated_peak_hour_cannot_license_a_worse_cheap_shift(self):
         now, profile, days, switches = mixed_response()
         switches['expensive'][now.date()-timedelta(days=2)] = [0]*96

@@ -1,4 +1,4 @@
-"""Conservative time shifting of residual demand using household switch history."""
+"""Conservative time shifting of demand using household switch history."""
 from bisect import bisect_right
 from collections import defaultdict
 from collections.abc import Mapping
@@ -106,7 +106,7 @@ def _fit(kind, day, days, exposure, temperatures):
     return sign * max(0., sign * total/weight) * .65
 
 
-def _corrections(day, days, switches, exposure, temperatures, first=0):
+def _corrections(day, days, switches, exposure, temperatures, first=0, weight=1.):
     """Return only fitted signals with a window in the remaining quarters."""
     from .demand_forecast import _sample_dates
     samples = _sample_dates(days, day)
@@ -116,7 +116,7 @@ def _corrections(day, days, switches, exposure, temperatures, first=0):
     for kind, masks in switches.items():
         if day not in masks or not any(masks[day][first:]):
             continue
-        effect = _fit(kind, day, days, exposure, temperatures)
+        effect = weight * _fit(kind, day, days, exposure, temperatures)
         if not effect:
             continue
         # Subtract the signal already present in the baseline's clock-hour samples.
@@ -145,7 +145,59 @@ def _shift(values, corrections, first=0):
     return [v + x*min(up, down)/(up if x > 0 else down) for v, x in zip(values, delta)]
 
 
-def _replay(days, switches, exposure, temperatures):
+def _program(values, day, days, masks, first=0):
+    """Shift half the flexible energy only for repeated short, start-aligned loads."""
+    def start(d):
+        mask = masks.get(d)
+        if not mask or not any(mask):
+            return None
+        q = mask.index(1)
+        if q == 0:
+            # Midnight is a start only after a known off quarter.
+            previous = masks.get(d-timedelta(days=1))
+            if previous is None or len(previous) != 96 or previous[-1] != 0:
+                return None
+        # Avoid ambiguous split windows and programs crossing midnight.
+        if q <= 84 and not any(mask[q+sum(mask):]):
+            return q
+        return None
+
+    target = start(day)
+    if target is None or target < first:
+        return values
+    shapes, starts = [], set()
+    nearby = matches = 0
+    for d, hours in days.items():
+        if d >= day:
+            continue
+        q = start(d)
+        if q is None:
+            continue
+        # Do not extrapolate a night routine to an unfamiliar evening window.
+        close = abs(target-q) <= 8
+        nearby += close
+        floor = min(hours)
+        excess = [v-floor for v in hours]
+        block = excess[q//4:q//4+3]
+        amount = sum(block)
+        if amount > .1 and amount >= .6*sum(excess):
+            shapes.append([v/amount for v in block])
+            starts.add(q//4)
+            matches += close
+    if len(shapes) < 3 or len(starts) < 2 or matches < 2 or 2*matches <= nearby:
+        return values
+    floor = min(values[first:])
+    shifted = values[:first] + [(v+floor)/2 for v in values[first:]]
+    amount = sum(values[first:])-sum(shifted[first:])
+    if amount < 1e-8:
+        return values
+    for i, parts in enumerate(zip(*shapes)):
+        for q in range(target+4*i, target+4*i+4):
+            shifted[q] += amount*fmean(parts)/4
+    return shifted
+
+
+def _replay(days, switches, exposure, temperatures, weight, *, program=False):
     """Paired clock-only baseline vs shift with observed switches, not saved forecasts."""
     from .demand_forecast import _samples
     errors = defaultdict(list)
@@ -157,8 +209,13 @@ def _replay(days, switches, exposure, temperatures):
         if not samples:
             continue
         base = [fmean(hour)/4 for hour in zip(*samples) for _ in range(4)]
-        corrections = _corrections(day, days, switches, exposure, temperatures)
-        moved = _shift(base, corrections)
+        corrections = _corrections(day, days, switches, exposure, temperatures, weight=weight)
+        if program:
+            if 'cheap' not in corrections:
+                continue
+            moved = _program(base, day, days, switches['cheap'])
+        else:
+            moved = _shift(base, corrections)
         if moved is base:
             continue
         # Redistribution can hurt a recorded window even when its own signal didn't fit.
@@ -178,13 +235,13 @@ def _replay(days, switches, exposure, temperatures):
     return replay, validated
 
 
-def _validated_replay(corrections, days, switches, exposure, temperatures, cache):
+def _validated_replay(corrections, days, switches, exposure, temperatures, cache, weight):
     """Removing a signal changes redistribution: replay the remaining model anew."""
     while corrections:
         kinds = tuple(corrections)
         if kinds not in cache:
             model = {kind: switches[kind] for kind in kinds}
-            cache[kinds] = _replay(days, model, exposure, temperatures)
+            cache[kinds] = _replay(days, model, exposure, temperatures, weight)
         replay, validated = cache[kinds]
         eligible = {k: v for k, v in corrections.items() if validated[k] >= 2}
         if len(eligible) == len(corrections):
@@ -193,7 +250,13 @@ def _validated_replay(corrections, days, switches, exposure, temperatures, cache
     return {}, {}
 
 
-def adjust(profile, days, switches, observed, now):
+def _gain(replay):
+    return (replay.get('all', {}).get('hours', 0) >= 48 and
+            all(v['after_mae_kwh'] < v['before_mae_kwh'] for v in replay.values()))
+
+
+def adjust(profile, days, switches, observed, now, *, device=False, scheduled=False):
+    weight = 1.5 if device else 1.
     days = {d: v for d, v in days.items() if d < now.date()}
     temps = defaultdict(list)
     for at, value in observed.items():
@@ -203,6 +266,10 @@ def adjust(profile, days, switches, observed, now):
     exposure = {kind: {d: _hours(mask) for d, mask in masks.items()} for kind, masks in switches.items()}
     cache = {}
     info = {'replay': {}, 'shifted_kwh': 0., 'status': 'insufficient_signal'}
+    info['matched_signals'] = [k for k in switches if _fit(k, now.date(), days, exposure, temperatures)]
+    if scheduled:
+        info['status'] = 'scheduled'
+        return profile, info
     result = dict(profile)
     by_day = defaultdict(list)
     for t in sorted(profile):
@@ -211,20 +278,31 @@ def adjust(profile, days, switches, observed, now):
         if len(grid) != 96:
             continue
         first = sum(t < now.astimezone(timezone.utc) for t in grid)
-        corrections = _corrections(day, days, switches, exposure, temperatures, first)
-        corrections, replay = _validated_replay(corrections, days, switches, exposure, temperatures, cache)
+        corrections = _corrections(day, days, switches, exposure, temperatures, first, weight)
+        values = [profile[t] for t in grid]
+        if device and 'cheap' in corrections:
+            moved = _program(values, day, days, switches['cheap'], first)
+            if moved is not values:
+                if 'program' not in cache:
+                    cache['program'] = _replay(days, {'cheap': switches['cheap']}, exposure,
+                                               temperatures, weight, program=True)
+                trial, validated = cache['program']
+                if validated['cheap'] >= 2 and _gain(trial):
+                    result.update(zip(grid, moved))
+                    info.update(status='active', model='cheap_start', replay=trial)
+                    continue
+        corrections, replay = _validated_replay(corrections, days, switches, exposure, temperatures, cache, weight)
         if replay.get('all', {}).get('hours', 0) < 48:
             if not info['replay']:
                 info['replay'] = replay
             continue
-        if any(v['after_mae_kwh'] >= v['before_mae_kwh'] for v in replay.values()):
+        if not _gain(replay):
             if info['status'] == 'insufficient_signal':
                 info.update(status='no_replay_gain', replay=replay)
             continue
-        values = [profile[t] for t in grid]
         moved = _shift(values, corrections, first)
         if moved is not values and info['status'] != 'active':
-            info.update(status='active', replay=replay)
+            info.update(status='active', model='window', replay=replay)
         result.update(zip(grid, moved))
     info['shifted_kwh'] = round(sum(max(0, result[t]-v) for t, v in profile.items()), 6)
     return result, info

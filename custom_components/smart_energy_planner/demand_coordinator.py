@@ -1,6 +1,7 @@
 """Recorder-backed standalone consumption prediction, independent of batteries."""
 import asyncio
 from datetime import timedelta, timezone
+from functools import partial
 
 from homeassistant.components.recorder import get_instance, history
 
@@ -173,19 +174,21 @@ async def async_demand_result(coordinator, now):
         result.source_status['weather_temperature_history'] = sources['history']
     result.demand_accuracy = {}
     signals = {}
-    if total:
-        try:
-            signals = await async_price_signals(coordinator, now)
-        except Exception as err:  # Isolate optional switch history from the meter forecast.
-            result.demand_accuracy['price_signal_error'] = type(err).__name__
     try:
-        forecast, components, warnings = build_demand_forecast(
+        signals = await async_price_signals(coordinator, now)
+    except Exception as err:  # Isolate optional switch history from the meter forecast.
+        result.demand_accuracy['price_signal_error'] = type(err).__name__
+    try:
+        calculate = partial(build_demand_forecast,
             {e: histories.get(e, []) for e in entities}, devices, total_entity=total,
             now=now, prices=prices,
             duration=float(config.get(CONF_PRICE_WINDOW_DURATION_HOURS, 5)),
             whole_hour=bool(config.get(CONF_PRICE_WINDOW_WHOLE_HOUR_START, True)),
             hourly_statistics=hourly_statistics, temperature_history=observed,
             temperature_forecast=predicted, diagnostics=result.demand_accuracy, switches=signals)
+        # Per-meter chronological replays must not block Home Assistant's event loop.
+        forecast, components, warnings = (await hass.async_add_executor_job(calculate)
+                                          if signals else calculate())
     except ValueError as err:
         result.source_status['demand_history'] = str(err)
         result.source_errors = coordinator._collect_source_errors(result.source_status)
