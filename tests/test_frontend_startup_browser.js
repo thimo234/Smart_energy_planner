@@ -142,6 +142,50 @@ async function main() {
     assert.equal(history.period,'13:00 - 14:00');
     assert.equal(Number(history.price.replace(',','.')),.3);
 
+    const energy = await page.evaluate(async () => {
+      const at = q => new Date(+new Date('2026-11-28T00:00:00+01:00') + q*900000).toISOString();
+      const quarters = [32,48].flatMap(first => [.1,.3,.2,.2].map((estimated_kwh,i) =>
+        ({start:at(first+i),end:at(first+i+1),estimated_kwh})));
+      const attributes = {price_resolution:'quarter_hourly',
+        upcoming_energy_price_windows:Array.from({length:96},(_,i)=>({start:at(i),end:at(i+1),price:.17})),
+        source_entities:{total_energy_sensor:'sensor.use',solar_energy_sensor:'sensor.pv'},
+        estimated_hourly_home_demand:quarters,
+        estimated_hourly_solar_forecast:quarters.map(q=>({...q,estimated_kwh:0}))};
+      const rows = (entity_id,values) => values.map(([q,state])=>({entity_id,last_changed:at(q),state:String(state)}));
+      const meter = {attributes:{unit_of_measurement:'kWh',state_class:'total'}};
+      const hass = {states:{'sensor.plan':{state:'accu_uit',attributes},'sensor.use':meter,'sensor.pv':meter},
+        callApi:async()=>[rows('sensor.use',[[0,10],[34,10.5],[35,10.75],[48,11],[49,11.25]]),
+          rows('sensor.pv',[[0,25]]),rows('sensor.plan',[[0,'accu_uit'],[32,'ontladen'],[35,'accu_uit']])]};
+      const [large,mini] = ['smart-energy-planner-card','smart-energy-planner-mini-card'].map(name=>{
+        const view = document.createElement(name);
+        view.setConfig({planner_entity:'sensor.plan'});
+        document.querySelector('main').append(view);
+        view.hass = hass;
+        return view;
+      });
+      await Promise.resolve(); await Promise.resolve();
+      const summary = () => [large.querySelector('[data-selected-time]').textContent,
+        large.querySelector('[data-selected-demand]').textContent,
+        ...Array.from(large.querySelectorAll('[data-measured]'),x=>x.textContent.trim().replace(/\s+/g,' '))];
+      const current = summary();
+      const bounds = large.querySelector('.chart-scroll').getBoundingClientRect();
+      const x = large.querySelector('.now-line').getBoundingClientRect().left;
+      large.querySelector('.chart-scroll').scrollLeft = 0;
+      large.querySelector(`.price-bar[data-window-start-ms="${Date.parse(at(32))}"]`)
+        .dispatchEvent(new MouseEvent('click',{bubbles:true}));
+      mini.querySelector('[data-slot="8"]').dispatchEvent(new PointerEvent('pointerdown',{bubbles:true}));
+      const past = summary(), tooltip = mini.querySelector('[data-tooltip]').textContent;
+      const block = large.querySelector('.mode-history');
+      const span = [+block.dataset.modeStartMs,+block.dataset.modeEndMs].map(ms=>(ms-Date.parse(at(0)))/900000);
+      large.remove(); mini.remove();
+      return {current,past,tooltip,span,visible:x >= bounds.left && x < bounds.right};
+    });
+    assert.ok(energy.visible);
+    assert.deepEqual(energy.span,[32,35]);
+    assert.match(energy.current.join(' '),/Nu · 12:00–13:00 0[,.]80 Tot nu 0[,.]25 Tot nu 0[,.]00/);
+    assert.match(energy.past.join(' '),/08:00–09:00 0[,.]80 Gemeten 0[,.]75 Gemeten 0[,.]00/);
+    assert.match(energy.tooltip,/08:00–09:00 · verwacht \/ gemeten.*Verbruik: 0[,.]80 \/ 0[,.]75 kWh.*Zon: 0[,.]00 \/ 0[,.]00 kWh/);
+
     await page.clock.pauseAt(new Date('2026-11-29T00:07:00+01:00'));
     await page.evaluate(() => {
       const card = document.querySelector('smart-energy-planner-mini-card');

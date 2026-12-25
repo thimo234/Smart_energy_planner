@@ -586,7 +586,7 @@ const actualState={state:'accu_uit',attributes:actualSnapshot};
 const at=new Date('2026-10-19T13:00:00+02:00'), until=new Date('2026-10-19T14:00:00+02:00');
 const bigDemand=card.extractDemandPoints(actualState,undefined,at,until);
 const bigSolar=card.extractSolarPoints(actualState,at,until);
-assert.equal(card.selectionValues(at,[],bigDemand,bigSolar).demand,2.604);
+assert.equal(card.hourEnergy(actualState,at,until).demand,2.604);
 assert.equal(card.periodValues(at,until,[],bigDemand,bigSolar).demand,mini.forecastPower(actualSnapshot.estimated_hourly_home_demand,at,until));
 assert.equal(card.periodValues(at,until,[],bigDemand,bigSolar).solar,mini.forecastPower(actualSnapshot.estimated_hourly_solar_forecast,at,until,true));
 const quarterSolar=card.extractSolarPoints({attributes:{estimated_hourly_solar_forecast:[{start:at.toISOString(),end:new Date(+at+900000).toISOString(),estimated_kwh:.5}]}},at,new Date(+at+900000));
@@ -605,5 +605,51 @@ assert.equal(energy.demand.toFixed(2),'5.83');
 assert.equal(energy.solar.toFixed(2),'13.93');
 assert.equal(card.pointEnergy(from,to,[]),undefined);
 assert.equal(card.pointEnergy(from,to,periodDemand.slice(1)),undefined);
-assert.equal(card.selectionValues(from,[],periodDemand,periodSolar).solar,3.42368);
+assert.equal(periodSolar[0].value,3.42368);
 console.log('Selected charging window totals: demand 5.83 kWh and solar 13.93 kWh');
+
+for (const Type of [Card, Mini]) {
+  const view = new Type();
+  view.setConfig({planner_entity:'sensor.plan'});
+  const start = Date.parse('2026-10-19T13:00:00+02:00');
+  const time = minutes => new Date(start + minutes * 60000);
+  const rows = values => values.map(([minute,state]) => ({last_changed:time(minute).toISOString(),state:String(state)}));
+  const quarters = [.10,.30,.20,.20].map((estimated_kwh,i) => ({start:time(i*15), end:time(i*15+15), estimated_kwh}));
+  const plan = {state:'accu_uit',attributes:{source_entities:{total_energy_sensor:'sensor.use',solar_energy_sensor:'sensor.pv'},
+    estimated_hourly_home_demand:quarters, estimated_hourly_solar_forecast:quarters.map(q=>({...q,estimated_kwh:0}))}};
+  view._hass = {states:{'sensor.plan':plan,'sensor.use':{attributes:{unit_of_measurement:'kWh',state_class:'total'}},
+    'sensor.pv':{attributes:{unit_of_measurement:'Wh',state_class:'total_increasing'}}}};
+  view._history = {'sensor.use':rows([[-3,10],[5,10.4],[8,10.25],[45,10.6],[60,10.75],[61,12]]),
+    'sensor.pv':rows([[-5,200],[65,250]]), 'sensor.plan':rows([[-5,'ontladen'],[8,'unavailable'],[10,'ontladen'],[30,'accu_uit'],[40,'laden_van_net']])};
+  const hour = now => view.hourEnergy(plan,time(28),time(now));
+  assert.equal(hour(75).demand.toFixed(2),'0.80');
+  assert.equal(hour(75).actualDemand,.75);
+  assert.equal(hour(75).solar,0);
+  assert.equal(hour(75).actualSolar,0);
+  assert.equal(hour(32).actualDemand,.25);
+  assert.equal(hour(32).running,true);
+  assert.equal(hour(32).demand.toFixed(2),'0.80');
+  assert.equal(hour(-2).actualDemand,undefined);
+  assert.deepEqual(view.recordedBands(time(0),time(50)).map(b=>[+b.start,+b.end,b.historical]),
+    [[start,+time(8),true],[+time(10),+time(30),true],[+time(40),+time(50),true]]);
+  view._history['sensor.use']=rows([[-2,1],[9,'unknown'],[20,2]]);
+  assert.equal(hour(32).actualDemand,undefined);
+  view._history['sensor.pv']=rows([[-2,200],[9,'unavailable'],[9.02,200],[20,500]]);
+  assert.equal(hour(32).actualSolar,.3);
+  view._history['sensor.pv']=rows([[-2,200],[30,'unavailable'],[33,200]]);
+  assert.equal(hour(32).actualSolar,undefined);
+  view._history['sensor.pv']=rows([[5,12]]);
+  assert.equal(hour(32).actualSolar,undefined);
+  view._hass.states['sensor.use'].attributes.unit_of_measurement='W';
+  view._history['sensor.use']=rows([[-1,1000],[15,2000]]);
+  assert.equal(hour(30).actualDemand,.75);
+  plan.attributes.estimated_hourly_home_demand=quarters.slice(1);
+  assert.equal(hour(75).demand,undefined);
+  plan.attributes.estimated_hourly_home_demand=[quarters[1],...quarters.slice(1)];
+  assert.equal(hour(75).demand,undefined);
+  for (const zone of ['+02:00','+01:00']) {
+    const stamp = new Date(`2026-10-25T02:25:00${zone}`);
+    assert.equal(+view.hourEnergy(plan,stamp,stamp).start,+stamp-25*60000);
+  }
+}
+console.log('Full and mini: selected clock-hour kWh, partial actuals, gaps, DST and recorded strategies passed');

@@ -64,11 +64,263 @@ class SmartEnergyPlannerCard extends HTMLElement {
     this._selectedTimestamp = undefined;
     this._selectedRangeStart = undefined;
     this._selectedRangeEnd = undefined;
+    this.config.history_hours = miniHistoryHours(config.history_hours);
+    this._history = {};
+    this._historyUntil = undefined;
+    this._historyError = false;
+    this._historyKey = undefined;
+    this._historyGeneration = (this._historyGeneration || 0) + 1;
+    this._powerCache = new Map();
+    this._miniSelected = undefined;
+    if (this._cardConnected) {
+      this.render();
+      this.refreshHistory();
+    }
+  }
+
+  connectedCallback() {
+    this._cardConnected = true;
+    this._lastHtml = "";
+    clearInterval(this._timer);
+    this._timer = setInterval(() => this.refreshHistory(), MINI_REFRESH);
+    this._visibilityHandler = () => { if (!document.hidden) this.refreshHistory(); };
+    document.addEventListener('visibilitychange', this._visibilityHandler);
+    this.render();
+    this.refreshHistory();
+  }
+
+  disconnectedCallback() {
+    this._cardConnected = false;
+    clearInterval(this._timer);
+    document.removeEventListener('visibilitychange', this._visibilityHandler);
   }
 
   set hass(hass) {
+    const first = !this._hass;
+    const oldWindows = JSON.stringify(this.selectedPriceWindows());
+    const previous = this.readyPlannerState();
+    const previousSources = this.historyEntityIds().join(',');
     this._hass = hass;
+    if (!this._cardConnected) { this.render(); return; }
+    const current = this.readyPlannerState();
+    if (previousSources !== this.historyEntityIds().join(',')) {
+      this._historyKey = undefined;
+      this._historyGeneration = (this._historyGeneration || 0) + 1;
+      this._history = {};
+      this._historyUntil = undefined;
+      this._historyError = false;
+      this._powerCache?.clear();
+      this.render();
+      this.refreshHistory();
+      return;
+    }
+    if (first || previous !== current || oldWindows !== JSON.stringify(this.selectedPriceWindows())) this.render();
+    if (!previous && current) this.refreshHistory();
+  }
+
+  async refreshHistory() {
+    if (!this._cardConnected || document.hidden || !this.readyPlannerState()) return;
     this.render();
+    const generation = this._historyGeneration;
+    if (await this.loadHistory() && this._cardConnected && !document.hidden && generation === this._historyGeneration) this.render();
+  }
+
+  miniRange(now) {
+    if (this.config.rolling_window === true) {
+      const start = new Date(+now - this.config.history_hours * MINI_HOUR);
+      return {start, end:new Date(+start + 24 * MINI_HOUR)};
+    }
+    const start = new Date(now); start.setHours(0, 0, 0, 0);
+    const end = new Date(start); end.setDate(end.getDate() + 1);
+    return {start, end};
+  }
+
+  historyEntities() {
+    const config = this.config || {};
+    const planner = this.plannerEntity;
+    const sources = this._hass?.states?.[planner]?.attributes?.source_entities;
+    const demand = this._hass?.states?.[sources?.demand_forecast_sensor]?.attributes;
+    return {
+      planner,
+      consumption: config.consumption_entity || sources?.total_energy_sensor || demand?.source_entities?.total_energy_sensor,
+      solar: config.solar_entity || sources?.solar_energy_sensor,
+      soc: config.soc_entity || sources?.battery_soc_sensor,
+    };
+  }
+
+  historyEntityIds() {
+    return [...new Set(Object.values(this.historyEntities()).filter(id => typeof id === 'string' && id.includes('.')))];
+  }
+
+  async loadHistory(now = new Date()) {
+    if (!this._hass || !this.config || (this.config.rolling_window === true && !this.config.history_hours)) return false;
+    const generation = this._historyGeneration;
+    if (this._loadingGeneration === generation) return false;
+    const {start} = this.miniRange(now);
+    const ids = this.historyEntityIds();
+    if (!ids.length) return false;
+    const key = `${this.config.rolling_window === true ? 'rolling' : start.toISOString()}:${ids.join(',')}`;
+    if (key === this._historyKey && +now - this._lastHistoryRequest < MINI_REFRESH) return false;
+    this._historyKey = key;
+    this._lastHistoryRequest = +now;
+    this._loadingGeneration = generation;
+    try {
+      // Energy counters need a preceding reading to calculate the first interval.
+      const historyStart = new Date(+start - MINI_HOUR);
+      const result = await this._hass.callApi('GET', `history/period/${encodeURIComponent(historyStart.toISOString())}?filter_entity_id=${encodeURIComponent(ids.join(','))}&end_time=${encodeURIComponent(now.toISOString())}&minimal_response`);
+      if (generation === this._historyGeneration) {
+        this._historyUntil = +now;
+        this._history = Object.fromEntries(result.filter(rows => rows.length).map(rows => [rows[0].entity_id, rows]));
+        this._historyKey = key;
+        this._historyError = false;
+      }
+    } catch (_) { if (generation === this._historyGeneration) this._historyError = true; }
+    finally { if (this._loadingGeneration === generation) this._loadingGeneration = undefined; }
+    return generation === this._historyGeneration;
+  }
+
+  recordedPower(entity, start, end) {
+    return this.recordedPowerStats(entity, start, end).value;
+  }
+
+  recorderSeries(entity) {
+    const rows = this._history[entity] || [];
+    this._powerCache ||= new Map();
+    let cache = this._powerCache.get(entity);
+    const fallbackUnit = this._hass?.states?.[entity]?.attributes?.unit_of_measurement;
+    const stateClass = this._hass?.states?.[entity]?.attributes?.state_class;
+    if (!cache || cache.rows !== rows || cache.unit !== fallbackUnit || cache.stateClass !== stateClass) {
+      // Multiple corrections at exactly the same timestamp have no duration.
+      // Use the final reading at that timestamp before calculating deltas.
+      const samples = [...new Map(rows.map(row => [+new Date(row.last_changed || row.last_updated),row])).entries()]
+        .filter(([time]) => Number.isFinite(time)).sort((a,b) => a[0]-b[0]).map(([,row]) => row);
+      cache = {rows,unit:fallbackUnit,stateClass,intervals:samples.map((row,i) => {
+        const value = this.parseNumber(row.state), unit = row.attributes?.unit_of_measurement || fallbackUnit;
+        const start = +new Date(row.last_changed || row.last_updated);
+        const end = i + 1 < samples.length ? +new Date(samples[i+1].last_changed || samples[i+1].last_updated) : Infinity;
+        let power = value !== undefined && ['W','kW'].includes(unit) ? value * (unit === 'W' ? .001 : 1) : undefined;
+        if (['Wh','kWh'].includes(unit) && Number.isFinite(end) && end > start && value !== undefined) {
+          const next = this.parseNumber(samples[i+1].state);
+          if (next !== undefined) {
+            // A total counter may decrease (e.g. an asynchronously updated
+            // import + solar - export template). Its signed corrections must
+            // cancel the subsequent rise, otherwise we invent consumed energy.
+            const counterClass = row.attributes?.state_class || stateClass;
+            const delta = next >= value || counterClass === 'total' ? next-value : counterClass === 'total_increasing' ? Math.max(0,next) : undefined;
+            if (delta !== undefined) power = delta * (unit === 'Wh' ? .001 : 1) * 3600000 / (end-start);
+          }
+        }
+        return {start,end,value:power,reading:value,unit,counterClass:row.attributes?.state_class || stateClass};
+      })};
+      this._powerCache.set(entity,cache);
+    }
+    return cache.intervals;
+  }
+
+  recordedPowerStats(entity, start, end) {
+    let total = 0, covered = 0;
+    for (const row of this.recorderSeries(entity)) {
+      if (row.start >= +end) break;
+      const a = Math.max(+start,row.start), b = Math.min(+end,row.end,Date.now());
+      if (b > a && row.value !== undefined) {
+        total += row.value * (b - a); covered += b - a;
+      }
+    }
+    // Recorder intervals never overlap. Keep partial averages for accounting.
+    return {value: covered ? total / covered : undefined, complete: covered === end - start};
+  }
+
+  forecastPower(raw, start, end, solar = false) {
+    return this.forecastPowerStats(raw, start, end, solar).value;
+  }
+
+  forecastPowerStats(raw, start, end, solar, preferEnergy = false) {
+    let total = 0, covered = 0;
+    const spans = [];
+    (raw || []).forEach(row => {
+      const a = +new Date(row.start), b = +new Date(row.end);
+      const overlap = Math.max(0, Math.min(+end, b) - Math.max(+start, a));
+      const kw = this.parseNumber(solar ? row.estimated_kw ?? row.pv_estimate : undefined);
+      const kwh = this.parseNumber(row.estimated_kwh ?? row.forecast_kwh);
+      const power = b > a && kwh !== undefined ? kwh * 3600000 / (b - a) : undefined;
+      const value = preferEnergy ? power ?? kw : kw ?? power;
+      if (overlap && value !== undefined) {
+        total += value * overlap; covered += overlap;
+        spans.push({a,b});
+      }
+    });
+    // Overlapping forecast rows must not count twice toward curve coverage.
+    let cursor = +start;
+    for (const {a,b} of spans.sort((x,y) => x.a - y.a)) {
+      if (a > cursor || (preferEnergy && Math.max(a, +start) !== cursor)) break;
+      cursor = Math.max(cursor, b);
+    }
+    return {value: covered ? total / covered : undefined, energy: total / MINI_HOUR,
+      complete: cursor >= +end && (!preferEnergy || covered === end - start)};
+  }
+
+  measuredEnergy(entity, start, end) {
+    if (!entity || this._historyError || !(end > start) || +end > this._historyUntil) return undefined;
+    const series = this.recorderSeries(entity);
+    const first = series.find(row => row.start <= +start && row.end > +start);
+    if (!first || first.reading === undefined) return undefined;
+    if (['W','kW'].includes(first.unit)) {
+      const stats = this.recordedPowerStats(entity, start, end);
+      return stats.complete ? stats.value * (end - start) / MINI_HOUR : undefined;
+    }
+    if (!['Wh','kWh'].includes(first.unit)) return undefined;
+    // Recorder stores changes, not periodic readings. Use the counter at each
+    // boundary; never spread the next PV increment over earlier quiet hours.
+    let previous = first.reading, total = 0, missingSince;
+    for (const row of series) {
+      if (row.start <= +start) continue;
+      if (row.start > +end) break;
+      if (row.unit !== first.unit) return undefined;
+      if (row.reading === undefined) {
+        missingSince ??= row.start;
+        continue;
+      }
+      // A brief outage bracketed by the same counter value changes no energy.
+      if (missingSince !== undefined) {
+        if (row.start - missingSince > 60000 || row.reading !== previous) return undefined;
+        missingSince = undefined;
+      }
+      const delta = row.reading - previous;
+      if (delta < 0 && row.counterClass !== 'total') {
+        if (row.counterClass !== 'total_increasing' || row.reading < 0) return undefined;
+        total += row.reading;
+      } else total += delta;
+      previous = row.reading;
+    }
+    return missingSince === undefined ? total * (first.unit === 'Wh' ? .001 : 1) : undefined;
+  }
+
+  hourEnergy(state, time, now) {
+    // Align on the absolute timeline so the two autumn 02:00 hours stay distinct.
+    const start = new Date(+time - time.getMinutes()*60000 - time.getSeconds()*1000 - time.getMilliseconds());
+    const end = new Date(+start + MINI_HOUR);
+    const running = start <= now && now < end;
+    const until = running ? new Date(Math.min(+now, this._historyUntil ?? +now)) : end;
+    const {consumption,solar} = this.historyEntities();
+    const forecast = kind => {
+      const stats = this.forecastPowerStats(this.forecastRows(state,kind),start,end,kind === 'solar',true);
+      return stats.complete ? stats.energy : undefined;
+    };
+    return {start,end,running,future:start > now,demand:forecast('demand'),solar:forecast('solar'),
+      actualDemand:start <= now ? this.measuredEnergy(consumption,start,until) : undefined,
+      actualSolar:start <= now ? this.measuredEnergy(solar,start,until) : undefined};
+  }
+
+  recordedBands(start, now) {
+    const end = new Date(Math.min(+now,this._historyUntil ?? +now));
+    const schedule = (this._history[this.plannerEntity] || [])
+      .map(row => ({at:new Date(row.last_changed || row.last_updated),mode:row.state}))
+      .filter(row => row.at < end).sort((a,b) => a.at-b.at);
+    schedule.push({at:end});
+    // Keep unavailable/off transitions until after merging, so gaps stay gaps.
+    const active = ['laden_van_net','laden_met_zonne_energie','ontladen','ontladen_naar_net'];
+    return this.modeBands(schedule,start,end).filter(b => active.includes(b.mode))
+      .map(b => ({...b,historical:true}));
   }
 
   getCardSize() {
@@ -105,7 +357,6 @@ class SmartEnergyPlannerCard extends HTMLElement {
     }
 
     const now = new Date();
-    now.setSeconds(0, 0);
     const defaultStart = this.getHorizonStart(plannerState, now);
     const allPriceWindows = this.extractAllPriceWindows(plannerState, priceState);
     const fallbackHorizonEnd = this.getFallbackHorizonEnd(plannerState, demandState, defaultStart);
@@ -113,8 +364,7 @@ class SmartEnergyPlannerCard extends HTMLElement {
     // Extend only the scrollback, not the configured forward horizon.
     const midnight = new Date(now);
     midnight.setHours(0, 0, 0, 0);
-    const firstPrice = allPriceWindows[0]?.start || defaultStart;
-    const horizonStart = new Date(Math.min(+defaultStart, Math.max(+midnight, +firstPrice)));
+    const horizonStart = midnight;
     let priceWindows = this.clipPriceWindows(allPriceWindows, horizonStart, horizonEnd);
     if (!priceWindows.length) {
       priceWindows = this.neutralPriceWindows(plannerState, horizonStart, horizonEnd);
@@ -123,14 +373,14 @@ class SmartEnergyPlannerCard extends HTMLElement {
     const solarPoints = this.extractSolarPoints(plannerState, horizonStart, horizonEnd);
     // The published plan describes current/future modes, not recorded history.
     const modeSchedule = this.extractModeSchedule(plannerState, now, horizonEnd);
-    const modeBands = this.modeBands(modeSchedule, now, horizonEnd);
+    const modeBands = [...this.recordedBands(midnight, now), ...this.modeBands(modeSchedule, now, horizonEnd)];
     const chartWidth = this.chartWidth(priceWindows, horizonStart, horizonEnd);
 
     this.updateHtml(`
       <ha-card>
         <div class="card">
           ${this.config.show_title === false ? "" : this.renderHeader()}
-          ${this.renderSummary(priceWindows, demandPoints, solarPoints, now)}
+          ${this.renderSummary(priceWindows, plannerState, now)}
           ${this.dispatchNotice(plannerState)}
           ${this.renderChart(priceWindows, demandPoints, solarPoints, modeBands, plannerState, horizonStart, horizonEnd, now, chartWidth)}
           ${this.renderModeTimeline(modeBands, plannerState, priceWindows, demandPoints, solarPoints, horizonStart, horizonEnd, now, chartWidth)}
@@ -138,7 +388,7 @@ class SmartEnergyPlannerCard extends HTMLElement {
         </div>
       </ha-card>
       ${this.renderStyles()}
-    `, +defaultStart);
+    `, +now);
   }
 
   dispatchNotice(plannerState) {
@@ -295,27 +545,34 @@ class SmartEnergyPlannerCard extends HTMLElement {
     return Math.max(430, Math.ceil(pad.left + pad.right + (horizonHours * 28)));
   }
 
-  renderSummary(priceWindows, demandPoints, solarPoints, now) {
-    const currentValues = this.selectionValues(now, priceWindows, demandPoints, solarPoints);
+  hourLabel(values) {
+    return `${this.formatTime(values.start)}–${this.formatTime(values.end)}`;
+  }
+
+  renderSummary(priceWindows, plannerState, now) {
+    const currentValues = this.hourEnergy(plannerState, now, now);
+    currentValues.price = priceWindows.find(w => w.start <= now && now < w.end)?.price;
 
     return `
       <div class="summary">
         <div class="metric">
           <span>Tijd</span>
-          <strong data-selected-time>Nu</strong>
+          <strong data-selected-time>Nu · ${this.hourLabel(currentValues)}</strong>
         </div>
         <div class="metric">
           <span>Prijs</span>
           <strong data-selected-price>${this.formatSelectedValue(currentValues.price)}</strong>
         </div>
-        <div class="metric">
-          <span data-demand-label>Verbruik (kW)</span>
-          <strong data-selected-demand>${this.formatSelectedValue(currentValues.demand)}</strong>
-        </div>
-        <div class="metric">
-          <span data-solar-label>Zon (kW)</span>
-          <strong data-selected-solar>${this.formatSelectedValue(currentValues.solar, "0.00")}</strong>
-        </div>
+        ${['demand','solar'].map(key => `
+          <div class="metric">
+            <span>${key === 'demand' ? 'Verbruik' : 'Zon'} (kWh)</span>
+            <span data-forecast-label>Verwacht</span>
+            <strong data-selected-${key}>${this.formatSelectedValue(currentValues[key])}</strong>
+            <div data-measured>
+              <span>Tot nu</span>
+              <strong>${this.formatSelectedValue(key === 'demand' ? currentValues.actualDemand : currentValues.actualSolar)}</strong>
+            </div>
+          </div>`).join('')}
       </div>
     `;
   }
@@ -403,7 +660,7 @@ class SmartEnergyPlannerCard extends HTMLElement {
     const lowThreshold = this.quantileThreshold(sortedKnownPrices, 1 / 3, minPrice);
     const highThreshold = this.quantileThreshold(sortedKnownPrices, 2 / 3, maxPrice);
     const nowInRange = now >= horizonStart && now <= horizonEnd;
-    const nowValues = this.selectionValues(now, priceWindows, demandPoints, solarPoints);
+    const nowValues = this.hourEnergy(plannerState, now, now);
     const nowX = nowInRange ? x(now) : x(priceWindows[0]?.start || horizonStart);
 
     return `
@@ -417,9 +674,9 @@ class SmartEnergyPlannerCard extends HTMLElement {
             aria-label="Energy price planning chart"
             data-now-time="Nu"
             data-now-x="${nowX.toFixed(2)}"
-            data-now-price="${this.formatSelectedValue(nowValues.price)}"
+            data-now-price="${this.formatSelectedValue(priceWindows.find(w => w.start <= now && now < w.end)?.price)}"
             data-now-demand="${this.formatSelectedValue(nowValues.demand)}"
-            data-now-solar="${this.formatSelectedValue(nowValues.solar, "0.00")}"
+            data-now-solar="${this.formatSelectedValue(nowValues.solar)}"
             data-now-mode="${this.escape(this.modeLabel(this.currentMode(plannerState, modeBands, now)))}"
           >
             <rect x="0" y="0" width="${width}" height="${height}" class="chart-bg"></rect>
@@ -444,10 +701,7 @@ class SmartEnergyPlannerCard extends HTMLElement {
               const barHeight = Math.max(2, (pad.top + plotHeight) - yValue);
               const isCurrentWindow = window.start <= now && window.end > now;
               const selectTime = isCurrentWindow ? now : new Date((window.start.getTime() + window.end.getTime()) / 2);
-              const values = {
-                ...this.selectionValues(selectTime, priceWindows, demandPoints, solarPoints),
-                price: window.price,
-              };
+              const values = this.hourEnergy(plannerState, selectTime, now);
               const selectedMode = this.modeAtTime(modeBands, selectTime);
               const priceCategory = this.priceClass(window.price, lowThreshold, highThreshold, window.priceKnown);
               const tone = selectedWindows.length && window.priceKnown !== false ? this.priceWindowTone(window, selectedWindows) : undefined;
@@ -461,15 +715,19 @@ class SmartEnergyPlannerCard extends HTMLElement {
                   rx="7"
                   class="price-bar ${priceCategory}${isCurrentWindow ? " selected" : ""}${tone ? ` price-window-${tone}` : ''}"
                   ${fill ? `style="fill:${fill}"` : ''}
-                  data-selection-time="${this.escape(this.formatTime(selectTime))}"
-                  data-selection-ms="${selectTime.getTime()}"
+                  data-selection-time="${this.escape(this.hourLabel(values))}"
+                  data-selection-ms="${window.start.getTime()}"
+                  data-mode-time="${selectTime.getTime()}"
                   data-selection-x="${((xStart + xEnd) / 2).toFixed(2)}"
                   data-window-start-ms="${window.start.getTime()}"
                   data-window-end-ms="${window.end.getTime()}"
-                  data-selected-price="${this.formatSelectedValue(values.price)}"
+                  data-selected-price="${this.formatSelectedValue(window.price)}"
                   data-selected-demand="${this.formatSelectedValue(values.demand)}"
-                  data-selected-solar="${this.formatSelectedValue(values.solar, "0.00")}"
-                  data-selected-mode="${selectedMode ? this.escape(this.modeLabel(selectedMode) + (this.isPreviewTime(plannerState, selectTime, modeBands) ? ' (vooruitblik)' : window.priceKnown === false ? ' (schatting)' : '')) : '-'}"
+                  data-selected-solar="${this.formatSelectedValue(values.solar)}"
+                  data-actual-label="${values.future ? '' : values.running ? 'Tot nu' : 'Gemeten'}"
+                  data-actual-demand="${this.formatSelectedValue(values.actualDemand)}"
+                  data-actual-solar="${this.formatSelectedValue(values.actualSolar)}"
+                  data-selected-mode="${selectedMode ? this.escape(this.modeLabel(selectedMode) + (selectTime < now ? ' (historie)' : this.isPreviewTime(plannerState, selectTime, modeBands) ? ' (vooruitblik)' : window.priceKnown === false ? ' (schatting)' : '')) : '-'}"
                   ${isCurrentWindow ? "data-now-selection" : ""}
                 ></rect>
               `;
@@ -490,7 +748,7 @@ class SmartEnergyPlannerCard extends HTMLElement {
     const horizonMs = horizonEnd.getTime() - horizonStart.getTime();
     const currentMode = this.currentMode(plannerState, modeBands, now);
     const nowInRange = now >= horizonStart && now <= horizonEnd;
-    const visibleModeStart = this.currentSlotStart(plannerState, now);
+    const visibleModeStart = horizonStart;
     const pad = this.chartPadding();
     const plotWidth = Math.max(1, chartWidth - pad.left - pad.right);
     const modeLeft = (date) => {
@@ -515,19 +773,24 @@ class SmartEnergyPlannerCard extends HTMLElement {
               const end = band.end;
               const left = modeLeft(start);
               const width = modeWidth(start, end);
-              const values = this.periodValues(start, end, priceWindows, demandPoints, solarPoints);
+              const {consumption,solar} = this.historyEntities();
+              const values = band.historical ? {
+                price:this.weightedAveragePrice(start,end,priceWindows),
+                demand:this.measuredEnergy(consumption,start,end),solar:this.measuredEnergy(solar,start,end),
+              } : this.periodValues(start, end, priceWindows, demandPoints, solarPoints);
+              const suffix = band.historical ? ' (historie)' : band.preview ? ' (vooruitblik)' : '';
               return `
                 <div
-                  class="mode-box mode-${this.modeClass(band.mode)}${band.preview ? ' mode-preview' : ''}"
+                  class="mode-box mode-${this.modeClass(band.mode)}${band.historical ? ' mode-history' : band.preview ? ' mode-preview' : ''}"
                   style="left:${Math.max(0, left).toFixed(2)}px;width:${Math.max(1, width).toFixed(2)}px;"
-                  title="${this.escape(`${this.formatTime(start)} - ${this.formatTime(end)} ${this.modeLabel(band.mode)}${band.preview ? ' (vooruitblik)' : ''}`)}"
+                  title="${this.escape(`${this.formatTime(start)} - ${this.formatTime(end)} ${this.modeLabel(band.mode)}${suffix}`)}"
                   data-selection-time="${this.escape(`${this.formatTime(start)} - ${this.formatTime(end)}`)}"
                   data-selection-ms="${start.getTime()}"
                   data-selected-price="${this.formatSelectedValue(values.price)}"
-                  data-energy-unit="kWh"
+                  data-energy-unit="kWh" data-period-label="${band.historical ? 'Gemeten' : 'Verwacht'}"
                   data-selected-demand="${this.formatSelectedValue(values.demand)}"
                   data-selected-solar="${this.formatSelectedValue(values.solar)}"
-                  data-selected-mode="${this.escape(this.modeLabel(band.mode) + (band.preview ? ' (vooruitblik)' : ''))}"
+                  data-selected-mode="${this.escape(this.modeLabel(band.mode) + suffix)}"
                   data-mode-start-ms="${start.getTime()}"
                   data-mode-end-ms="${end.getTime()}"
                   data-mode="${this.escape(band.mode)}"
@@ -1054,15 +1317,6 @@ class SmartEnergyPlannerCard extends HTMLElement {
     return modeBands.find((band) => band.start <= time && band.end > time)?.mode;
   }
 
-  selectionValues(time, priceWindows, demandPoints, solarPoints) {
-    const priceWindow = priceWindows.find((window) => window.start <= time && window.end > time);
-    return {
-      price: priceWindow?.price,
-      demand: this.nearestPoint(demandPoints, time)?.value,
-      solar: this.nearestPoint(solarPoints, time)?.value,
-    };
-  }
-
   periodValues(start, end, priceWindows, demandPoints, solarPoints) {
     return {
       price: this.weightedAveragePrice(start, end, priceWindows),
@@ -1103,24 +1357,6 @@ class SmartEnergyPlannerCard extends HTMLElement {
       0,
       Math.min(end.getTime(), otherEnd.getTime()) - Math.max(start.getTime(), otherStart.getTime()),
     );
-  }
-
-  nearestPoint(points, time) {
-    const containing = points.find(point => point.start <= time && time < point.end);
-    if (containing) return containing;
-    const maxDistance = 45 * 60 * 1000;
-    let nearest;
-    let nearestDistance = Number.POSITIVE_INFINITY;
-
-    points.forEach((point) => {
-      const distance = Math.abs(point.time.getTime() - time.getTime());
-      if (distance < nearestDistance) {
-        nearest = point;
-        nearestDistance = distance;
-      }
-    });
-
-    return nearestDistance <= maxDistance ? nearest : undefined;
   }
 
   quantileThreshold(sortedValues, fraction, fallback) {
@@ -1328,16 +1564,19 @@ class SmartEnergyPlannerCard extends HTMLElement {
         this._selectedRangeStart = undefined;
         this._selectedRangeEnd = undefined;
       }
-      const unit = dataset.energyUnit || "kW";
-      const demandLabel = this.querySelector("[data-demand-label]");
-      const solarLabel = this.querySelector("[data-solar-label]");
-      if (demandLabel) demandLabel.textContent = `Verbruik (${unit})`;
-      if (solarLabel) solarLabel.textContent = `Zon (${unit})`;
+      this.querySelectorAll('[data-forecast-label]').forEach(label => {
+        label.textContent = dataset.periodLabel || 'Verwacht';
+      });
+      this.querySelectorAll('[data-measured]').forEach((box,i) => {
+        box.hidden = !dataset.actualLabel;
+        box.querySelector('span').textContent = dataset.actualLabel || '';
+        box.querySelector('strong').textContent = i ? dataset.actualSolar : dataset.actualDemand;
+      });
       selectedTime.textContent = dataset.selectionTime || dataset.nowTime || "Nu";
       selectedPrice.textContent = dataset.selectedPrice || dataset.nowPrice || "-";
       selectedDemand.textContent = dataset.selectedDemand || dataset.nowDemand || "-";
-      selectedSolar.textContent = dataset.selectedSolar || dataset.nowSolar || "0.00";
-      const modeBand = selectModeBand(dataset.selectionMs);
+      selectedSolar.textContent = dataset.selectedSolar || dataset.nowSolar || "-";
+      const modeBand = selectModeBand(dataset.modeTime || dataset.selectionMs);
       updateModePill(dataset.selectedMode || dataset.nowMode || modeBand?.title || "-", modeBand);
 
       if (element) {
@@ -1669,6 +1908,10 @@ class SmartEnergyPlannerCard extends HTMLElement {
           position: absolute;
           top: 0;
         }
+        .mode-box.mode-history {
+          background-image: repeating-linear-gradient(135deg, transparent 0 4px, rgba(0,0,0,.32) 4px 7px);
+          border-style: dashed;
+        }
         .mode-box.mode-preview {
           outline: 1px dashed currentColor;
           outline-offset: -2px;
@@ -1822,76 +2065,7 @@ function miniHistoryHours(value) {
 class SmartEnergyPlannerMiniCard extends SmartEnergyPlannerCard {
   static getConfigElement() { return document.createElement('smart-energy-planner-mini-card-editor'); }
   formatTime(date) { return `${String(date.getHours()).padStart(2,'0')}:${String(date.getMinutes()).padStart(2,'0')}`; }
-  setConfig(config) {
-    super.setConfig(config);
-    this.config.history_hours = miniHistoryHours(config.history_hours);
-    this._history = {};
-    this._historyError = false;
-    this._historyKey = undefined;
-    this._historyGeneration = (this._historyGeneration || 0) + 1;
-    this._powerCache = new Map();
-    this._miniSelected = undefined;
-    if (this._miniConnected) {
-      this.render();
-      this.refreshMini();
-    }
-  }
-
-  connectedCallback() {
-    this._miniConnected = true;
-    clearInterval(this._timer);
-    this._timer = setInterval(() => this.refreshMini(), MINI_REFRESH);
-    this._visibilityHandler = () => { if (!document.hidden) this.refreshMini(); };
-    document.addEventListener('visibilitychange', this._visibilityHandler);
-    this.render();
-    this.refreshMini();
-  }
-
-  disconnectedCallback() {
-    this._miniConnected = false;
-    clearInterval(this._timer);
-    document.removeEventListener('visibilitychange', this._visibilityHandler);
-  }
-
-  set hass(hass) {
-    const first = !this._hass;
-    const previous = this.readyPlannerState();
-    const previousSources = this.historyEntityIds().join(',');
-    this._hass = hass;
-    if (!this._miniConnected) return;
-    const current = this.readyPlannerState();
-    if (previousSources !== this.historyEntityIds().join(',')) {
-      this._historyKey = undefined;
-      this._historyGeneration = (this._historyGeneration || 0) + 1;
-      this._history = {};
-      this._historyError = false;
-      this._powerCache?.clear();
-      this.render();
-      this.refreshMini();
-      return;
-    }
-    if (first || previous !== current) this.render();
-    if (!previous && current) this.refreshMini();
-  }
-
-  async refreshMini() {
-    if (!this._miniConnected || document.hidden || !this.readyPlannerState()) return;
-    this.render();
-    const generation = this._historyGeneration;
-    if (await this.loadHistory() && this._miniConnected && !document.hidden && generation === this._historyGeneration) this.render();
-  }
-
   getCardSize() { return 2; }
-
-  miniRange(now) {
-    if (this.config.rolling_window === true) {
-      const start = new Date(+now - this.config.history_hours * MINI_HOUR);
-      return {start, end:new Date(+start + 24 * MINI_HOUR)};
-    }
-    const start = new Date(now); start.setHours(0, 0, 0, 0);
-    const end = new Date(start); end.setDate(end.getDate() + 1);
-    return {start, end};
-  }
 
   *miniIntervals(start, end, minutes) {
     const step = minutes * 60000;
@@ -1901,50 +2075,6 @@ class SmartEnergyPlannerMiniCard extends SmartEnergyPlannerCard {
     for (let t = aligned; t < +end; t += step) {
       yield [Math.max(+start, t), Math.min(+end, t + step)];
     }
-  }
-
-  historyEntities() {
-    const config = this.config || {};
-    const planner = this.plannerEntity;
-    const plannerSources = this._hass?.states?.[planner]?.attributes?.source_entities;
-    const sources = config.planner_device ? plannerSources : undefined;
-    const demand = this._hass?.states?.[sources?.demand_forecast_sensor]?.attributes;
-    return {
-      planner,
-      consumption: config.consumption_entity || sources?.total_energy_sensor || demand?.source_entities?.total_energy_sensor,
-      solar: config.solar_entity || plannerSources?.solar_energy_sensor,
-      soc: config.soc_entity || sources?.battery_soc_sensor,
-    };
-  }
-
-  historyEntityIds() {
-    return [...new Set(Object.values(this.historyEntities()).filter(id => typeof id === 'string' && id.includes('.')))];
-  }
-
-  async loadHistory(now = new Date()) {
-    if (!this._hass || !this.config || (this.config.rolling_window === true && !this.config.history_hours)) return false;
-    const generation = this._historyGeneration;
-    if (this._loadingGeneration === generation) return false;
-    const {start} = this.miniRange(now);
-    const ids = this.historyEntityIds();
-    if (!ids.length) return false;
-    const key = `${this.config.rolling_window === true ? 'rolling' : start.toISOString()}:${ids.join(',')}`;
-    if (key === this._historyKey && +now - this._lastHistoryRequest < MINI_REFRESH) return false;
-    this._historyKey = key;
-    this._lastHistoryRequest = +now;
-    this._loadingGeneration = generation;
-    try {
-      // Energy counters need a preceding reading to calculate the first interval.
-      const historyStart = new Date(+start - MINI_HOUR);
-      const result = await this._hass.callApi('GET', `history/period/${encodeURIComponent(historyStart.toISOString())}?filter_entity_id=${encodeURIComponent(ids.join(','))}&end_time=${encodeURIComponent(now.toISOString())}&minimal_response`);
-      if (generation === this._historyGeneration) {
-        this._history = Object.fromEntries(result.filter(rows => rows.length).map(rows => [rows[0].entity_id, rows]));
-        this._historyKey = key;
-        this._historyError = false;
-      }
-    } catch (_) { if (generation === this._historyGeneration) this._historyError = true; }
-    finally { if (this._loadingGeneration === generation) this._loadingGeneration = undefined; }
-    return generation === this._historyGeneration;
   }
 
   historicalSoc(time) {
@@ -1958,53 +2088,6 @@ class SmartEnergyPlannerMiniCard extends SmartEnergyPlannerCard {
     }
     const value = this.parseNumber(latest?.row.state);
     return value !== undefined && value >= 0 && value <= 100 ? value : undefined;
-  }
-
-  recordedPower(entity, start, end) {
-    return this.recordedPowerStats(entity, start, end).value;
-  }
-
-  recordedPowerStats(entity, start, end) {
-    const rows = this._history[entity] || [];
-    this._powerCache ||= new Map();
-    let cache = this._powerCache.get(entity);
-    const fallbackUnit = this._hass.states[entity]?.attributes?.unit_of_measurement;
-    const stateClass = this._hass.states[entity]?.attributes?.state_class;
-    if (!cache || cache.rows !== rows || cache.unit !== fallbackUnit || cache.stateClass !== stateClass) {
-      // Multiple corrections at exactly the same timestamp have no duration.
-      // Use the final reading at that timestamp before calculating deltas.
-      const samples = [...new Map(rows.map(row => [+new Date(row.last_changed || row.last_updated),row])).entries()]
-        .filter(([time]) => Number.isFinite(time)).sort((a,b) => a[0]-b[0]).map(([,row]) => row);
-      cache = {rows,unit:fallbackUnit,stateClass,intervals:samples.map((row,i) => {
-        const value = this.parseNumber(row.state), unit = row.attributes?.unit_of_measurement || fallbackUnit;
-        const start = +new Date(row.last_changed || row.last_updated);
-        const end = i + 1 < samples.length ? +new Date(samples[i+1].last_changed || samples[i+1].last_updated) : Infinity;
-        let power = value !== undefined && ['W','kW'].includes(unit) ? value * (unit === 'W' ? .001 : 1) : undefined;
-        if (['Wh','kWh'].includes(unit) && Number.isFinite(end) && end > start && value !== undefined) {
-          const next = this.parseNumber(samples[i+1].state);
-          if (next !== undefined) {
-            // A total counter may decrease (e.g. an asynchronously updated
-            // import + solar - export template). Its signed corrections must
-            // cancel the subsequent rise, otherwise we invent consumed energy.
-            const counterClass = row.attributes?.state_class || stateClass;
-            const delta = next >= value || counterClass === 'total' ? next-value : counterClass === 'total_increasing' ? Math.max(0,next) : undefined;
-            if (delta !== undefined) power = delta * (unit === 'Wh' ? .001 : 1) * 3600000 / (end-start);
-          }
-        }
-        return {start,end,value:power};
-      })};
-      this._powerCache.set(entity,cache);
-    }
-    let total = 0, covered = 0;
-    for (const row of cache.intervals) {
-      if (row.start >= +end) break;
-      const a = Math.max(+start,row.start), b = Math.min(+end,row.end,Date.now());
-      if (b > a && row.value !== undefined) {
-        total += row.value * (b - a); covered += b - a;
-      }
-    }
-    // Recorder intervals never overlap. Keep partial averages for accounting.
-    return {value: covered ? total / covered : undefined, complete: covered === end - start};
   }
 
   solarCurvePower(entity, start, end, forecast, measured = this.recordedPowerStats(entity, start, end)) {
@@ -2025,33 +2108,6 @@ class SmartEnergyPlannerMiniCard extends SmartEnergyPlannerCard {
       cursor = Math.max(cursor, b);
     }
     return cursor >= +end ? 0 : undefined;
-  }
-
-  forecastPower(raw, start, end, solar = false) {
-    return this.forecastPowerStats(raw, start, end, solar).value;
-  }
-
-  forecastPowerStats(raw, start, end, solar) {
-    let total = 0, covered = 0;
-    const spans = [];
-    (raw || []).forEach(row => {
-      const a = +new Date(row.start), b = +new Date(row.end);
-      const overlap = Math.max(0, Math.min(+end, b) - Math.max(+start, a));
-      const kw = this.parseNumber(solar ? row.estimated_kw ?? row.pv_estimate : undefined);
-      const kwh = this.parseNumber(row.estimated_kwh ?? row.forecast_kwh);
-      const value = kw ?? (b > a && kwh !== undefined ? kwh * 3600000 / (b - a) : undefined);
-      if (overlap && value !== undefined) {
-        total += value * overlap; covered += overlap;
-        spans.push({a,b});
-      }
-    });
-    // Overlapping forecast rows must not count twice toward curve coverage.
-    let cursor = +start;
-    for (const {a,b} of spans.sort((x,y) => x.a - y.a)) {
-      if (a > cursor) break;
-      cursor = Math.max(cursor, b);
-    }
-    return {value: covered ? total / covered : undefined, complete: cursor >= +end};
   }
 
   smoothMiniPath(points, x, y) {
@@ -2143,19 +2199,12 @@ class SmartEnergyPlannerMiniCard extends SmartEnergyPlannerCard {
     const powerMax = Math.max(1, ...hourlyPower.flatMap(s => [s.demand,s.solar]).filter(Number.isFinite));
     const ye = v => bottom - v / powerMax * (bottom - top);
     const colors = {laden_van_net:'#448aff', laden_met_zonne_energie:'#ffc107', ontladen:'#43a047', ontladen_naar_net:'#ab47bc'};
-    // All three series use hourly averages; the current hour is split at now.
+    // Price columns may be clipped by the rolling viewport; energy always covers the clock hour.
     const columns = [];
     for (const [from, to] of this.miniIntervals(start, end, 60)) {
       const a = new Date(from), b = new Date(to);
       const parts = slots.filter(s => s.start >= a && s.start < b);
-      const energy = hourlyPower.filter(s => s.start>=a && s.start<b);
-      const average = (key,items=parts) => {
-        const valid = items.filter(s => Number.isFinite(s[key]));
-        const duration = valid.reduce((sum,s) => sum + (+s.end - +s.start),0);
-        return duration ? valid.reduce((sum,s) => sum + s[key] * (+s.end - +s.start),0) / duration : undefined;
-      };
-      columns.push({start:a,end:b,price:average('price'),demand:average('demand',energy),solar:average('solar',energy),
-        future:a >= now, mixed:a < now && b > now});
+      columns.push({start:a,end:b,price:this.weightedAveragePrice(a,b,parts.filter(s => Number.isFinite(s.price))),future:a >= now});
     }
     const hourlyPrices = columns.map(c => c.price).filter(Number.isFinite).sort((a,b) => a-b);
     min = Math.min(0,...hourlyPrices); max = Math.max(.01,...hourlyPrices);
@@ -2226,12 +2275,17 @@ class SmartEnergyPlannerMiniCard extends SmartEnergyPlannerCard {
       </svg></ha-card>`;
     const select = index => {
       this._miniSelected = index;
-      const s = columns[index], pos = x(s.start), boxWidth = 172;
+      const s = columns[index], pos = x(s.start), boxWidth = 196;
       const column = s;
       const columnX = x(column.start), columnEndX = x(column.end);
       const bx = pos > (left+right)/2 ? Math.max(left,columnX-boxWidth-5) : Math.min(right-boxWidth,columnEndX+5);
-      const lines = [`${this.formatTime(s.start)}–${this.formatTime(s.end)} · ${s.mixed ? 'gemeten/verwacht' : s.future ? 'verwacht' : 'gemeten'}`,
-        `Prijs: ${this.formatSelectedValue(s.price)} €/kWh`, `Verbruik: ${this.formatSelectedValue(s.demand)} kW`, `Zon: ${this.formatSelectedValue(s.solar)} kW`];
+      const energy = this.hourEnergy(state, s.start, now);
+      const heading = energy.future ? 'verwacht' : `verwacht / ${energy.running ? 'tot nu' : 'gemeten'}`;
+      const pair = (expected,actual) => this.formatSelectedValue(expected)
+        + (energy.future ? '' : ` / ${this.formatSelectedValue(actual)}`) + ' kWh';
+      const lines = [`${this.hourLabel(energy)} · ${heading}`,
+        `Prijs: ${this.formatSelectedValue(s.price)} €/kWh`, `Verbruik: ${pair(energy.demand,energy.actualDemand)}`,
+        `Zon: ${pair(energy.solar,energy.actualSolar)}`];
       if (s.future) {
         // Use the drawn bands: a command can expire between quarter-hour samples.
         const bands = backgrounds.filter(b => b.start < s.end && b.end > s.start);

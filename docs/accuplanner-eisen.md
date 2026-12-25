@@ -1,5 +1,23 @@
 # Eisen aan de accuplanner
 
+## Klokuur op de grote en kleine kaart (25 december 2026, 0.2.45)
+
+Selecteer een uur om voor huisverbruik en zon afzonderlijk de prognose en de
+meting in kWh te zien. Dit vervangt de eerdere puntwaarde in kW bij selectie.
+De vermogenslijnen blijven in kW. De prognose telt alle intervallen van het
+klokuur op; het lopende uur toont daarnaast de meting tot de laatste
+historieopvraag. Toekomstige uren tonen alleen de prognose.
+
+Gebruik voor een energieteller de standen op de uurgrenzen, zonder een latere
+stap over eerdere uren uit te smeren. Integreer een vermogenssensor over de
+verstreken tijd. Ontbrekende dekking wordt geen nul. Een korte onderbreking
+van maximaal een minuut tussen twee gelijke tellerstanden verandert het totaal niet.
+
+De grote kaart opent bij Nu en behoudt handmatig terugscrollen. Gearceerde
+blokken vanaf middernacht zijn geregistreerde laad- en ontlaadstrategieën uit
+Recorder, geen bewijs van fysiek accuvermogen. De toekomstige blokken blijven
+het plan. Er verandert niets aan de aansturing.
+
 ## Leren van trapsgewijze zonneproductie (25 december 2026, 0.2.44)
 
 Eis: laat de zonneprognose ook leren als de bruto productieteller niet ieder
