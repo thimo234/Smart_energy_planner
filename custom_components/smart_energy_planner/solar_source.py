@@ -2,7 +2,8 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime
+from bisect import bisect_left
+from datetime import datetime, timedelta, timezone
 import logging
 from math import isfinite
 
@@ -38,6 +39,92 @@ def reference(state):
     return result
 
 
+def _recorded_delta(bins, events, times, start, capacity_kw, protected):
+    """Compare end-of-bin statistics with raw meter events over [start, end)."""
+    end = start + pv.HOUR
+    first = bisect_left(times, start) - 1
+    stop = bisect_left(times, end)
+    if first < 0:
+        return None
+    # Statistics alone can conceal a reset or short unavailable period.
+    raw = events[first:stop]
+    if any(sample is None for sample in raw):
+        return None
+    if any(b[0] < a[0] or b[1] != a[1] for a, b in zip(raw, raw[1:])):
+        return None
+    # Live readings can include a step up to a minute after the boundary.
+    # Never count that step twice or lose it at a live/history transition.
+    for t, index in ((start, first+1), (end, stop)):
+        if t in protected:
+            limit = bisect_left(times, t+61, index)
+            if any(sample != events[index-1] for sample in events[index:limit]):
+                return None
+    if len(raw) == 1:
+        # Do not infer a zero hour from indefinitely carried-forward values.
+        if (times[first] < start - 2*pv.HOUR or stop == len(events)
+                or times[stop] > end + 2*pv.HOUR or events[stop] is None
+                or events[stop][0] < raw[0][0] or events[stop][1] != raw[0][1]):
+            return None
+    previous = None
+    for t in range(start-300, end, 300):
+        row = bins.get(t)
+        if not row:
+            return None
+        value, total = row.get('state'), row.get('sum')
+        if value is None or total is None or not isfinite(value) or not isfinite(total) or value < 0:
+            return None
+        if previous is not None:
+            change = value - previous['state']
+            added = total - previous['sum']
+            if (change < 0 or added < 0 or abs(change-added) > 1e-5
+                    or row.get('last_reset') != previous.get('last_reset')):
+                return None
+        # Check each five-minute boundary, not just the hour total.
+        if abs(events[bisect_left(times, t+300)-1][0] - value) > 1e-5:
+            return None
+        previous = row
+    delta = raw[-1][0] - raw[0][0]
+    return round(delta, 6) if delta <= capacity_kw*1.35 else None
+
+
+def recorded_hours(rows, states, starts, capacity_kw, protected=frozenset()):
+    """Recover only hours with independent, consistent Recorder evidence."""
+    bins = {}
+    for row in rows:
+        t = row['start']
+        bins[t] = row if t not in bins else None
+    ordered = sorted(states, key=lambda s: s.last_updated)
+    times = [s.last_updated.timestamp() for s in ordered]
+    events = [pv.meter_value(s) for s in ordered]
+    result = {}
+    for start in starts:
+        delta = _recorded_delta(bins, events, times, start, capacity_kw, protected)
+        if delta is not None:
+            result[str(start)] = delta
+    return result
+
+
+async def async_recorded_hours(hass, meter, starts, capacity_kw, now, protected):
+    """Read only this lifetime production meter, off the HA event loop."""
+    from homeassistant.components.recorder import get_instance, history
+    from homeassistant.components.recorder.statistics import statistics_during_period
+
+    def load():
+        begin = datetime.fromtimestamp(min(starts), timezone.utc)
+        end = datetime.fromtimestamp(max(starts)+pv.HOUR, timezone.utc)
+        rows = statistics_during_period(
+            hass, begin-timedelta(minutes=5), end, {meter}, '5minute', {'energy': 'kWh'},
+            {'state', 'sum', 'last_reset'}).get(meter, [])
+        # Recorder may timestamp a carried-forward state at the query start.
+        # Keep that artificial boundary outside the two-hour zero check.
+        states = history.get_significant_states(
+            hass, begin-timedelta(hours=2, minutes=5), min(now.astimezone(timezone.utc), end+timedelta(hours=2)),
+            [meter], include_start_time_state=True, significant_changes_only=False).get(meter, [])
+        return recorded_hours(rows, states, starts, capacity_kw, protected)
+
+    return await get_instance(hass).async_add_executor_job(load)
+
+
 class SolarSource:
     def __init__(self, hass, config):
         self.hass = hass
@@ -61,6 +148,7 @@ class SolarSource:
         self.lock = asyncio.Lock()
         self.closed = False
         self.clock = None
+        self.history_slot = None
 
     def restore(self, saved):
         if saved and saved.get('signature') == self.signature:
@@ -130,6 +218,32 @@ class SolarSource:
                     responses.append((roof, await response.json()))
         return pv.combine(responses)
 
+    async def recover(self, now):
+        """Allow the last five-minute bin to settle. Retry older gaps once a day."""
+        slot = int(now.timestamp()-300) // pv.HOUR
+        if self.daily or slot == self.history_slot:
+            return False
+        full = self.history_slot is None or self.history_slot // 24 != slot // 24
+        self.history_slot = slot
+        cutoff = (slot - (7*24 if full else 4)) * pv.HOUR
+        actual = self.log.setdefault('actual', {})
+        starts = [int(t) for t in self.log.get('hour', {})
+                  if t not in actual and cutoff <= int(t) <= (slot-1)*pv.HOUR]
+        if not starts:
+            return False
+        # Stored hours may be live, including hours saved before this version.
+        protected = {boundary for t in starts for boundary, neighbor in (
+            (t, t-pv.HOUR), (t+pv.HOUR, t+pv.HOUR)) if str(neighbor) in actual}
+        if 'reading' in self.log and self.log['reading'][1] is not None:
+            protected.add(self.log['reading'][0])
+        try:
+            values = await async_recorded_hours(self.hass, self.meter, starts, self.capacity, now, protected)
+        except Exception as exc:
+            _LOGGER.warning('Solar history unavailable (%s)', type(exc).__name__)
+            return False
+        actual.update(values)
+        return bool(values)
+
     async def update(self, now):
         stamp = now.timestamp()
         meter = self.hass.states.get(self.meter)
@@ -138,6 +252,7 @@ class SolarSource:
         if self.daily and 'reading' in self.log and self.log['reading'][0] < pv.bounds(now)[0]:
             self.log.pop('reading')
         pv.measure(self.log, now, pv.read_meter(meter, now, daily=self.daily), self.capacity)
+        recovered = await self.recover(now)
         sampled = now
         if self.fetched is None or stamp - self.fetched >= 3600:
             try:
@@ -163,7 +278,7 @@ class SolarSource:
                 if entity:
                     other.extend(reference(self.hass.states.get(entity)))
             pv.freeze(self.log, self.result, now, other)
-        if not self.closed and (not sampled.minute or now.minute >= 45):
+        if not self.closed and (recovered or not sampled.minute or now.minute >= 45):
             await self.store.async_save({'signature': self.signature, 'reference_ids': self.reference_ids,
                                          'history': self.log})
 

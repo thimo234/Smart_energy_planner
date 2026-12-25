@@ -1,5 +1,21 @@
 # Eisen aan de accuplanner
 
+## Leren van trapsgewijze zonneproductie (25 december 2026, 0.2.44)
+
+Eis: laat de zonneprognose ook leren als de bruto productieteller niet ieder
+kwartier een nieuwe stand meldt. Toon het aantal gebruikte leeruren.
+
+Geïmplementeerd: behoud geldige live metingen. Vul bij een totaalteller alleen
+afgesloten uren met vooraf opgeslagen prognose aan, maximaal zeven dagen terug.
+Controleer de vijfminutenstatistieken en tellerhistorie op gaten, uitval, resets
+en onmogelijke opbrengst. Sla een uur over bij een onduidelijke tellerstap op
+de grens met een live meting. Leid nul niet af uit langdurige stilte. Geen herstel
+met een dagteller. Leeruren telt trainingsuren, niet alle gemeten uren.
+
+Controle: test trage meters, storingen, herstart, dubbele wintertijduren en
+ontbrekende prognoses. Controleer na installatie de koppeling met Recorder en
+de ontwikkeling van Leeruren en de uurfout bij voldoende nieuwe voorspellingen.
+
 ## Prijsrespons per apparaat (24 december 2026, 0.2.43)
 
 Eis: toets elk bestaand en nieuw apparaat automatisch op meeschakelen met de

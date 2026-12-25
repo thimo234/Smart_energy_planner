@@ -41,24 +41,13 @@ def combine(responses):
     return combined or {}
 
 
-def read_meter(state, now, *, daily=False):
+def meter_value(state):
     """Return a cumulative kWh reading and its JSON-safe reset marker, or None."""
     if not state or state.attributes.get('restored'):
         return None
     unit = state.attributes.get('unit_of_measurement')
     kind = state.attributes.get('state_class')
     if unit not in ('kWh', 'Wh') or kind not in ('total', 'total_increasing'):
-        return None
-    reported = getattr(state, 'last_reported', None) or getattr(state, 'last_updated', None)
-    if not isinstance(reported, datetime) or reported.tzinfo is None:
-        return None
-    if daily and reported.astimezone(now.tzinfo).date() < now.date():
-        return None
-    age = now.timestamp() - reported.timestamp()
-    if age < -5 or age > 600:
-        return None
-    # The :00:15 sample must represent the exact hour, not the scheduler's run time.
-    if not now.minute and abs(reported.timestamp() - now.replace(second=0, microsecond=0).timestamp()) > 60:
         return None
     try:
         value = float(state.state)
@@ -70,6 +59,22 @@ def read_meter(state, now, *, daily=False):
             reset = reset.isoformat()
         return value / (1000 if unit == 'Wh' else 1), str(reset) if reset is not None else None
     return None
+
+
+def read_meter(state, now, *, daily=False):
+    """Apply live freshness checks in addition to meter validation."""
+    reported = getattr(state, 'last_reported', None) or getattr(state, 'last_updated', None)
+    if not isinstance(reported, datetime) or reported.tzinfo is None:
+        return None
+    if daily and reported.astimezone(now.tzinfo).date() < now.date():
+        return None
+    age = now.timestamp() - reported.timestamp()
+    if age < -5 or age > 600:
+        return None
+    # The :00:15 sample must represent the exact hour, not the scheduler's run time.
+    if not now.minute and abs(reported.timestamp() - now.replace(second=0, microsecond=0).timestamp()) > 60:
+        return None
+    return meter_value(state)
 
 
 def observe(log, sample):

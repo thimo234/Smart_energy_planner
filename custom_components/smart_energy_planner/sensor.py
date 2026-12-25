@@ -93,6 +93,7 @@ async def async_setup_entry(
             ('remaining', 'Resterende zonneopbrengst vandaag', 'kWh'),
             ('tomorrow', 'Verwachte zonneopbrengst morgen', 'kWh'),
             ('day_after', 'Verwachte zonneopbrengst overmorgen', 'kWh'), ('factor', 'Leerfactor', None),
+            ('samples', 'Leeruren', 'h'),
             ('mae', 'Gemiddelde absolute uurfout', 'kWh'), ('reliability', 'Kwaliteitsscore', '%'),
         )], config_subentry_id=source.subentry_id)
 

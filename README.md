@@ -89,11 +89,24 @@ production. An explicit card-level `solar_entity` overrides the meter.
 
 In each battery, choose **Solar production forecast** next to the demand
 forecast: the named device or today's Solcast sensor (tomorrow optional).
-The solar device itself needs no external forecast sensors. If both meters are
-set, it learns from hourly differences on the daily meter and uses the lifetime
-meter for charts. A daily meter alone feeds learning only, not the historical
-power chart. Use a meter that reports throughout the day, not just at
-sunset. The midnight reset does not count as production.
+The solar device itself needs no external forecast sensors. A lifetime meter
+is preferred for both learning and charts. With only a daily meter, learning
+uses live readings; midnight resets do not count as production. The historical
+power chart requires a lifetime meter.
+
+For lifetime meters that report in steps, the planner can recover missing
+production hours from up to seven days of local Recorder history. It checks
+five-minute statistics against the meter's state changes. Missing bins, resets,
+reported outages and unconfirmed silence are not treated as production or zero.
+Only completed hours with a forecast saved before the hour began are eligible.
+Existing measurements are not replaced. Keep both history and statistics enabled
+for the gross production meter.
+
+**Leeruren** counts training hours (raw forecast at least 0.05 kWh) within the
+rolling 120-day history. Mean absolute error uses hours where the raw forecast
+or production exceeds 0.02 kWh. With no such hours the error is unknown. The
+quality score reflects both error and sample count and can still be zero even
+when learning has started.
 If the selected device is removed, select a new source before planning resumes.
 Existing household solar settings migrate automatically.
 
