@@ -1,5 +1,11 @@
 # Eisen aan de accuplanner
 
+## Gemeten historie en temperatuur (26 december 2026, 0.2.46)
+
+De grote kaart toont tot ‘Nu’ gemeten huisverbruik en zonneopbrengst als gemiddeld vermogen per klokuur (kW), voor het lopende uur alleen over het gemeten deel. Een echte nul blijft zichtbaar; ontbrekende metingen blijven gaten. Vanaf ‘Nu’ verschijnt de prognose. Bij selectie blijven de gemeten kWh en de prognose voor het hele klokuur afzonderlijk beschikbaar.
+
+In Huishouden kan een optionele buitentemperatuursensor met langetermijnstatistieken ontbrekende historische weergegevens aanvullen. Alleen afgesloten uurgemiddelden (Recorder, °C, maximaal 28 dagen) tellen mee. De weerentiteit blijft leidend voor overlappende metingen en levert de verwachting. Bij ontbrekende statistieken blijft de bestaande berekening beschikbaar. De temperatuurcorrectie blijft afhankelijk van aantoonbare verbetering bij historische toetsing; de prijsregeling en handmatige schema’s wijzigen niet.
+
 ## Klokuur op de grote en kleine kaart (25 december 2026, 0.2.45)
 
 Selecteer een uur om voor huisverbruik en zon afzonderlijk de prognose en de

@@ -23,6 +23,19 @@ def temperature_c(value, unit):
         return None
 
 
+def temperature_statistics_hours(rows, *, now):
+    """Map only completed Recorder hour means in °C to UTC instants."""
+    observed = {}
+    end = int(now.timestamp() // 3600) * 3600
+    for row in rows:
+        start = row.get('start')
+        value = temperature_c(row.get('mean'), '°C')
+        if (value is not None and isinstance(start, (float, int))
+                and end - 28*86400 <= start < end and start % 3600 == 0):
+            observed[datetime.fromtimestamp(start, timezone.utc)] = value
+    return observed
+
+
 def temperature_hours(states, *, now):
     """Time-weight observed states; require full hours and gaps <=75 minutes."""
     points = {s.last_updated.astimezone(timezone.utc):

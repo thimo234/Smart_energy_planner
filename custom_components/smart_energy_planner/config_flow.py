@@ -17,7 +17,7 @@ from homeassistant.helpers import selector
 from .const import (PLANNER_KIND_DEMAND, CONF_DEMAND_DEVICES, CONF_DEMAND_ENERGY_SENSORS,
                     CONF_DEMAND_FORECAST_SENSOR)
 from .const import (PLANNER_KIND_HOUSEHOLD, SHARED_SOURCE_KEYS,
-                    CONF_SOLAR_ENERGY_SENSOR, CONF_WEATHER_ENTITY, LEGACY_DC_KEYS, RETIRED_CONFIG_KEYS)
+                    CONF_SOLAR_ENERGY_SENSOR, CONF_WEATHER_ENTITY, CONF_TEMPERATURE_HISTORY_SENSOR, LEGACY_DC_KEYS, RETIRED_CONFIG_KEYS)
 from .solar_source import reference as solcast_reference
 from .household import (adoption_conflicts, child_data, is_self_forecast, legacy_available, merged_data,
                         PRICE_WINDOW_MEMBERS, SOLAR_MIGRATED, price_window_members, price_window_source_retired,
@@ -37,6 +37,9 @@ def _build_household_schema(hass, data=None):
     weather = (data or {}).get(CONF_WEATHER_ENTITY)
     fields[vol.Optional(CONF_WEATHER_ENTITY, **({'default': weather} if weather else {}))] = selector.EntitySelector(
         selector.EntitySelectorConfig(domain='weather'))
+    fields[_optional_sensor(CONF_TEMPERATURE_HISTORY_SENSOR,
+                            (data or {}).get(CONF_TEMPERATURE_HISTORY_SENSOR))] = selector.EntitySelector(
+        selector.EntitySelectorConfig(domain='sensor', device_class='temperature'))
     data = data or {}
     meter = data.get(CONF_HOME_CONSUMPTION_ENERGY_SENSOR)
     fields[_optional_sensor(CONF_HOME_CONSUMPTION_ENERGY_SENSOR, meter)] = (

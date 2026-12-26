@@ -100,7 +100,7 @@ class DemandConfigTest(unittest.IsolatedAsyncioTestCase):
         from test_support import install_package_stub
         install_package_stub()
         from custom_components.smart_energy_planner.const import SHARED_SOURCE_KEYS
-        self.assertTrue({'weather_entity','price_resolution'} <= SHARED_SOURCE_KEYS)
+        self.assertTrue({'weather_entity','temperature_history_sensor','price_resolution'} <= SHARED_SOURCE_KEYS)
         self.assertFalse({'solar_energy_sensor', 'solcast_today_sensor', 'solcast_tomorrow_sensor'} & SHARED_SOURCE_KEYS)
         self.assertNotIn('outdoor_temperature_sensor', SHARED_SOURCE_KEYS)
         class Marker:
@@ -117,15 +117,17 @@ class DemandConfigTest(unittest.IsolatedAsyncioTestCase):
             _demand_meter_ids=lambda hass:['sensor.pv_total'],
             _demand_meter_selector=lambda hass, **kw: kw,
             CONF_HOME_CONSUMPTION_ENERGY_SENSOR='home_consumption_energy_sensor',
-            CONF_WEATHER_ENTITY='weather_entity', CONF_SOLAR_ENERGY_SENSOR='solar_energy_sensor')
+            CONF_WEATHER_ENTITY='weather_entity', CONF_TEMPERATURE_HISTORY_SENSOR='temperature_history_sensor',
+            CONF_SOLAR_ENERGY_SENSOR='solar_energy_sensor')
         result=build(None).schema
         self.assertEqual({m.schema:v for m,v in result.items()},
             {'weather_entity':{'domain':'weather'},
+             'temperature_history_sensor':{'domain':'sensor','device_class':'temperature'},
              'price_resolution':'contract', 'home_consumption_energy_sensor':{'current': []},
              'demand_energy_sensors':{'multiple': True, 'current': []},
              'price_window_duration_hours':{'min': 1, 'max': 24, 'step': 1, 'mode': 'box'},
              'price_window_whole_hour_start':'boolean'})
-        optional_sources = {'weather_entity', 'home_consumption_energy_sensor'}
+        optional_sources = {'weather_entity', 'temperature_history_sensor', 'home_consumption_energy_sensor'}
         self.assertTrue(all('default' not in m.kwargs for m in result if m.schema in optional_sources))
 
     def test_meter_filter_accepts_supplied_meters_and_rejects_wrong_semantics(self):

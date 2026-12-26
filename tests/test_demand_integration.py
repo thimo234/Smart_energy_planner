@@ -330,6 +330,34 @@ class DemandIntegrationTest(unittest.TestCase):
             asyncio.run(async_demand_result(c,now+timedelta(minutes=15)))
             self.assertEqual(query.call_count,2)
 
+    def test_temperature_statistics_fill_only_completed_gaps(self):
+        now = fixtures()[0].replace(hour=10, minute=30)
+        hour = now.replace(minute=0)
+        previous = hour - timedelta(hours=1)
+        older = hour - timedelta(hours=2)
+        c = coordinator()
+        c.config_entry = SimpleNamespace(data={'weather_entity': 'weather.test',
+            'temperature_history_sensor': 'sensor.outside'}, options={})
+        c.hass = SimpleNamespace(states=SimpleNamespace(get=lambda _: None))
+        c._demand_temperature_cache = ('weather.test', int(now.timestamp()//3600), {previous: 3}, 'ok')
+        async def run(job):
+            return job()
+        rows = [{'start': (hour - timedelta(hours=h)).timestamp(), 'mean': v}
+                for h, v in enumerate([8, 7, 0, -3, None, 100, float('nan')])]
+        query = Mock(return_value={'sensor.outside': rows})
+        with patch.object(demand_coordinator, 'get_instance', return_value=SimpleNamespace(async_add_executor_job=run)), \
+             patch.dict(sys.modules, {'homeassistant.components.recorder.statistics':
+                 SimpleNamespace(statistics_during_period=query)}):
+            for _ in range(2):
+                observed, _, sources = asyncio.run(demand_coordinator.async_weather_inputs(c, now))
+                self.assertEqual(observed, {previous: 3, older: 0, older - timedelta(hours=1): -3})
+                self.assertEqual(sources['temperature_statistics_added'], 2)
+            query.assert_called_once()
+            self.assertEqual(query.call_args.args[-2:], ({'temperature': '°C'}, {'mean'}))
+            c.config_entry.data['temperature_history_sensor'] = 'sensor.other'
+            query.side_effect = RuntimeError('unavailable')
+            self.assertEqual(asyncio.run(demand_coordinator.async_weather_inputs(c, now))[0], {previous: 3})
+
     def test_completed_observations_override_overlapping_provider_forecast(self):
         now = fixtures()[0].replace(hour=10, minute=30)
         start = now.replace(hour=0, minute=0)

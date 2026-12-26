@@ -624,6 +624,28 @@ for (const Type of [Card, Mini]) {
   const hour = now => view.hourEnergy(plan,time(28),time(now));
   assert.equal(hour(75).demand.toFixed(2),'0.80');
   assert.equal(hour(75).actualDemand,.75);
+  if (Type === Card) {
+    const points = [0,15,30,45].map(m=>({start:new Date(time(m)),end:new Date(time(m+15)),time:new Date(time(m+7)),value:9}));
+    const series = (id, m) => view.chartSeries(points, id, time(0),time(60),time(m));
+    assert.equal(series('sensor.use',75).history[0].value,.75);
+    assert.equal(series('sensor.use',75).forecast.length,0);
+    assert.equal(series('sensor.pv',75).history[0].value,0);
+    assert.equal(series('sensor.missing',75).history.length,0);
+    const running = series('sensor.use',32);
+    assert.equal(running.history[0].value,.25*60/32);
+    assert.equal(+running.history[0].end,+time(32));
+    assert.equal(+running.forecast[0].start,+time(32));
+    assert.equal(running.forecast.length,2);
+    assert.equal(+points[2].start,+time(30));
+    const chartAt = m => view.renderChart([],points,points,[],plan,time(0),time(60),time(m),430);
+    const pastChart = chartAt(75);
+    assert.match(pastChart, /<path d="M [^"]+ H [^"]+" class="demand-line"/);
+    assert.match(pastChart, /<path d="M [\d.]+ 202\.00 H [^"]+" class="solar-line"/);
+    assert.match(chartAt(32), /<path d="M [^"]+ H [^"]+ M[^"]+" class="demand-line"/);
+    view._historyError = true;
+    assert.doesNotMatch(chartAt(75), /class="(?:demand|solar)-line"/);
+    view._historyError = false;
+  }
   assert.equal(hour(75).solar,0);
   assert.equal(hour(75).actualSolar,0);
   assert.equal(hour(32).actualDemand,.25);

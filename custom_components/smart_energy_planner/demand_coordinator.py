@@ -11,9 +11,18 @@ from .const import (
     PLANNER_KIND_DEMAND,
 )
 from .demand_forecast import build_demand_forecast
-from .demand_weather import forecast_temperatures, temperature_c, temperature_hours
-from .const import CONF_WEATHER_ENTITY, CONF_PRICE_RESOLUTION, DEFAULT_PRICE_RESOLUTION
+from .demand_weather import forecast_temperatures, temperature_c, temperature_hours, temperature_statistics_hours
+from .const import CONF_WEATHER_ENTITY, CONF_TEMPERATURE_HISTORY_SENSOR, CONF_PRICE_RESOLUTION, DEFAULT_PRICE_RESOLUTION
 from .price_helpers import extract_price_windows
+
+
+def load_temperature_statistics(hass, sensor, now):
+    """Use Recorder's unit conversion, never the sensor's current state for past hours."""
+    from homeassistant.components.recorder.statistics import statistics_during_period
+
+    rows = statistics_during_period(hass, now-timedelta(days=28), now, {sensor},
+                                    'hour', {'temperature': '°C'}, {'mean'})
+    return temperature_statistics_hours(rows.get(sensor, []), now=now)
 
 
 async def async_weather_inputs(coordinator, now):
@@ -39,6 +48,23 @@ async def async_weather_inputs(coordinator, now):
             except Exception as err:  # Optional input must not discard energy history.
                 sources['history'] = f'unavailable: {type(err).__name__}'
             coordinator._demand_temperature_cache = (weather, hour, observed, sources['history'])
+    sensor = coordinator._config_entity_id(CONF_TEMPERATURE_HISTORY_SENSOR)
+    if sensor:
+        cache = getattr(coordinator, '_demand_temperature_statistics_cache', None)
+        if cache and cache[:2] == (sensor, hour):
+            extra, status = cache[2:]
+        else:
+            try:
+                extra = await get_instance(hass).async_add_executor_job(
+                    partial(load_temperature_statistics, hass, sensor, now))
+                status = 'ok' if extra else 'insufficient_coverage'
+            except Exception as err:  # Recorder statistics are optional.
+                extra, status = {}, f'unavailable: {type(err).__name__}'
+            coordinator._demand_temperature_statistics_cache = (sensor, hour, extra, status)
+        sources['temperature_history_sensor'] = sensor
+        sources['temperature_statistics'] = status
+        sources['temperature_statistics_added'] = len(extra.keys() - observed.keys())
+        observed = {**extra, **observed}
     sources['temperature_history_hours'] = len(observed)
     if weather:
         state = hass.states.get(weather)
@@ -172,6 +198,8 @@ async def async_demand_result(coordinator, now):
     if sources[CONF_WEATHER_ENTITY]:
         result.source_status[CONF_WEATHER_ENTITY] = sources['forecast']
         result.source_status['weather_temperature_history'] = sources['history']
+    if sources.get(CONF_TEMPERATURE_HISTORY_SENSOR):
+        result.source_status[CONF_TEMPERATURE_HISTORY_SENSOR] = sources['temperature_statistics']
     result.demand_accuracy = {}
     signals = {}
     try:

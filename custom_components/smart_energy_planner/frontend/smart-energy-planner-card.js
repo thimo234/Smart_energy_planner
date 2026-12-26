@@ -614,6 +614,33 @@ class SmartEnergyPlannerCard extends HTMLElement {
     return colors[category]?.[tone === 'muted' ? 1 : 0];
   }
 
+  chartSeries(points, entity, from, to, now) {
+    // Historical kWh become average kW for the measured part of each hour.
+    const history = [];
+    const until = Math.min(+now, +to, this._historyUntil ?? +now);
+    for (let a = +from; a < until;) {
+      const b = Math.min(until, (Math.floor(a / MINI_HOUR) + 1) * MINI_HOUR);
+      const start = new Date(a), end = new Date(b);
+      const energy = this.measuredEnergy(entity, start, end);
+      if (Number.isFinite(energy)) history.push({start, end, value:energy * MINI_HOUR / (b - a)});
+      a = b;
+    }
+    // Leave the full original forecast available for the selected hour.
+    const forecast = points.filter(p => p.end > now && p.start < to);
+    if (forecast.length && forecast[0].start <= now) {
+      forecast[0] = {...forecast[0], start:new Date(now), time:new Date(now)};
+    }
+    return {history, forecast};
+  }
+
+  chartHistoryPath(points, x, y) {
+    return points.map(({start, end, value}, i) => {
+      const level = y(value).toFixed(2);
+      const move = +points[i-1]?.end === +start ? `V ${level}` : `M ${x(start).toFixed(2)} ${level}`;
+      return `${move} H ${x(end).toFixed(2)}`;
+    }).join(' ');
+  }
+
   renderChart(priceWindows, demandPoints, solarPoints, modeBands, plannerState, horizonStart, horizonEnd, now, chartWidth) {
     const width = chartWidth;
     const height = 270;
@@ -629,7 +656,10 @@ class SmartEnergyPlannerCard extends HTMLElement {
     const priceValues = knownPriceValues.length
       ? knownPriceValues
       : displayPriceWindows.map((window) => window.price);
-    const energyValues = [...demandPoints, ...solarPoints].map((point) => point.value);
+    const entities = this.historyEntities();
+    const demand = this.chartSeries(demandPoints, entities.consumption, horizonStart, horizonEnd, now);
+    const solar = this.chartSeries(solarPoints, entities.solar, horizonStart, horizonEnd, now);
+    const energyValues = [...demand.history, ...solar.history, ...demand.forecast, ...solar.forecast].map(p => p.value);
     const minPrice = Math.min(...priceValues, 0);
     const maxPrice = Math.max(...priceValues, 0.01);
     const maxEnergy = Math.max(...energyValues, 0.1);
@@ -650,8 +680,10 @@ class SmartEnergyPlannerCard extends HTMLElement {
       return pad.top + (1 - ratio) * plotHeight;
     };
 
-    const demandPath = this.linePath(demandPoints, x, yDemand);
-    const solarPath = this.solarPath(solarPoints, x, yDemand, horizonEnd);
+    const energyPath = series => [this.chartHistoryPath(series.history, x, yDemand),
+      this.solarPath(series.forecast, x, yDemand, horizonEnd)].filter(Boolean).join(' ');
+    const demandPath = energyPath(demand);
+    const solarPath = energyPath(solar);
     const hoursToShow = (horizonEnd.getTime() - horizonStart.getTime()) / (60 * 60 * 1000);
     const ticks = this.timeTicks(horizonStart, horizonEnd, hoursToShow);
     const priceTicks = this.valueTicks(minPrice, maxPrice, 4);
