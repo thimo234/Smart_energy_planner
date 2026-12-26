@@ -286,6 +286,54 @@ async function main() {
     assert.deepEqual(await historyIds(), ['sensor.b_soc','sensor.new_meter','sensor.renamed_b']);
     assert.deepEqual(errors, []);
     console.log('Chromium device selection: both visual editors select only battery planner devices; mini Recorder follows the selected planner.');
+    for (const width of [390,1280]) {
+      await page.setViewportSize({width,height:900});
+      const check = await page.evaluate(() => {
+        const view = document.createElement('smart-energy-planner-card');
+        view.setConfig({planner_entity:'sensor.plan'});
+        const time = m => new Date(+new Date(2026,9,19,13) + m*60000);
+        const rows = values => values.map((state,i)=>({state:String(state), last_changed:time(i*60).toISOString()}));
+        const plan = {state:'accu_uit',attributes:{source_entities:{total_energy_sensor:'sensor.use',solar_energy_sensor:'sensor.pv'}}};
+        const meter = {attributes:{unit_of_measurement:'kWh',state_class:'total'}};
+        view._hass = {states:{'sensor.plan':plan,'sensor.use':meter,'sensor.pv':meter}};
+        view._history = {'sensor.use':rows([10,11,14,16]), 'sensor.pv':rows([1,1,1,1])};
+        const points = Array.from({length:16},(_,i)=>({start:time(i*15),end:time(i*15+15),time:time(i*15+7),value:4}));
+        const box = document.createElement('div');
+        document.body.append(box);
+        const draw = () => {
+          box.innerHTML = view.renderChart([],points,points.map(p=>({...p,value:0})),[],plan,time(0),time(240),time(180),innerWidth);
+          return box.querySelector('.demand-line').getAttribute('d');
+        };
+        const path = draw(), demand = box.querySelector('.demand-line'), solar = box.querySelector('.solar-line');
+        const now = Number(box.querySelector('.now-line').getAttribute('x1'));
+        const left = demand.getPointAtLength(0).x;
+        const yAt = minute => {
+          const x = left+(now-left)*minute/180;
+          let lo=0, hi=demand.getTotalLength();
+          for (let i=0;i<24;i++) {
+            const mid = (lo+hi)/2;
+            if (demand.getPointAtLength(mid).x < x) lo=mid; else hi=mid;
+          }
+          return demand.getPointAtLength(hi).y;
+        };
+        const night = solar.getBBox();
+        const result = {continuous:path.split('M').length===2 && !/[HV]/.test(path),
+          measured:yAt(30)>yAt(60) && yAt(60)>yAt(90) && yAt(90)<yAt(150),
+          join:Math.abs(yAt(180)-yAt(150))<.1 && yAt(187)<yAt(180),
+          zero:night.width>0 && night.height===0 && night.y===202};
+        points[5].value = 99;
+        result.pastForecastIgnored = draw() === path;
+        view._history['sensor.use'] = rows([10,12,14,16]);
+        result.meterChangesCurve = draw() !== path;
+        view._historyUntil = +time(170);
+        result.gap = draw().split('M').length === 3;
+        box.remove();
+        return result;
+      });
+      assert.deepEqual(check,{continuous:true,measured:true,join:true,zero:true,pastForecastIgnored:true,meterChangesCurve:true,gap:true});
+      console.log(`Chromium ${width}px: measured curve, Now join, gaps and zero solar passed`);
+    }
+    assert.deepEqual(errors, []);
   } finally {
     await browser.close();
   }

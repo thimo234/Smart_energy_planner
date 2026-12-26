@@ -26,7 +26,6 @@
           "price_sensor": "Energy price sensor",
           "export_price_sensor": "Export price sensor",
           "weather_entity": "Weather forecast (optional, hourly)",
-          "temperature_history_sensor": "Outdoor temperature for historical hourly readings (optional)",
           "price_resolution": "Energy contract price interval",
           "home_consumption_energy_sensor": "Total household consumption (Wh or kWh)",
           "demand_energy_sensors": "Appliance energy meters",
@@ -36,7 +35,8 @@
           "export_price_tax_deduction": "Export price tax deduction (EUR/kWh)"
         },
         "data_description": {
-          "export_price_tax_deduction": "When export sensor is empty or equals the import sensor: export price = import price minus this amount. 0.11 means 11 cents/kWh; 0 disables the deduction. Use an import price including tax. A separate export sensor is unchanged."
+          "export_price_tax_deduction": "When export sensor is empty or equals the import sensor: export price = import price minus this amount. 0.11 means 11 cents/kWh; 0 disables the deduction. Use an import price including tax. A separate export sensor is unchanged.",
+          "demand_energy_sensors": "Select Wh/kWh counters (total or total_increasing), not power sensors. The planner learns when each appliance uses energy by time and weekday and how it responds to cheap and expensive price windows. The optional household total includes these devices; only residual consumption is added."
         }
       },
       "configure": {
@@ -51,7 +51,6 @@
           "battery_discharge_power_sensor": "Discharge power (optional, W)",
           "battery_discharged_energy_sensor": "Gross discharge meter (optional, kWh; step ≤ 0.1, lag ≤ 60 s)",
           "weather_entity": "Weather forecast (optional, hourly)",
-          "temperature_history_sensor": "Outdoor temperature for historical hourly readings (optional)",
           "total_energy_sensor": "Total home energy sensor",
           "price_resolution": "Energy contract price interval",
           "price_window_type": "Price window type",
@@ -78,25 +77,8 @@
           "price_peak_min_prominence_percent": "Filter minor peaks by height above surrounding valleys as a percentage of the daily range. For window boundaries, use this percentage between the following valley and the summit (50% is halfway). 0 disables the height filter. Expensive peaks only.",
           "price_window_duration_hours": "Maximum duration for expensive peaks. Trim both flanks using the summit and following valley. Include later lower summits above the threshold in the same block. Active starts stay fixed. Cheap blocks keep their fixed duration.",
           "demand_forecast_sensor": "Select a standalone consumption forecast. It replaces internal demand estimation; the safety margin is applied once afterwards.",
-          "demand_energy_sensors": "Select Wh/kWh counters (total or total_increasing), not power sensors. The optional household total includes these devices; only residual consumption is added.",
+          "demand_energy_sensors": "Select Wh/kWh counters (total or total_increasing), not power sensors. The planner learns when each appliance uses energy by time and weekday and how it responds to cheap and expensive price windows. The optional household total includes these devices; only residual consumption is added.",
           "price_peak_min_duration_minutes": "Skip shorter future peak blocks instead of extending them. Default 60 minutes; 0 disables this filter. Active blocks are retained. Expensive peaks only."
-        }
-      },
-      "device": {
-        "title": "Appliance consumption",
-        "description": "Settings for {entity}. Energy and duration are learned from history. A fixed start or price block moves the learned profile; this does not control devices. For continuous heating, set a price-responsive fraction below 1 to keep the remaining clock-time base; 0 disables shifting. The fraction is configured, not inferred from current prices.",
-        "data": {
-          "timing": "Timing"
-        }
-      },
-      "device_schedule": {
-        "title": "Appliance consumption",
-        "description": "Settings for {entity}. Energy and duration are learned from history. A fixed start or price block moves the learned profile; this does not control devices. For continuous heating, set a price-responsive fraction below 1 to keep the remaining clock-time base; 0 disables shifting. The fraction is configured, not inferred from current prices.",
-        "data": {
-          "start_time": "Fixed start time",
-          "offset_hours": "Hours after cheapest block starts",
-          "shiftable_fraction": "Price-responsive fraction (0 = clock profile, 1 = full shift)",
-          "weekdays": "Active weekdays"
         }
       }
     },
@@ -106,7 +88,6 @@
     "error": {
       "duplicate_energy_source": "The same meter is selected more than once.",
       "no_energy_sources": "Select a household total or appliance meters.",
-      "price_sensor_required": "A price sensor is required for a cheapest block.",
       "demand_source_required": "Select a household total or consumption forecast.",
       "unsupported_energy_meter": "Choose an available Wh/kWh energy counter with state_class total or total_increasing."
     }
@@ -125,7 +106,6 @@
           "battery_discharge_power_sensor": "Discharge power (optional, W)",
           "battery_discharged_energy_sensor": "Gross discharge meter (optional, kWh; step ≤ 0.1, lag ≤ 60 s)",
           "weather_entity": "Weather forecast (optional, hourly)",
-          "temperature_history_sensor": "Outdoor temperature for historical hourly readings (optional)",
           "total_energy_sensor": "Total home energy sensor",
           "home_consumption_energy_sensor": "Total household consumption (Wh or kWh)",
           "price_resolution": "Energy contract price interval",
@@ -154,25 +134,8 @@
           "price_peak_min_prominence_percent": "Filter minor peaks by height above surrounding valleys as a percentage of the daily range. For window boundaries, use this percentage between the following valley and the summit (50% is halfway). 0 disables the height filter. Expensive peaks only.",
           "price_window_duration_hours": "Maximum duration for expensive peaks. Trim both flanks using the summit and following valley. Include later lower summits above the threshold in the same block. Active starts stay fixed. Cheap blocks keep their fixed duration.",
           "demand_forecast_sensor": "Select a standalone consumption forecast. It replaces internal demand estimation; the safety margin is applied once afterwards.",
-          "demand_energy_sensors": "Select Wh/kWh counters (total or total_increasing), not power sensors. The optional household total includes these devices; only residual consumption is added.",
+          "demand_energy_sensors": "Select Wh/kWh counters (total or total_increasing), not power sensors. The planner learns when each appliance uses energy by time and weekday and how it responds to cheap and expensive price windows. The optional household total includes these devices; only residual consumption is added.",
           "price_peak_min_duration_minutes": "Skip shorter future peak blocks instead of extending them. Default 60 minutes; 0 disables this filter. Active blocks are retained. Expensive peaks only."
-        }
-      },
-      "device": {
-        "title": "Appliance consumption",
-        "description": "Settings for {entity}. Energy and duration are learned from history. A fixed start or price block moves the learned profile; this does not control devices. For continuous heating, set a price-responsive fraction below 1 to keep the remaining clock-time base; 0 disables shifting. The fraction is configured, not inferred from current prices.",
-        "data": {
-          "timing": "Timing"
-        }
-      },
-      "device_schedule": {
-        "title": "Appliance consumption",
-        "description": "Settings for {entity}. Energy and duration are learned from history. A fixed start or price block moves the learned profile; this does not control devices. For continuous heating, set a price-responsive fraction below 1 to keep the remaining clock-time base; 0 disables shifting. The fraction is configured, not inferred from current prices.",
-        "data": {
-          "start_time": "Fixed start time",
-          "offset_hours": "Hours after cheapest block starts",
-          "shiftable_fraction": "Price-responsive fraction (0 = clock profile, 1 = full shift)",
-          "weekdays": "Active weekdays"
         }
       }
     },
@@ -182,7 +145,6 @@
     "error": {
       "duplicate_energy_source": "The same meter is selected more than once.",
       "no_energy_sources": "Select a household total or appliance meters.",
-      "price_sensor_required": "A price sensor is required for a cheapest block.",
       "demand_source_required": "Select a household total or consumption forecast.",
       "unsupported_energy_meter": "Choose an available Wh/kWh energy counter with state_class total or total_increasing."
     }
@@ -241,33 +203,15 @@
             "price_peak_min_prominence_percent": "Filter minor peaks by height above surrounding valleys as a percentage of the daily range. For window boundaries, use this percentage between the following valley and the summit (50% is halfway). 0 disables the height filter. Expensive peaks only.",
             "price_window_duration_hours": "Maximum duration for expensive peaks. Trim both flanks using the summit and following valley. Include later lower summits above the threshold in the same block. Active starts stay fixed. Cheap blocks keep their fixed duration.",
             "demand_forecast_sensor": "Select a standalone consumption forecast. It replaces internal demand estimation; the safety margin is applied once afterwards.",
-            "demand_energy_sensors": "Select Wh/kWh counters (total or total_increasing), not power sensors. The optional household total includes these devices; only residual consumption is added.",
+            "demand_energy_sensors": "Select Wh/kWh counters (total or total_increasing), not power sensors. The planner learns when each appliance uses energy by time and weekday and how it responds to cheap and expensive price windows. The optional household total includes these devices; only residual consumption is added.",
             "price_peak_min_duration_minutes": "Skip shorter future peak blocks instead of extending them. Default 60 minutes; 0 disables this filter. Active blocks are retained. Expensive peaks only.",
             "solar_forecast": "Choose the solar forecast device or today’s Solcast sensor. Add the solar forecast as a separate device first if it is missing."
-          }
-        },
-        "device": {
-          "title": "Appliance consumption",
-          "description": "Settings for {entity}. Energy and duration are learned from history. A fixed start or price block moves the learned profile; this does not control devices. For continuous heating, set a price-responsive fraction below 1 to keep the remaining clock-time base; 0 disables shifting. The fraction is configured, not inferred from current prices.",
-          "data": {
-            "timing": "Timing"
-          }
-        },
-        "device_schedule": {
-          "title": "Appliance consumption",
-          "description": "Settings for {entity}. Energy and duration are learned from history. A fixed start or price block moves the learned profile; this does not control devices. For continuous heating, set a price-responsive fraction below 1 to keep the remaining clock-time base; 0 disables shifting. The fraction is configured, not inferred from current prices.",
-          "data": {
-            "start_time": "Fixed start time",
-            "offset_hours": "Hours after cheapest block starts",
-            "shiftable_fraction": "Price-responsive fraction (0 = clock profile, 1 = full shift)",
-            "weekdays": "Active weekdays"
           }
         }
       },
       "error": {
         "duplicate_energy_source": "The same meter is selected more than once.",
         "no_energy_sources": "Select a household total or appliance meters.",
-        "price_sensor_required": "A price sensor is required for a cheapest block.",
         "demand_source_required": "Select a household total or consumption forecast.",
         "unsupported_energy_meter": "Choose an available Wh/kWh energy counter with state_class total or total_increasing.",
         "self_forecast": "A planner cannot use its own consumption forecast as a source.",
@@ -346,32 +290,14 @@
             "price_peak_min_prominence_percent": "Filter minor peaks by height above surrounding valleys as a percentage of the daily range. For window boundaries, use this percentage between the following valley and the summit (50% is halfway). 0 disables the height filter. Expensive peaks only.",
             "price_window_duration_hours": "Maximum duration for expensive peaks. Trim both flanks using the summit and following valley. Include later lower summits above the threshold in the same block. Active starts stay fixed. Cheap blocks keep their fixed duration.",
             "demand_forecast_sensor": "Select a standalone consumption forecast. It replaces internal demand estimation; the safety margin is applied once afterwards.",
-            "demand_energy_sensors": "Select Wh/kWh counters (total or total_increasing), not power sensors. The optional household total includes these devices; only residual consumption is added.",
+            "demand_energy_sensors": "Select Wh/kWh counters (total or total_increasing), not power sensors. The planner learns when each appliance uses energy by time and weekday and how it responds to cheap and expensive price windows. The optional household total includes these devices; only residual consumption is added.",
             "price_peak_min_duration_minutes": "Skip shorter future peak blocks instead of extending them. Default 60 minutes; 0 disables this filter. Active blocks are retained. Expensive peaks only."
-          }
-        },
-        "device": {
-          "title": "Appliance consumption",
-          "description": "Settings for {entity}. Energy and duration are learned from history. A fixed start or price block moves the learned profile; this does not control devices. For continuous heating, set a price-responsive fraction below 1 to keep the remaining clock-time base; 0 disables shifting. The fraction is configured, not inferred from current prices.",
-          "data": {
-            "timing": "Timing"
-          }
-        },
-        "device_schedule": {
-          "title": "Appliance consumption",
-          "description": "Settings for {entity}. Energy and duration are learned from history. A fixed start or price block moves the learned profile; this does not control devices. For continuous heating, set a price-responsive fraction below 1 to keep the remaining clock-time base; 0 disables shifting. The fraction is configured, not inferred from current prices.",
-          "data": {
-            "start_time": "Fixed start time",
-            "offset_hours": "Hours after cheapest block starts",
-            "shiftable_fraction": "Price-responsive fraction (0 = clock profile, 1 = full shift)",
-            "weekdays": "Active weekdays"
           }
         }
       },
       "error": {
         "duplicate_energy_source": "The same meter is selected more than once.",
         "no_energy_sources": "Select a household total or appliance meters.",
-        "price_sensor_required": "A price sensor is required for a cheapest block.",
         "demand_source_required": "Select a household total or consumption forecast.",
         "unsupported_energy_meter": "Choose an available Wh/kWh energy counter with state_class total or total_increasing.",
         "self_forecast": "A planner cannot use its own consumption forecast as a source."
@@ -434,32 +360,14 @@
             "price_peak_min_prominence_percent": "Filter minor peaks by height above surrounding valleys as a percentage of the daily range. For window boundaries, use this percentage between the following valley and the summit (50% is halfway). 0 disables the height filter. Expensive peaks only.",
             "price_window_duration_hours": "Maximum duration for expensive peaks. Trim both flanks using the summit and following valley. Include later lower summits above the threshold in the same block. Active starts stay fixed. Cheap blocks keep their fixed duration.",
             "demand_forecast_sensor": "Select a standalone consumption forecast. It replaces internal demand estimation; the safety margin is applied once afterwards.",
-            "demand_energy_sensors": "Select Wh/kWh counters (total or total_increasing), not power sensors. The optional household total includes these devices; only residual consumption is added.",
+            "demand_energy_sensors": "Select Wh/kWh counters (total or total_increasing), not power sensors. The planner learns when each appliance uses energy by time and weekday and how it responds to cheap and expensive price windows. The optional household total includes these devices; only residual consumption is added.",
             "price_peak_min_duration_minutes": "Skip shorter future peak blocks instead of extending them. Default 60 minutes; 0 disables this filter. Active blocks are retained. Expensive peaks only."
-          }
-        },
-        "device": {
-          "title": "Appliance consumption",
-          "description": "Settings for {entity}. Energy and duration are learned from history. A fixed start or price block moves the learned profile; this does not control devices. For continuous heating, set a price-responsive fraction below 1 to keep the remaining clock-time base; 0 disables shifting. The fraction is configured, not inferred from current prices.",
-          "data": {
-            "timing": "Timing"
-          }
-        },
-        "device_schedule": {
-          "title": "Appliance consumption",
-          "description": "Settings for {entity}. Energy and duration are learned from history. A fixed start or price block moves the learned profile; this does not control devices. For continuous heating, set a price-responsive fraction below 1 to keep the remaining clock-time base; 0 disables shifting. The fraction is configured, not inferred from current prices.",
-          "data": {
-            "start_time": "Fixed start time",
-            "offset_hours": "Hours after cheapest block starts",
-            "shiftable_fraction": "Price-responsive fraction (0 = clock profile, 1 = full shift)",
-            "weekdays": "Active weekdays"
           }
         }
       },
       "error": {
         "duplicate_energy_source": "The same meter is selected more than once.",
         "no_energy_sources": "Select a household total or appliance meters.",
-        "price_sensor_required": "A price sensor is required for a cheapest block.",
         "demand_source_required": "Select a household total or consumption forecast.",
         "unsupported_energy_meter": "Choose an available Wh/kWh energy counter with state_class total or total_increasing.",
         "self_forecast": "A planner cannot use its own consumption forecast as a source."

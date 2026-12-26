@@ -13,7 +13,7 @@ PLANNER_KIND_HOUSEHOLD = "household"
 # Only the household owns these keys; planner policy remains child-local.
 SHARED_SOURCE_KEYS = frozenset({
     "price_sensor", "export_price_sensor", "export_price_tax_deduction",
-    "total_energy_sensor", "weather_entity", "temperature_history_sensor", "price_resolution",
+    "total_energy_sensor", "weather_entity", "price_resolution",
 })
 CONF_PLANNER_NAME = "planner_name"
 CONF_PLANNER_KIND = "planner_kind"
@@ -29,7 +29,7 @@ CONF_TEMPERATURE_HISTORY_SENSOR = "temperature_history_sensor"
 CONF_SOLAR_ENERGY_SENSOR = "solar_energy_sensor"
 LEGACY_DC_KEYS = ('battery_dc_charge_limit_kw', 'battery_dc_discharge_limit_kw')
 RETIRED_CONFIG_KEYS = frozenset({
-    "outdoor_temperature_sensor", "battery_enabled", "battery_charge_safety_margin",
+    CONF_TEMPERATURE_HISTORY_SENSOR, "outdoor_temperature_sensor", "battery_enabled", "battery_charge_safety_margin",
     "battery_demand_safety_margin", "battery_solar_transition_buffer_minutes",
     'battery_running_status_sensor', 'battery_home_cutoff_mode', 'battery_grid_cutoff_mode',
     'battery_fault_sensor',

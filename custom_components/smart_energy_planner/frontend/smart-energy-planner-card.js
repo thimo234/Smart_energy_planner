@@ -633,12 +633,34 @@ class SmartEnergyPlannerCard extends HTMLElement {
     return {history, forecast};
   }
 
-  chartHistoryPath(points, x, y) {
-    return points.map(({start, end, value}, i) => {
-      const level = y(value).toFixed(2);
-      const move = +points[i-1]?.end === +start ? `V ${level}` : `M ${x(start).toFixed(2)} ${level}`;
-      return `${move} H ${x(end).toFixed(2)}`;
-    }).join(' ');
+  chartEnergyPath({history, forecast}, x, y, horizonEnd, now) {
+    // Draw measured intervals through their midpoints. Anchor both edges of
+    // each contiguous run, so a Recorder gap never becomes an estimate.
+    const midpoint = p => ({...p, time:new Date((+p.start + +p.end) / 2)});
+    const knots = [];
+    history.forEach((point, i) => {
+      if (+history[i-1]?.end !== +point.start) knots.push({...point, time:point.start});
+      knots.push(midpoint(point));
+      if (+point.end !== +history[i+1]?.start) knots.push({...point, time:point.end});
+    });
+    // Recorder requests use the request time, not the later render time.
+    // Move only the visual endpoint, never the measured interval or kWh.
+    const last = knots.at(-1);
+    if (last && +last.end === this._historyUntil && +forecast[0]?.start === +now
+        && now - last.end <= MINI_REFRESH) {
+      last.time = last.end = now;
+    }
+    if (+last?.end === +forecast[0]?.start) {
+      // The measurement owns the join at Now. Place the next value inside
+      // the remaining forecast interval instead of drawing a vertical jump.
+      const [first, ...rest] = forecast;
+      knots.push(midpoint(first));
+      if (!rest.length || rest[0].start > first.end) knots.push({...first, time:first.end});
+      knots.push(...rest);
+    } else {
+      knots.push(...forecast);
+    }
+    return this.solarPath(knots, x, y, horizonEnd);
   }
 
   renderChart(priceWindows, demandPoints, solarPoints, modeBands, plannerState, horizonStart, horizonEnd, now, chartWidth) {
@@ -680,8 +702,7 @@ class SmartEnergyPlannerCard extends HTMLElement {
       return pad.top + (1 - ratio) * plotHeight;
     };
 
-    const energyPath = series => [this.chartHistoryPath(series.history, x, yDemand),
-      this.solarPath(series.forecast, x, yDemand, horizonEnd)].filter(Boolean).join(' ');
+    const energyPath = series => this.chartEnergyPath(series, x, yDemand, horizonEnd, now);
     const demandPath = energyPath(demand);
     const solarPath = energyPath(solar);
     const hoursToShow = (horizonEnd.getTime() - horizonStart.getTime()) / (60 * 60 * 1000);
@@ -1099,7 +1120,7 @@ class SmartEnergyPlannerCard extends HTMLElement {
     const finish = () => {
       if (!run.length) return;
       const last = run.at(-1);
-      if (last.value === 0 || run.length === 1) {
+      if ((last.value === 0 || run.length === 1) && +last.time < +last.end) {
         run.push({time:new Date(Math.min(+last.end,+horizonEnd)), value:last.value});
       }
       runs.push(this.linePath(run,x,y));

@@ -76,6 +76,16 @@ class DemandWeatherTest(unittest.TestCase):
                     attributes={'temperature':v, 'temperature_unit':'°F'}) for m,v in [(0,'50'),(60,'50'),(90,'unavailable'),(120,'50'),(180,'50')]]
         self.assertEqual(temperature_hours(states, now=self.now), {at:10, at+timedelta(hours=2):10})
 
+    def test_partial_or_malformed_observations_cannot_complete_an_hour(self):
+        start = self.now - timedelta(hours=2)
+        rows = [SimpleNamespace(last_updated=at, state='cloudy',
+                                attributes={'temperature': 9, 'temperature_unit': '°C'})
+                for at in (start + timedelta(milliseconds=1), start + timedelta(hours=1), self.now)]
+        self.assertEqual(temperature_hours(rows, now=self.now), {start + timedelta(hours=1): 9})
+        rows.append(SimpleNamespace(last_updated=self.now - timedelta(minutes=10),
+                                    state='cloudy', attributes=None))
+        self.assertEqual(temperature_hours(rows, now=self.now), {})
+
     def test_forecast_is_timezone_aware_hourly_only(self):
         rows=[{'datetime':self.now.isoformat(),'temperature':50},
               {'datetime':self.now.replace(tzinfo=None).isoformat(),'temperature':100},
@@ -94,7 +104,7 @@ class DemandWeatherTest(unittest.TestCase):
         self.assertEqual(result, correct_component(self.profile, self.hours, self.temps, self.future,
                                                   {'timing':'cheap'}, now=self.now)[0])
 
-    def test_weather_preserves_mixed_price_shape_and_normal_hour_heating_base(self):
+    def test_weather_ignores_legacy_price_rule_and_preserves_learned_shape(self):
         from test_demand_forecast import PlannerWindow
         from custom_components.smart_energy_planner.demand_forecast import component_forecast
         start = self.now.replace(hour=0)
@@ -107,14 +117,13 @@ class DemandWeatherTest(unittest.TestCase):
         mixed, _ = component_forecast(energy, rule, now=self.now, prices=prices)
         corrected, metrics = correct_component(mixed, energy, self.temps, self.future, rule, now=self.now)
         self.assertEqual(metrics['temperature_status'], 'active')
-        self.assertNotEqual(mixed, clock)
+        self.assertEqual(mixed, clock)
         for day in range(3):
             ticks = [t for t in mixed if t.date() == (start+timedelta(days=day)).date()]
             self.assertAlmostEqual(sum(mixed[t] for t in ticks), sum(clock[t] for t in ticks))
             factor = sum(corrected[t] for t in ticks)/sum(mixed[t] for t in ticks)
             for t in ticks:
                 self.assertAlmostEqual(corrected[t], factor*mixed[t])
-                self.assertGreaterEqual(corrected[t]+1e-12, factor*(1-fraction)*clock[t])
         self.assertEqual(metrics['intraday_factor'], 1)
 
     def test_constant_dishwasher_and_missing_history_unchanged(self):

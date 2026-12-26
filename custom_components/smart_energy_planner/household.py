@@ -15,7 +15,7 @@ from .const import (
     CONF_EXPORT_PRICE_TAX_DEDUCTION, CONF_PLANNER_KIND, CONF_PLANNER_NAME, CONF_PRICE_RESOLUTION,
     DEFAULT_PRICE_RESOLUTION, PRICE_RESOLUTION_HOURLY, PRICE_RESOLUTION_QUARTER_HOURLY, RETIRED_CONFIG_KEYS,
     DEFAULT_EXPORT_PRICE_TAX_DEDUCTION, DOMAIN, PLANNER_KIND_DEMAND, PLANNER_KIND_HOUSEHOLD, SHARED_SOURCE_KEYS,
-    CONF_TOTAL_ENERGY_SENSOR, CONF_DEMAND_DEVICES, CONF_DEMAND_ENERGY_SENSORS,
+    CONF_TOTAL_ENERGY_SENSOR, CONF_DEMAND_DEVICES, CONF_DEMAND_ENERGY_SENSORS, CONF_TEMPERATURE_HISTORY_SENSOR,
     CONF_PRICE_WINDOW_DURATION_HOURS, CONF_PRICE_WINDOW_WHOLE_HOUR_START,
 )
 
@@ -230,8 +230,24 @@ def cleanup_removed_price_windows(hass, parent, registry, devices):
         hass.config_entries.async_update_subentry(parent, group, data=payload)
 
 
+def _meter_settings(*layers):
+    """Use the latest explicit selection, including removal and pre-selector records."""
+    for layer in reversed(layers):
+        if CONF_DEMAND_ENERGY_SENSORS in layer:
+            meters = list(layer[CONF_DEMAND_ENERGY_SENSORS] or [])
+        elif CONF_DEMAND_DEVICES in layer:
+            meters = [record['entity_id'] for record in layer[CONF_DEMAND_DEVICES] or []]
+        else:
+            continue
+        return {CONF_DEMAND_ENERGY_SENSORS: meters,
+                CONF_DEMAND_DEVICES: [{'entity_id': entity} for entity in meters]}
+    return {}
+
+
 def merged_data(entry):
-    return {**entry.data, **entry.options}
+    data = {**entry.data, **entry.options, **_meter_settings(entry.data, entry.options)}
+    data.pop(CONF_TEMPERATURE_HISTORY_SENSOR, None)
+    return data
 
 
 def migrate_household_price_resolution(hass, entry):
@@ -270,7 +286,9 @@ def is_self_forecast(hass, identity, entity_id):
 
 def child_data(data):
     """Remove household-owned fields, retaining all planner policy and metadata."""
-    return {k: v for k, v in data.items() if k not in SHARED_SOURCE_KEYS and k not in RETIRED_CONFIG_KEYS}
+    local = {k: v for k, v in data.items() if k not in SHARED_SOURCE_KEYS and k not in RETIRED_CONFIG_KEYS}
+    local.update(_meter_settings(data))
+    return local
 
 
 class PlannerBinding:
@@ -386,14 +404,13 @@ class HouseholdOverview:
         settings = self.parent.data.get(HOME_CONSUMPTION, {}).get('settings', {})
         data = {k: shared[k] for k in SHARED_SOURCE_KEYS if k in shared}
         data.update({k: shared[k] for k in DEMAND_SETTINGS if k in shared})
-        data.update(settings)
+        data.update({k: settings[k] for k in DEMAND_SETTINGS if k in settings})
         data.update({k: self.parent.options[k] for k in DEMAND_SETTINGS if k in self.parent.options})
         if CONF_HOME_CONSUMPTION_ENERGY_SENSOR in shared:
             data[CONF_TOTAL_ENERGY_SENSOR] = shared[CONF_HOME_CONSUMPTION_ENERGY_SENSOR]
         elif CONF_TOTAL_ENERGY_SENSOR in settings:
             data[CONF_TOTAL_ENERGY_SENSOR] = settings[CONF_TOTAL_ENERGY_SENSOR]
-        if CONF_DEMAND_ENERGY_SENSORS not in data and data.get(CONF_DEMAND_DEVICES):
-            data[CONF_DEMAND_ENERGY_SENSORS] = [r['entity_id'] for r in data[CONF_DEMAND_DEVICES]]
+        data.update(_meter_settings(self.parent.data, settings, self.parent.options))
         if binding := self.parent.data.get(_OVERVIEW_SOLAR):
             data.update(binding)
         else:
@@ -448,7 +465,7 @@ async def _async_migrate_home_consumption(hass, parent, registry, root):
                 return
         else:
             legacy = None
-        data = child.data if child else merged_data(legacy)
+        data = child_data(child.data) if child else merged_data(legacy)
         identity = (data.get('_legacy_entry_id', child.subentry_id) if child
                     else legacy.entry_id if legacy else parent.entry_id + '_home')
         journal = {'identity': identity, 'subentry': child.subentry_id if child else None,

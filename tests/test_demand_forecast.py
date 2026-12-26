@@ -1,4 +1,4 @@
-"""Independent device learning, schedules, accounting and external contracts."""
+"""Independent device learning, accounting and external contracts."""
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
@@ -65,77 +65,35 @@ class DemandForecastTest(unittest.TestCase):
         result=statistics_hours(rows,now=now)
         self.assertEqual(result,{start+timedelta(hours=1):0,start+timedelta(hours=2):1})
 
-    def test_sum_residual_and_scheduled_peaks(self):
+    def test_sum_residual_and_learned_peaks(self):
         now, histories, prices, devices = fixtures()
         forecast, components, notes = build_demand_forecast(histories, devices,
             total_entity='house', now=now, prices=prices)
         self.assertEqual(len(forecast), 288)
         self.assertAlmostEqual(sum(w['estimated_kwh'] for w in forecast[:96]), 13.8, places=5)
         self.assertAlmostEqual(sum(w['estimated_kwh'] for w in components['remaining_home'][:96]), 7.2, places=5)
-        for entity, hour, minute in [('dish',11,0), ('pump',13,0), ('cook',17,30)]:
+        for entity, hour, minute in [('dish',11,0), ('pump',13,0), ('cook',17,0)]:
             first = next(w for w in components[entity] if w['estimated_kwh'] > 0)
             start = datetime.fromisoformat(first['start'])
             self.assertEqual((start.hour,start.minute), (hour,minute))
         for i, row in enumerate(forecast):
             self.assertAlmostEqual(row['estimated_kwh'], sum(v[i]['estimated_kwh'] for v in components.values()), places=5)
 
-    def test_partial_price_response_preserves_clock_base_and_daily_energy(self):
-        now, histories, prices, _ = fixtures()
-        hours = meter_hours(histories['pump'], now=now)
-        # Continuous heating with a daytime peak; cheap hours move to late night.
-        hours = {t: v + .4 + (.3 if t.hour == 7 else 0) for t, v in hours.items()}
-        prices = [PlannerWindow(now+timedelta(hours=i), now+timedelta(hours=i+1),
-                  .1 if i % 24 >= 21 else .4) for i in range(72)]
-        clock, _ = component_forecast(hours, {}, now=now, prices=prices)
-        mixed, notes = component_forecast(hours, dict(timing='cheap', offset_hours=2.25,
-            shiftable_fraction=.25), now=now, prices=prices)
-        self.assertNotEqual(clock, mixed)
-        for at, value in clock.items():
-            self.assertGreaterEqual(mixed[at] + 1e-12, .75*value)
-        for day in range(3):
-            ticks = [t for t in clock if t.astimezone(now.tzinfo).date() == (now+timedelta(days=day)).date()]
-            self.assertAlmostEqual(sum(mixed[t] for t in ticks), sum(clock[t] for t in ticks))
-        self.assertTrue(any('configured_price_response' in note for note in notes))
-
-    def test_partial_price_response_zero_missing_prices_and_legacy_defaults(self):
-        now, histories, prices, _ = fixtures()
-        hours = meter_hours(histories['pump'], now=now)
-        clock, _ = component_forecast(hours, {}, now=now, prices=prices)
-        for fraction in (0, .35):
-            actual, _ = component_forecast(hours, dict(timing='cheap', shiftable_fraction=fraction),
-                                           now=now, prices=[])
-            self.assertEqual(actual, clock)
-        zero, _ = component_forecast(hours, dict(timing='cheap', shiftable_fraction=0), now=now, prices=prices)
-        self.assertEqual(zero, clock)
-        legacy, _ = component_forecast(hours, dict(timing='cheap', offset_hours=2), now=now, prices=prices)
-        full, _ = component_forecast(hours, dict(timing='cheap', offset_hours=2, shiftable_fraction=1), now=now, prices=prices)
-        self.assertEqual(legacy, full)
-
-    def test_partial_price_response_dst_uses_unmodified_clock_fallback(self):
-        from zoneinfo import ZoneInfo
-        zone = ZoneInfo('Europe/Amsterdam')
-        now = datetime(2026, 10, 25, tzinfo=zone)
-        _, histories, _, _ = fixtures()
-        hours = meter_hours(histories['pump'], now=datetime(2026, 10, 18, tzinfo=timezone.utc))
-        # Shift the fixture's completed history to directly precede the DST day.
-        hours = {t+timedelta(days=7): v+.2 for t, v in hours.items()}
-        utc = now.astimezone(timezone.utc)
-        prices = [PlannerWindow(utc+timedelta(hours=i), utc+timedelta(hours=i+1),
-                               .1 if i % 24 >= 20 else .4) for i in range(75)]
-        clock, _ = component_forecast(hours, {}, now=now, prices=prices)
-        mixed, notes = component_forecast(hours, dict(timing='cheap', shiftable_fraction=.3),
-                                         now=now, prices=prices)
-        self.assertTrue(any('mixed_schedule_dst_clock_fallback' in note for note in notes))
-        for at in clock:
-            if at.astimezone(zone).date() == now.date():
-                self.assertEqual(mixed[at], clock[at])
-
-    def test_invalid_partial_price_response_is_rejected(self):
-        now, histories, prices, _ = fixtures()
-        hours = meter_hours(histories['pump'], now=now)
-        for value in (-.1, 1.1, float('nan'), float('inf'), None, 'invalid'):
-            with self.subTest(value=value), self.assertRaisesRegex(ValueError, 'invalid_shiftable_fraction'):
-                component_forecast(hours, dict(timing='cheap', shiftable_fraction=value), now=now, prices=prices)
+    def test_legacy_overrides_do_not_change_forecast_or_diagnostics(self):
+        now, histories, prices, legacy = fixtures()
+        legacy[0].update(offset_hours=7, weekdays=[], shiftable_fraction='invalid')
+        legacy[1].update(offset_hours=-3, shiftable_fraction=.3)
+        legacy[2].update(start_time='03:30:00', weekdays=[1])
+        meters = [{'entity_id': d['entity_id']} for d in legacy]
+        for diagnostics in (None, {}):
+            args = dict(total_entity='house', now=now, prices=prices, diagnostics=diagnostics)
+            expected = build_demand_forecast(histories, meters, **args)
+            before = dict(diagnostics or {})
+            self.assertEqual(build_demand_forecast(histories, legacy, **args), expected)
+            self.assertEqual(diagnostics or {}, before)
+        hours = meter_hours(histories['dish'], now=now)
+        self.assertEqual(component_forecast(hours, legacy[0], now=now, prices=prices),
+                         component_forecast(hours, {}, now=now, prices=prices))
 
     def test_duplicate_or_overlapping_sources_rejected(self):
         now, histories, prices, devices = fixtures()
@@ -221,10 +179,10 @@ class DemandForecastTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'insufficient'):
             build_demand_forecast(histories, devices, total_entity='house', now=now, prices=prices)
 
-    def test_missing_future_prices_use_explicit_historical_fallback(self):
+    def test_missing_future_prices_use_learned_profile(self):
         now, histories, prices, devices = fixtures()
         forecast, _, notes = build_demand_forecast(histories, devices, total_entity='house', now=now, prices=[])
-        self.assertTrue(notes['pump'])
+        self.assertFalse(notes['pump'])
         self.assertEqual(len(forecast), 288)
         self.assertAlmostEqual(sum(w['estimated_kwh'] for w in forecast[:96]), 13.8, places=5)
 

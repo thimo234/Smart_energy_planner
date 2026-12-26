@@ -330,33 +330,29 @@ class DemandIntegrationTest(unittest.TestCase):
             asyncio.run(async_demand_result(c,now+timedelta(minutes=15)))
             self.assertEqual(query.call_count,2)
 
-    def test_temperature_statistics_fill_only_completed_gaps(self):
-        now = fixtures()[0].replace(hour=10, minute=30)
-        hour = now.replace(minute=0)
-        previous = hour - timedelta(hours=1)
-        older = hour - timedelta(hours=2)
+    def test_legacy_temperature_sensor_is_never_read(self):
+        now = fixtures()[0]
         c = coordinator()
-        c.config_entry = SimpleNamespace(data={'weather_entity': 'weather.test',
-            'temperature_history_sensor': 'sensor.outside'}, options={})
-        c.hass = SimpleNamespace(states=SimpleNamespace(get=lambda _: None))
-        c._demand_temperature_cache = ('weather.test', int(now.timestamp()//3600), {previous: 3}, 'ok')
+        c.config_entry = SimpleNamespace(data={'temperature_history_sensor': 'sensor.old'}, options={})
+        c.hass = SimpleNamespace(states=Mock(get=Mock(return_value=None)))
+        query = Mock(return_value={})
+
         async def run(job):
             return job()
-        rows = [{'start': (hour - timedelta(hours=h)).timestamp(), 'mean': v}
-                for h, v in enumerate([8, 7, 0, -3, None, 100, float('nan')])]
-        query = Mock(return_value={'sensor.outside': rows})
+
         with patch.object(demand_coordinator, 'get_instance', return_value=SimpleNamespace(async_add_executor_job=run)), \
+             patch.object(demand_coordinator.history, 'get_significant_states', return_value={}, create=True) as recorder, \
              patch.dict(sys.modules, {'homeassistant.components.recorder.statistics':
                  SimpleNamespace(statistics_during_period=query)}):
-            for _ in range(2):
+            for weather in (None, 'weather.test'):
+                c.config_entry.data['weather_entity'] = weather
                 observed, _, sources = asyncio.run(demand_coordinator.async_weather_inputs(c, now))
-                self.assertEqual(observed, {previous: 3, older: 0, older - timedelta(hours=1): -3})
-                self.assertEqual(sources['temperature_statistics_added'], 2)
-            query.assert_called_once()
-            self.assertEqual(query.call_args.args[-2:], ({'temperature': '°C'}, {'mean'}))
-            c.config_entry.data['temperature_history_sensor'] = 'sensor.other'
-            query.side_effect = RuntimeError('unavailable')
-            self.assertEqual(asyncio.run(demand_coordinator.async_weather_inputs(c, now))[0], {previous: 3})
+                query.assert_not_called()
+                self.assertEqual(observed, {})
+                self.assertNotIn('temperature_history_sensor', sources)
+                self.assertNotIn('temperature_statistics', sources)
+        self.assertEqual(recorder.call_args.args[3], ['weather.test'])
+        self.assertTrue(all(call.args == ('weather.test',) for call in c.hass.states.get.call_args_list))
 
     def test_completed_observations_override_overlapping_provider_forecast(self):
         now = fixtures()[0].replace(hour=10, minute=30)
@@ -365,7 +361,7 @@ class DemandIntegrationTest(unittest.TestCase):
         c = coordinator()
         c.config_entry = SimpleNamespace(data={'weather_entity':'weather.test',
             'outdoor_temperature_sensor':'sensor.temp'}, options={})
-        states = {'weather.test':SimpleNamespace(state='sunny', attributes={
+        states = {'weather.test':SimpleNamespace(state='sunny', last_updated=now, attributes={
             'supported_features':2, 'temperature_unit':'°C', 'temperature':8}),
             'sensor.temp':SimpleNamespace(state='50', attributes={'unit_of_measurement':'°F'})}
         service = AsyncMock(return_value={'weather.test':{'forecast':[
@@ -373,7 +369,17 @@ class DemandIntegrationTest(unittest.TestCase):
             for h in range(24) if h != 10]}})
         c.hass = SimpleNamespace(states=SimpleNamespace(get=states.get),
                                  services=SimpleNamespace(async_call=service))
-        c._demand_temperature_cache = ('weather.test', int(now.timestamp()//3600), observed, 'ok')
+        rows = [SimpleNamespace(last_updated=start+h*timedelta(hours=1), state='sunny',
+                                attributes={'temperature': 5, 'temperature_unit': '°C'})
+                for h in range(11)]
+
+        async def run(job):
+            return job()
+
+        self.enterContext(patch.object(demand_coordinator, 'get_instance',
+                                       return_value=SimpleNamespace(async_add_executor_job=run)))
+        self.enterContext(patch.object(demand_coordinator.history, 'get_significant_states',
+                                       return_value={'weather.test': rows}, create=True))
         history, combined, sources = asyncio.run(demand_coordinator.async_weather_inputs(c,now))
         self.assertEqual(history, observed)
         self.assertEqual(combined[start], 5)
@@ -382,9 +388,8 @@ class DemandIntegrationTest(unittest.TestCase):
         self.assertNotIn(start+timedelta(hours=10), history)
         self.assertEqual(sources['current_hour'], 'weather_entity')
         # A missing completed hour must not be fabricated from current weather.
-        del observed[start+timedelta(hours=9)]
-        c._demand_weather_cache = ('weather.test', int(now.timestamp()//3600), {
-            start+timedelta(hours=h):20 for h in range(11,24)})
+        rows.pop()
+        del c._demand_temperature_cache
         _, combined, _ = asyncio.run(demand_coordinator.async_weather_inputs(c,now))
         self.assertNotIn(start+timedelta(hours=9), combined)
 
@@ -487,6 +492,6 @@ class DemandIntegrationTest(unittest.TestCase):
             first = asyncio.run(async_demand_result(c, now))
             again = asyncio.run(async_demand_result(c, now+timedelta(minutes=15)))
             self.assertEqual(query.call_count,1)
-        self.assertEqual(first.status, 'ready_with_warnings')
+        self.assertEqual(first.status, 'ready')
         self.assertEqual(first.estimated_total_home_demand_kwh,13.8)
         self.assertEqual(len(again.estimated_hourly_home_demand),288)

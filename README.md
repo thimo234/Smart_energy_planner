@@ -38,39 +38,22 @@ From this household, add one or more config subentries:
 
 - `Battery planner`: battery identity, capacity, SOC, power and cycle/profit policy.
 - `Price window planner`: cheapest or most expensive windows, duration and peak policy. All price-window planners in the household appear together under one shared subentry, while each retains its own settings and schedule. Use the group's reconfigure action to edit, add or remove an individual planner; adding another price-window planner from the normal subentry menu also adds it to this group.
-- `Consumption forecast`: device energy meters, learned/fixed/cheap-start timing and forecast settings.
+- `Consumption forecast`: select the energy meters. The planner learns each device's behaviour from history, including meters added later.
 
-Shared sources are inherited and do not appear again in the child forms. Changing household sources reloads its planners. An unavailable child does not prevent healthy siblings from starting. This is shared configuration and source acquisition, not a new joint optimizer or automatic switching of physical appliances. Consumption device rules remain under the consumption-forecast subentry; they are not standalone appliance controllers.
+Shared sources are inherited and do not appear again in the child forms. Changing household sources reloads its planners. An unavailable child does not prevent healthy siblings from starting. The forecast does not switch physical appliances or change automations.
 
-### Mixed heating and price response
+### Automatic appliance behaviour
 
-A heat pump can run during normal/expensive hours as well as cheap hours. In the
-consumption-forecast subentry's **Reconfigure** flow, choose its energy meter,
-select **Start relative to cheapest block**, then set **Price-responsive fraction**
-(`shiftable_fraction`) between 0 and 1. This is per device, not a hardcoded heat-pump
-entity. Use 0 to retain the learned clock-time heating profile; use a value below
-1 only when a partial price response is known. For example, 0.25 retains at least
-75% of every learned quarter-hour's heating demand at its clock time and moves
-only 25% of the learned above-standby curve. Standby itself remains at clock time.
-The example is an assumption, not a recommended or measured fraction.
+No device schedule is required. Old manual start times, weekdays, offsets and
+price fractions are ignored; selected meters are retained. The planner learns
+clock-time and weekday profiles. It tests whether the household's cheap or
+expensive windows improve the forecast for each meter. If the historical test
+fails or the price signals are missing, the learned profile stays in use.
 
-The background shape, standby, excess curve and daily energy are learned from
-completed consumption days. The split is **explicit configuration**, not an
-inference from today's prices: the captured dataset has no archived historical
-prices with which to validate a causal price-response fraction. Schedule notes
-report `configured_price_response` and `historical_price_response_not_fitted`.
-Without a known split, choose **Learn clock time and weekly routine** or fraction
-0 rather than assuming all heating can move to cheap hours.
-
-For a partial response, the shifted excess wraps within the same day, conserving
-daily energy even with fractional offsets and midnight crossings. Missing prices
-and DST-transition days fall back to the learned clock profile. Weather correction
-scales the **whole mixed profile uniformly per day**, preserving normal/expensive
-hour heating and the mix; it never moves the base to cheap hours. This structural
-conservation is regression-tested, not a claim of live intraday prediction accuracy.
-The default fraction is 1 for backward compatibility with existing full-cycle
-schedules; fixed starts and existing non-heating schedules are unchanged. No live
-configuration or device control is changed automatically.
+On the full card, measured consumption and generation use the same smooth
+curve as the forecast, joined at Now when measurements are available. Missing
+intervals remain gaps and measured zero stays visible. Selecting a clock hour
+shows actual and predicted kWh separately, not values sampled from the curve.
 
 ### Shared household sources and contract
 
@@ -119,14 +102,14 @@ together. If several meters cover one installation, select the household only
 once. The dashboard uses the same corrected forecast as the solar device;
 missing or expired forecasts are omitted rather than reported as zero.
 
-Choose an optional weather entity for outdoor temperature history and forecasts.
-The planner reads temperature attributes from Recorder weather states and uses
-Home Assistant's hourly `weather.get_forecasts` API for forecast temperatures.
-Completed observations take precedence over overlapping forecasts; the current
-weather temperature is only used for the current hour, never for past gaps.
-Celsius and Fahrenheit are supported. Weather-dependent training requires enough
-retained weather states; otherwise the consumption model falls back to history
-without weather correction.
+Use the household weather entity for outdoor measurements and hourly forecasts
+(`weather.get_forecasts`). There is no separate temperature sensor setting.
+The planner combines Recorder observations and fresh weather updates, keeping
+up to 28 days of complete hourly measurements locally per household and weather
+entity, including across reloads. Temperatures in Fahrenheit are converted to °C.
+The current reading can supply the current hour, not a missing past hour.
+Forecasts never enter the measurement history. Without enough observations
+the consumption forecast continues without a weather correction.
 
 Historical completed-day component consumption is compared with same-day outdoor
 temperature. A bounded heating-degree correction is enabled **per component**
@@ -136,9 +119,8 @@ more than 10% and 0.05 kWh against the historical baseline. The model bounds
 predicted energy, not the fitted intercept: heating may start below 18 °C.
 This does not multiply
 all appliances by a household-wide temperature factor: a temperature-independent
-dishwasher keeps
-its own learned/scheduled forecast. Fixed/cheap-start components retain their
-schedule; only a validated component's daily energy changes, by at most 50%.
+dishwasher keeps its own learned forecast. Only a validated component's
+daily energy changes, by at most 50%.
 Days with missing temperature coverage (including incomplete future forecasts)
 use the existing component forecast, never zero demand. DST transition days are
 excluded from the 24-hour daily fit rather than compressed or duplicated.
@@ -149,14 +131,14 @@ today's remainder from adjustment; missing device hours are not assumed zero.
 A separate intraday adjustment uses at least three **completed** observed hours,
 with at least 0.3 kWh of expected consumption. It adjusts only future hours today,
 by at most 20%, only for the aggregate/unassigned learned household component;
-it does not rescale individually scheduled appliances. Recorder energy and
+it does not rescale individual appliance profiles. Recorder energy and
 temperature caches refresh on each completed-hour boundary.
 
 When the same household has one unambiguous cheap and/or peak window sensor,
 `demand_accuracy` reports `price_response` for each configured appliance meter
 and for `remaining_home` when available. New meters are checked automatically,
 even without a household total. `matched_signals` describes observed behaviour,
-not proof that using it improves predictions. Explicit schedules take precedence.
+not proof that using it improves predictions.
 
 The model compares the same local hours on up to 28 recent days, weighting
 recency, day type and available temperature. A chronological replay compares
@@ -490,13 +472,7 @@ Wh/kWh meters (`total` or `total_increasing`), not W/kW power sensors.
   remainder after subtracting their measured consumption; it never adds the
   full household total on top of the appliances. Without a household meter,
   the forecast covers only the selected appliances.
-- For each appliance, choose learned clock-time/week patterns, a fixed start,
-  or an offset from the cheapest contiguous price block. Select active weekdays
-  for explicitly scheduled appliances. The price block duration and whole-hour
-  starts are configurable. A price sensor is required for price-based timing.
-- Example: five-hour block, dishwasher offset **0**, heat pump offset **2**,
-  cooking fixed at **17:30**. This predicts consumption; it does not switch
-  appliances or change their existing automations.
+- Device timing and price response are learned automatically (see above).
 - Energy and the shape/duration of the active profile come from Recorder. At
   least two complete usable days are needed for every component, including
   the remainder. The previous 28 days are read once an hour; a repeated weekday
@@ -506,7 +482,6 @@ Wh/kWh meters (`total` or `total_increasing`), not W/kW power sensors.
   counts in both groups. The blend must cut mean absolute daily energy error
   by more than 10% on the last seven complete days, using only earlier days
   for each prediction. Otherwise the original pattern stays in use.
-  Scheduled profiles are aligned using the first active historical hour.
   Multiple cycles, changing heating demand and hourly source resolution limit
   the accuracy; quarter-hour output does not imply quarter-hour measurements.
 - If future prices are unknown, the affected appliance keeps its historical

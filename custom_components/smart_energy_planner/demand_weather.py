@@ -4,6 +4,7 @@ Validation uses historical observed weather, not archived forecasts: its errors
 measure model fit out of sample, not the accuracy of the weather provider.
 """
 from collections import defaultdict
+from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
 import math
 from statistics import fmean
@@ -11,7 +12,29 @@ from statistics import fmean
 from .demand_forecast import _days, _samples
 
 
+HISTORY_WINDOW = timedelta(days=28)
+MAX_OBSERVATION_GAP = timedelta(minutes=75)
+
+
+def restored_temperatures(data, hour):
+    """Accept only complete UTC hours from our own °C store."""
+    observed = {}
+    for key, raw in data.items():
+        try:
+            at = datetime.fromisoformat(key)
+        except (ValueError, TypeError):
+            continue
+        value = temperature_c(raw, '°C')
+        if (value is not None and at.tzinfo == timezone.utc
+                and not (at.minute or at.second or at.microsecond)
+                and hour - HISTORY_WINDOW <= at < hour):
+            observed[at] = value
+    return observed
+
+
 def temperature_c(value, unit):
+    if isinstance(value, bool):
+        return None
     try:
         value = float(value)
         if unit in ('°F', 'F'):
@@ -19,43 +42,51 @@ def temperature_c(value, unit):
         elif unit not in ('°C', 'C'):
             return None
         return value if math.isfinite(value) and -80 <= value <= 60 else None
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
 
 
-def temperature_statistics_hours(rows, *, now):
-    """Map only completed Recorder hour means in °C to UTC instants."""
-    observed = {}
-    end = int(now.timestamp() // 3600) * 3600
-    for row in rows:
-        start = row.get('start')
-        value = temperature_c(row.get('mean'), '°C')
-        if (value is not None and isinstance(start, (float, int))
-                and end - 28*86400 <= start < end and start % 3600 == 0):
-            observed[datetime.fromtimestamp(start, timezone.utc)] = value
-    return observed
+def temperature_points(states, *, now):
+    """Use actual update times; invalid measurements interrupt coverage."""
+    points = {}
+    now = now.astimezone(timezone.utc)
+    for state in states:
+        at = getattr(state, 'last_updated', None)
+        if not isinstance(at, datetime) or at.tzinfo is None:
+            continue
+        at = at.astimezone(timezone.utc)
+        if at > now:
+            continue
+        attrs = getattr(state, 'attributes', None)
+        if not isinstance(attrs, Mapping) or getattr(state, 'state', None) in (None, 'unknown', 'unavailable'):
+            points[at] = None
+        else:
+            points[at] = temperature_c(attrs.get('temperature'), attrs.get('temperature_unit'))
+    return points
 
 
 def temperature_hours(states, *, now):
+    return observed_hours(temperature_points(states, now=now), now=now)
+
+
+def observed_hours(points, *, now):
     """Time-weight observed states; require full hours and gaps <=75 minutes."""
-    points = {s.last_updated.astimezone(timezone.utc):
-              temperature_c(s.attributes.get('temperature'), s.attributes.get('temperature_unit'))
-              if s.state not in ('unknown', 'unavailable') else None
-              for s in states if s.last_updated <= now}
-    weighted, coverage = defaultdict(float), defaultdict(float)
-    for (a, value), (b, _) in zip(sorted(points.items()), sorted(points.items())[1:]):
-        if value is None or not 0 < (b-a).total_seconds() <= 4500:
+    current = now.astimezone(timezone.utc).replace(minute=0, second=0, microsecond=0)
+    weighted, coverage = defaultdict(float), defaultdict(timedelta)
+    ordered = sorted((t, v) for t, v in points.items() if t <= now)
+    for (a, value), (b, _) in zip(ordered, ordered[1:]):
+        if value is None or b-a > MAX_OBSERVATION_GAP:
             continue
         cursor = a
         while cursor < b:
             hour = cursor.replace(minute=0, second=0, microsecond=0)
             end = min(b, hour+timedelta(hours=1))
-            seconds = (end-cursor).total_seconds()
-            weighted[hour] += value*seconds
-            coverage[hour] += seconds
+            duration = end - cursor
+            weighted[hour] += value * duration.total_seconds()
+            coverage[hour] += duration
             cursor = end
-    return {h: weighted[h]/coverage[h] for h in coverage
-            if coverage[h] >= 3599.99 and h+timedelta(hours=1) <= now}
+    return {h: weighted[h] / 3600 for h, covered in coverage.items()
+            if covered == timedelta(hours=1) and current - HISTORY_WINDOW <= h < current}
 
 
 def forecast_temperatures(rows, unit):

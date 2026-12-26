@@ -354,6 +354,38 @@ class FlowContractTest(unittest.IsolatedAsyncioTestCase):
         self.home.subentries.pop('pv')
         self.assertEqual(a.data['solar_subentry_id'], 'pv')
         self.assertNotIn('solcast_today_sensor', a.data)
+
+    async def test_meter_only_creation_and_edit_preserve_unavailable_devices(self):
+        flow = self.module.SmartEnergyPlannerConfigFlow()
+        flow.hass = self.hass
+        self.add_meter('sensor.dish')
+        self.add_meter('sensor.pump')
+        meters = ['sensor.dish', 'sensor.pump']
+        data = dict(planner_name='House', home_consumption_energy_sensor='sensor.house',
+                    demand_energy_sensors=meters)
+        result = await flow.async_step_user(data)
+        self.assertEqual(result['type'], 'create_entry')
+        self.assertEqual(result['data']['demand_devices'], [dict(entity_id=m) for m in meters])
+        self.home.data.update(demand_devices=[dict(entity_id='sensor.missing', timing='fixed',
+                                                   start_time='04:00')], temperature_history_sensor='sensor.temp')
+        options = self.module.SmartEnergyPlannerOptionsFlow()
+        options.hass, options.config_entry = self.hass, self.home
+        form = await options.async_step_init()
+        meter = next(k for k in form['data_schema'].schema if k.schema == 'demand_energy_sensors')
+        self.assertEqual(meter.default, ['sensor.missing'])
+        updated = ['sensor.missing', 'sensor.pump']
+        saved = await options.async_step_init({**data, 'demand_energy_sensors': updated})
+        self.assertEqual(saved['data']['demand_devices'], [dict(entity_id=m) for m in updated])
+        self.assertNotIn('temperature_history_sensor', saved['data'])
+
+    def test_translations_have_no_manual_device_steps_or_temperature_sensor(self):
+        import json
+        for name in ('strings.json', 'translations/en.json', 'translations/nl.json'):
+            texts = json.loads((ROOT / name).read_text())
+            for field in ('device_schedule', 'timing', 'weekdays', 'shiftable_fraction',
+                          'offset_hours', 'temperature_history_sensor'):
+                self.assertFalse(f'"{field}":' in json.dumps(texts), (name, field))
+
     async def test_household_create_and_options_share_the_same_source_schema(self):
         flow = self.module.SmartEnergyPlannerConfigFlow()
         flow.hass = self.hass
@@ -462,7 +494,20 @@ class FlowContractTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('price_sensor', result['data'])
         self.hass.config_entries.async_update_entry.assert_not_called()
 
-    async def test_demand_child_uses_shared_total_and_retains_device_wizard(self):
+    async def test_reconfigure_pre_selector_demand_child_keeps_its_meter(self):
+        self.add_meter('sensor.pump')
+        child = sub('a', 'demand', demand_devices=[dict(entity_id='sensor.pump', timing='fixed')])
+        self.home.subentries['a'] = child
+        flow = self.flow('demand')
+        flow.context = {'subentry_id': 'a'}
+        form = await flow.async_step_reconfigure()
+        meter = next(k for k in form['data_schema'].schema if k.schema == 'demand_energy_sensors')
+        self.assertEqual(meter.default, ['sensor.pump'])
+        result = await flow.async_step_configure(dict(planner_name='Test', demand_energy_sensors=meter.default))
+        self.assertEqual(result['reason'], 'reconfigure_successful')
+        self.assertEqual(child.data['demand_devices'], [dict(entity_id='sensor.pump')])
+
+    async def test_demand_child_uses_shared_total_without_a_device_wizard(self):
         flow = self.flow('demand')
         result = await flow.async_step_configure({'planner_name': 'Consumption', 'demand_energy_sensors': []})
         self.assertEqual(result['type'], 'create_entry')

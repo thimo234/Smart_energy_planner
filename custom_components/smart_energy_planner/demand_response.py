@@ -255,7 +255,7 @@ def _gain(replay):
             all(v['after_mae_kwh'] < v['before_mae_kwh'] for v in replay.values()))
 
 
-def adjust(profile, days, switches, observed, now, *, device=False, scheduled=False):
+def adjust(profile, days, switches, observed, now, *, device=False):
     weight = 1.5 if device else 1.
     days = {d: v for d, v in days.items() if d < now.date()}
     temps = defaultdict(list)
@@ -267,9 +267,6 @@ def adjust(profile, days, switches, observed, now, *, device=False, scheduled=Fa
     cache = {}
     info = {'replay': {}, 'shifted_kwh': 0., 'status': 'insufficient_signal'}
     info['matched_signals'] = [k for k in switches if _fit(k, now.date(), days, exposure, temperatures)]
-    if scheduled:
-        info['status'] = 'scheduled'
-        return profile, info
     result = dict(profile)
     by_day = defaultdict(list)
     for t in sorted(profile):

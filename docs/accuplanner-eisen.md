@@ -1,5 +1,13 @@
 # Eisen aan de accuplanner
 
+## Doorlopende meetlijn en automatisch leren (26 december 2026, 0.2.47)
+
+Deze eisen vervangen de eerdere handmatige apparaatschema’s en de aparte temperatuursensor uit 0.2.46. De grote kaart tekent meetwaarden en prognose met dezelfde vloeiende lijn. Het laatste meetpunt sluit bij ‘Nu’ aan op de prognose, ook bij normale vertraging binnen één verversingsinterval. Alleen de tekening sluit aan: de gemeten kWh worden niet aangevuld. Echte gaten blijven open en nul blijft zichtbaar. De uurselectie houdt meting en prognose gescheiden.
+
+Voor elk apparaat volstaat de energiemeter. Oude handmatige starttijden, weekdagen en prijsregels hebben geen invloed meer. De integratie leert tijd- en weekpatronen en toetst per meter of de goedkope en dure uren van het huishouden de voorspelling verbeteren. Bij onvoldoende bewijs blijft het aangeleerde basisprofiel behouden. Dit stuurt geen fysieke apparaten aan.
+
+De gedeelde weerentiteit levert temperatuurmetingen en uurverwachtingen. Bewaar per huishouden en weerbron maximaal 28 dagen afgesloten meeturen, ook na herladen. Vul gaten nooit met een verwachting of de actuele temperatuur. De bestaande validatiedrempel voor temperatuurinvloed blijft gelden. Controle op de eigen installatie en het opbouwen van de historie volgen pas na installatie; de accustrategie wijzigt niet.
+
 ## Gemeten historie en temperatuur (26 december 2026, 0.2.46)
 
 De grote kaart toont tot ‘Nu’ gemeten huisverbruik en zonneopbrengst als gemiddeld vermogen per klokuur (kW), voor het lopende uur alleen over het gemeten deel. Een echte nul blijft zichtbaar; ontbrekende metingen blijven gaten. Vanaf ‘Nu’ verschijnt de prognose. Bij selectie blijven de gemeten kWh en de prognose voor het hele klokuur afzonderlijk beschikbaar.

@@ -6,9 +6,6 @@ from datetime import datetime, timedelta, timezone
 import math
 from statistics import fmean
 
-from .battery_forecast import _optional_window_price
-from .price_helpers import select_contiguous_price_window
-
 
 def statistics_hours(rows, *, now):
     """Convert consecutive Recorder hourly sums (requested in kWh) to energy.
@@ -119,130 +116,30 @@ def _samples(days, day):
 
 
 def component_forecast(hours, rule, *, now, prices, days=3, duration=5, whole_hour=True):
-    """Learn energy and duration; only the schedule is supplied by the user.
+    """Learn local clock and weekday profiles from complete measured days.
 
-    A scheduled device's first sustained active hour is the historical anchor.
-    Standby stays at its clock time; the mean excess curve moves with the anchor.
-    This is an estimate from hourly energy, not cycle detection or device control.
-    A cheap rule with shiftable_fraction < 1 retains a learned clock-time base
-    and shifts only that configured share of excess, conserving each day's energy.
-    The split is not a learned causal price response without archived prices.
+    Legacy rule and price arguments are accepted for compatibility only. Any
+    price response is learned separately from observed switch history.
     """
-    timing = rule.get('timing', 'learned')
-    try:
-        fraction = float(rule.get('shiftable_fraction', 1)) if timing == 'cheap' else 1.0
-        if not math.isfinite(fraction) or not 0 <= fraction <= 1:
-            raise ValueError
-    except (TypeError, ValueError) as err:
-        raise ValueError('invalid_shiftable_fraction') from err
     history = {d: v for d, v in _days(hours, now.tzinfo).items() if d < now.date()}
     if len(history) < 2:
         raise ValueError(f'insufficient_history: {len(history)} complete days from {len(hours)} hourly values; at least 2 complete days required')
     start = now.replace(hour=0, minute=0, second=0, microsecond=0)
-    # UTC grid preserves physical duration across DST changes.
-    finish = start+timedelta(days=days)
-    grid = []
-    cursor = start.astimezone(timezone.utc)
-    while cursor < finish:
-        grid.append(cursor)
-        cursor += timedelta(minutes=15)
-    result = {t: 0.0 for t in grid}
-    warnings = []
-
-    def distribute(a, b, energy):
-        seconds = b.timestamp()-a.timestamp()
-        if seconds <= 0:
-            return
-        for t in grid:
-            overlap = max(0.0, min(b.timestamp(), t.timestamp()+900)-max(a.timestamp(), t.timestamp()))
-            result[t] += energy*overlap/seconds
-
-    # Include yesterday's scheduled tail when it crosses midnight.
-    for offset in range(-1, days):
-        day_start = start+timedelta(days=offset)
-        day_end = day_start+timedelta(days=1)
+    result = {}
+    for offset in range(days):
+        day_start = start + timedelta(days=offset)
         samples = _samples(history, day_start.date())
-        if not samples:
-            raise ValueError('insufficient_history')
-        clock_profile = [fmean(v[h] for v in samples) for h in range(24)]
-        timing = rule.get('timing', 'learned')
-        anchor = None
-        if timing == 'fixed':
-            hh, mm = map(int, rule.get('start_time', '17:30:00').split(':')[:2])
-            anchor = day_start.replace(hour=hh, minute=mm)
-        elif timing == 'cheap':
-            selected = select_contiguous_price_window(prices, now=day_start,
-                duration_hours=duration, cheapest=True, whole_hour_start=whole_hour)
-            if selected:
-                a, b = datetime.fromisoformat(selected['start']), datetime.fromisoformat(selected['end'])
-                if _optional_window_price(start=a, end=b, windows=prices) is not None:
-                    anchor = a+timedelta(hours=float(rule.get('offset_hours', 0)))
-            if anchor is None and offset >= 0:
-                warnings.append(f'{day_start.date()}: historical_schedule_fallback')
-        weekdays = rule.get('weekdays', list(range(7)))
-        if timing != 'learned' and day_start.weekday() not in weekdays:
-            clock_profile = [min(v) for v in samples]
-            clock_profile = [fmean(clock_profile)]*24
-            anchor = None
-        if fraction < 1:
-            # A mixed continuous load is not an appliance cycle. Keep its learned
-            # clock-time heating base (not merely its minimum/standby draw).
-            # The fraction is explicit configuration, NOT inferred price causality:
-            # current/future prices cannot identify historical price response.
-            if offset < 0:
-                continue
-            day_end = day_start + timedelta(days=1)
-            seconds = day_end.timestamp() - day_start.timestamp()
-            if seconds != 86400:
-                anchor = None
-                warnings.append(f'{day_start.date()}: mixed_schedule_dst_clock_fallback')
-            if anchor is None or fraction == 0:
-                for h, value in enumerate(clock_profile):
-                    a = day_start + timedelta(hours=h)
-                    distribute(a, a + timedelta(hours=1), value)
-                continue
-            warnings.append(f'{day_start.date()}: configured_price_response; shiftable_fraction={fraction:g}; historical_price_response_not_fitted')
-            for h, value in enumerate(clock_profile):
-                a = day_start + timedelta(hours=h)
-                distribute(a, a + timedelta(hours=1), (1-fraction)*value)
-        if anchor is None:
-            if offset >= 0:
-                for h, value in enumerate(clock_profile):
-                    a = day_start+timedelta(hours=h)
-                    distribute(a, a+timedelta(hours=1), value)
-            continue
-        bases = [min(v) for v in samples]
-        base = fmean(bases)
-        shape = [0.0]*24
-        for values, baseline in zip(samples, bases):
-            excess = [max(0, v-baseline) for v in values]
-            active = next((h for h, v in enumerate(excess) if v > max(.05, baseline*.5)), None)
-            if active is None:
-                # Low-amplitude days retain their measured energy at clock time.
-                base += sum(excess)/24/len(samples)
-                continue
-            for h, value in enumerate(excess):
-                shape[(h-active) % 24] += value/len(samples)
-        if offset >= 0:
-            for h in range(24):
-                a = day_start+timedelta(hours=h)
-                distribute(a, a+timedelta(hours=1), base*fraction)
-        for h, value in enumerate(shape):
-            a = anchor+timedelta(hours=h)
-            if fraction < 1:
-                # Wrap only the responsive portion inside this forecast day.
-                # Fractional offsets keep exact quarter-hour overlap and energy;
-                # no borrowed tail from a day with a different learned total.
-                utc_start = day_start.astimezone(timezone.utc)
-                a = utc_start + timedelta(seconds=(a.timestamp()-utc_start.timestamp()) % 86400)
-                b = a + timedelta(hours=1)
-                end = day_end.astimezone(timezone.utc)
-                distribute(a, min(b, end), value*fraction*min(1, (end-a).total_seconds()/3600))
-                if b > end:
-                    distribute(utc_start, utc_start+(b-end), value*fraction*(b-end).total_seconds()/3600)
-            else:
-                distribute(a, a+timedelta(hours=1), value)
-    return result, warnings
+        for h, values in enumerate(zip(*samples)):
+            # Split the local hour over its physical quarters (including DST folds).
+            local = day_start + timedelta(hours=h)
+            a = local.astimezone(timezone.utc)
+            b = (local + timedelta(hours=1)).astimezone(timezone.utc)
+            quarters = (b-a) // timedelta(minutes=15)
+            if quarters > 0:
+                energy = fmean(values) / quarters
+                for q in range(quarters):
+                    result[a + timedelta(minutes=15*q)] = energy
+    return result, []
 
 
 def build_demand_forecast(histories, devices, *, total_entity, now, prices,
@@ -254,7 +151,7 @@ def build_demand_forecast(histories, devices, *, total_entity, now, prices,
     hours = {entity: meter_hours(states, now=now) for entity, states in histories.items()}
     for entity, rows in (hourly_statistics or {}).items():
         hours.setdefault(entity, {}).update(statistics_hours(rows, now=now))
-    rules = list(devices)
+    entities = list(ids)
     accounting_warning = None
     total_only = False
     if total_entity:
@@ -288,19 +185,19 @@ def build_demand_forecast(histories, devices, *, total_entity, now, prices,
             else:
                 # The confirmed whole-house meter already includes all devices.
                 # Use it alone, preserving measured demand without double counting.
-                rules = [{'entity_id': total_entity, 'timing': 'learned'}]
+                entities = [total_entity]
                 total_only = True
-                accounting_warning += '; household_total_only fallback; device schedules omitted'
+                accounting_warning += '; household_total_only fallback; device profiles omitted'
         if not total_only:
             hours['remaining_home'] = {t: max(0, v) for t, v in residual.items()}
-            rules.append({'entity_id': 'remaining_home', 'timing': 'learned'})
-    if not rules:
+            entities.append('remaining_home')
+    if not entities:
         raise ValueError('no_energy_sources')
     components, aggregate, warnings = {}, defaultdict(float), {}
     if accounting_warning:
         warnings['energy_accounting'] = [accounting_warning]
-    for rule in rules:
-        entity = rule['entity_id']
+    for entity in entities:
+        rule = {'entity_id': entity}
         try:
             profile, notes = component_forecast(hours[entity], rule, now=now, prices=prices,
                                                 duration=duration, whole_hour=whole_hour)
@@ -315,8 +212,7 @@ def build_demand_forecast(histories, devices, *, total_entity, now, prices,
         if not total_only and (switches or diagnostics is not None):
             from .demand_response import adjust
             profile, response = adjust(profile, _days(hours[entity], now.tzinfo), switches or {},
-                                       temperature_history or {}, now, device=entity != 'remaining_home',
-                                       scheduled=rule.get('timing', 'learned') != 'learned')
+                                       temperature_history or {}, now, device=entity != 'remaining_home')
 
             if diagnostics is not None:
                 diagnostics[entity]['price_response'] = response

@@ -26,7 +26,6 @@
           "price_sensor": "Energieprijs sensor",
           "export_price_sensor": "Terugleverprijs sensor",
           "weather_entity": "Weersverwachting (optioneel, per uur)",
-          "temperature_history_sensor": "Buitentemperatuur voor historische uurmetingen (optioneel)",
           "price_resolution": "Prijsinterval energiecontract",
           "home_consumption_energy_sensor": "Totaal zelf gebruikte energie (Wh of kWh)",
           "demand_energy_sensors": "Energiemeters van apparaten",
@@ -36,7 +35,8 @@
           "export_price_tax_deduction": "Belastingaftrek terugleverprijs (EUR/kWh)"
         },
         "data_description": {
-          "export_price_tax_deduction": "Alleen bij een lege terugleversensor of dezelfde sensor als de importprijs: terugleverprijs = importprijs min dit bedrag. 0,11 betekent 11 cent/kWh; 0 schakelt de aftrek uit. Gebruik een importprijs inclusief belasting. Een aparte terugleversensor wordt niet aangepast."
+          "export_price_tax_deduction": "Alleen bij een lege terugleversensor of dezelfde sensor als de importprijs: terugleverprijs = importprijs min dit bedrag. 0,11 betekent 11 cent/kWh; 0 schakelt de aftrek uit. Gebruik een importprijs inclusief belasting. Een aparte terugleversensor wordt niet aangepast.",
+          "demand_energy_sensors": "Kies Wh/kWh-tellers (total of total_increasing), geen vermogenssensoren. De planner leert per apparaat op welke tijden en weekdagen het stroom gebruikt en hoe het reageert op goedkope en dure prijsblokken. De optionele totaalmeter omvat deze apparaten; alleen het restverbruik wordt erbij geteld."
         }
       },
       "configure": {
@@ -51,7 +51,6 @@
           "battery_discharge_power_sensor": "Actueel ontlaadvermogen (optioneel, W)",
           "battery_discharged_energy_sensor": "Totale ontlading accu (optioneel, kWh; stap ≤ 0,1, vertraging ≤ 60 s)",
           "weather_entity": "Weersverwachting (optioneel, per uur)",
-          "temperature_history_sensor": "Buitentemperatuur voor historische uurmetingen (optioneel)",
           "total_energy_sensor": "Totale energieverbruik sensor",
           "price_resolution": "Prijsinterval energiecontract",
           "price_window_type": "Type prijsvenster",
@@ -78,25 +77,8 @@
           "price_peak_min_prominence_percent": "Filter kleine pieken op hoogte boven omliggende dalen als percentage van het dagverschil. Voor de venstergrens: dit percentage tussen het volgende dal en de top (50% is halverwege). 0 schakelt het hoogtefilter uit. Alleen voor dure pieken.",
           "price_window_duration_hours": "Maximale duur voor dure pieken. Kort beide flanken in op basis van de top en het volgende dal. Neem latere lagere toppen boven de grens mee in hetzelfde blok. Actieve starts blijven vast. Goedkope blokken behouden hun vaste duur.",
           "demand_forecast_sensor": "Kies een zelfstandige verbruiksvoorspelling. Deze vervangt de interne verbruiksberekening; de veiligheidsmarge wordt daarna één keer toegepast.",
-          "demand_energy_sensors": "Selecteer Wh/kWh-tellers (total of total_increasing), geen vermogenssensoren. De optionele totaalmeter omvat deze apparaten; alleen het restverbruik wordt erbij geteld.",
+          "demand_energy_sensors": "Kies Wh/kWh-tellers (total of total_increasing), geen vermogenssensoren. De planner leert per apparaat op welke tijden en weekdagen het stroom gebruikt en hoe het reageert op goedkope en dure prijsblokken. De optionele totaalmeter omvat deze apparaten; alleen het restverbruik wordt erbij geteld.",
           "price_peak_min_duration_minutes": "Kortere toekomstige piekblokken worden overgeslagen, niet verlengd. Standaard 60 minuten; 0 schakelt dit filter uit. Een lopend blok blijft behouden. Alleen voor dure prijspieken."
-        }
-      },
-      "device": {
-        "title": "Apparaatverbruik",
-        "description": "Instellingen voor {entity}. Energie en duur worden uit de historie geleerd. Een vaste start of prijsblok verplaatst het geleerde profiel; dit schakelt geen apparaten. Kies voor continue verwarming een prijsresponsief aandeel onder 1 om de overige klokgebonden basis te behouden; 0 schakelt verschuiving uit. Dit aandeel is ingesteld, niet uit actuele prijzen afgeleid.",
-        "data": {
-          "timing": "Startwijze"
-        }
-      },
-      "device_schedule": {
-        "title": "Apparaatverbruik",
-        "description": "Instellingen voor {entity}. Energie en duur worden uit de historie geleerd. Een vaste start of prijsblok verplaatst het geleerde profiel; dit schakelt geen apparaten. Kies voor continue verwarming een prijsresponsief aandeel onder 1 om de overige klokgebonden basis te behouden; 0 schakelt verschuiving uit. Dit aandeel is ingesteld, niet uit actuele prijzen afgeleid.",
-        "data": {
-          "start_time": "Vaste starttijd",
-          "offset_hours": "Uren na begin goedkoopste blok",
-          "shiftable_fraction": "Prijsresponsief aandeel (0 = klokprofiel, 1 = volledige verschuiving)",
-          "weekdays": "Actieve weekdagen"
         }
       }
     },
@@ -106,7 +88,6 @@
     "error": {
       "duplicate_energy_source": "Dezelfde meter is meermaals geselecteerd.",
       "no_energy_sources": "Selecteer een totaalmeter of apparaatmeters.",
-      "price_sensor_required": "Selecteer eerst een prijssensor voor een goedkoop prijsblok.",
       "demand_source_required": "Selecteer een totaalmeter of verbruiksvoorspelling.",
       "unsupported_energy_meter": "Kies een beschikbare energieteller met eenheid Wh of kWh en state_class total of total_increasing."
     }
@@ -125,7 +106,6 @@
           "battery_discharge_power_sensor": "Actueel ontlaadvermogen (optioneel, W)",
           "battery_discharged_energy_sensor": "Totale ontlading accu (optioneel, kWh; stap ≤ 0,1, vertraging ≤ 60 s)",
           "weather_entity": "Weersverwachting (optioneel, per uur)",
-          "temperature_history_sensor": "Buitentemperatuur voor historische uurmetingen (optioneel)",
           "total_energy_sensor": "Totale energieverbruik sensor",
           "home_consumption_energy_sensor": "Totaal zelf gebruikte energie (Wh of kWh)",
           "price_resolution": "Prijsinterval energiecontract",
@@ -154,25 +134,8 @@
           "price_peak_min_prominence_percent": "Filter kleine pieken op hoogte boven omliggende dalen als percentage van het dagverschil. Voor de venstergrens: dit percentage tussen het volgende dal en de top (50% is halverwege). 0 schakelt het hoogtefilter uit. Alleen voor dure pieken.",
           "price_window_duration_hours": "Maximale duur voor dure pieken. Kort beide flanken in op basis van de top en het volgende dal. Neem latere lagere toppen boven de grens mee in hetzelfde blok. Actieve starts blijven vast. Goedkope blokken behouden hun vaste duur.",
           "demand_forecast_sensor": "Kies een zelfstandige verbruiksvoorspelling. Deze vervangt de interne verbruiksberekening; de veiligheidsmarge wordt daarna één keer toegepast.",
-          "demand_energy_sensors": "Selecteer Wh/kWh-tellers (total of total_increasing), geen vermogenssensoren. De optionele totaalmeter omvat deze apparaten; alleen het restverbruik wordt erbij geteld.",
+          "demand_energy_sensors": "Kies Wh/kWh-tellers (total of total_increasing), geen vermogenssensoren. De planner leert per apparaat op welke tijden en weekdagen het stroom gebruikt en hoe het reageert op goedkope en dure prijsblokken. De optionele totaalmeter omvat deze apparaten; alleen het restverbruik wordt erbij geteld.",
           "price_peak_min_duration_minutes": "Kortere toekomstige piekblokken worden overgeslagen, niet verlengd. Standaard 60 minuten; 0 schakelt dit filter uit. Een lopend blok blijft behouden. Alleen voor dure prijspieken."
-        }
-      },
-      "device": {
-        "title": "Apparaatverbruik",
-        "description": "Instellingen voor {entity}. Energie en duur worden uit de historie geleerd. Een vaste start of prijsblok verplaatst het geleerde profiel; dit schakelt geen apparaten. Kies voor continue verwarming een prijsresponsief aandeel onder 1 om de overige klokgebonden basis te behouden; 0 schakelt verschuiving uit. Dit aandeel is ingesteld, niet uit actuele prijzen afgeleid.",
-        "data": {
-          "timing": "Startwijze"
-        }
-      },
-      "device_schedule": {
-        "title": "Apparaatverbruik",
-        "description": "Instellingen voor {entity}. Energie en duur worden uit de historie geleerd. Een vaste start of prijsblok verplaatst het geleerde profiel; dit schakelt geen apparaten. Kies voor continue verwarming een prijsresponsief aandeel onder 1 om de overige klokgebonden basis te behouden; 0 schakelt verschuiving uit. Dit aandeel is ingesteld, niet uit actuele prijzen afgeleid.",
-        "data": {
-          "start_time": "Vaste starttijd",
-          "offset_hours": "Uren na begin goedkoopste blok",
-          "shiftable_fraction": "Prijsresponsief aandeel (0 = klokprofiel, 1 = volledige verschuiving)",
-          "weekdays": "Actieve weekdagen"
         }
       }
     },
@@ -182,7 +145,6 @@
     "error": {
       "duplicate_energy_source": "Dezelfde meter is meermaals geselecteerd.",
       "no_energy_sources": "Selecteer een totaalmeter of apparaatmeters.",
-      "price_sensor_required": "Selecteer eerst een prijssensor voor een goedkoop prijsblok.",
       "demand_source_required": "Selecteer een totaalmeter of verbruiksvoorspelling.",
       "unsupported_energy_meter": "Kies een beschikbare energieteller met eenheid Wh of kWh en state_class total of total_increasing."
     }
@@ -241,33 +203,15 @@
             "price_peak_min_prominence_percent": "Filter kleine pieken op hoogte boven omliggende dalen als percentage van het dagverschil. Voor de venstergrens: dit percentage tussen het volgende dal en de top (50% is halverwege). 0 schakelt het hoogtefilter uit. Alleen voor dure pieken.",
             "price_window_duration_hours": "Maximale duur voor dure pieken. Kort beide flanken in op basis van de top en het volgende dal. Neem latere lagere toppen boven de grens mee in hetzelfde blok. Actieve starts blijven vast. Goedkope blokken behouden hun vaste duur.",
             "demand_forecast_sensor": "Kies een zelfstandige verbruiksvoorspelling. Deze vervangt de interne verbruiksberekening; de veiligheidsmarge wordt daarna één keer toegepast.",
-            "demand_energy_sensors": "Selecteer Wh/kWh-tellers (total of total_increasing), geen vermogenssensoren. De optionele totaalmeter omvat deze apparaten; alleen het restverbruik wordt erbij geteld.",
+            "demand_energy_sensors": "Kies Wh/kWh-tellers (total of total_increasing), geen vermogenssensoren. De planner leert per apparaat op welke tijden en weekdagen het stroom gebruikt en hoe het reageert op goedkope en dure prijsblokken. De optionele totaalmeter omvat deze apparaten; alleen het restverbruik wordt erbij geteld.",
             "price_peak_min_duration_minutes": "Kortere toekomstige piekblokken worden overgeslagen, niet verlengd. Standaard 60 minuten; 0 schakelt dit filter uit. Een lopend blok blijft behouden. Alleen voor dure prijspieken.",
             "solar_forecast": "Kies het apparaat Zonneprognose of de Solcast-sensor voor vandaag. Voeg de zonneprognose eerst als apart apparaat toe als deze ontbreekt."
-          }
-        },
-        "device": {
-          "title": "Apparaatverbruik",
-          "description": "Instellingen voor {entity}. Energie en duur worden uit de historie geleerd. Een vaste start of prijsblok verplaatst het geleerde profiel; dit schakelt geen apparaten. Kies voor continue verwarming een prijsresponsief aandeel onder 1 om de overige klokgebonden basis te behouden; 0 schakelt verschuiving uit. Dit aandeel is ingesteld, niet uit actuele prijzen afgeleid.",
-          "data": {
-            "timing": "Startwijze"
-          }
-        },
-        "device_schedule": {
-          "title": "Apparaatverbruik",
-          "description": "Instellingen voor {entity}. Energie en duur worden uit de historie geleerd. Een vaste start of prijsblok verplaatst het geleerde profiel; dit schakelt geen apparaten. Kies voor continue verwarming een prijsresponsief aandeel onder 1 om de overige klokgebonden basis te behouden; 0 schakelt verschuiving uit. Dit aandeel is ingesteld, niet uit actuele prijzen afgeleid.",
-          "data": {
-            "start_time": "Vaste starttijd",
-            "offset_hours": "Uren na begin goedkoopste blok",
-            "shiftable_fraction": "Prijsresponsief aandeel (0 = klokprofiel, 1 = volledige verschuiving)",
-            "weekdays": "Actieve weekdagen"
           }
         }
       },
       "error": {
         "duplicate_energy_source": "Dezelfde meter is meermaals geselecteerd.",
         "no_energy_sources": "Selecteer een totaalmeter of apparaatmeters.",
-        "price_sensor_required": "Selecteer eerst een prijssensor voor een goedkoop prijsblok.",
         "demand_source_required": "Selecteer een totaalmeter of verbruiksvoorspelling.",
         "unsupported_energy_meter": "Kies een beschikbare energieteller met eenheid Wh of kWh en state_class total of total_increasing.",
         "self_forecast": "Een planner kan niet zijn eigen verbruiksvoorspelling als bron gebruiken.",
@@ -346,32 +290,14 @@
             "price_peak_min_prominence_percent": "Filter kleine pieken op hoogte boven omliggende dalen als percentage van het dagverschil. Voor de venstergrens: dit percentage tussen het volgende dal en de top (50% is halverwege). 0 schakelt het hoogtefilter uit. Alleen voor dure pieken.",
             "price_window_duration_hours": "Maximale duur voor dure pieken. Kort beide flanken in op basis van de top en het volgende dal. Neem latere lagere toppen boven de grens mee in hetzelfde blok. Actieve starts blijven vast. Goedkope blokken behouden hun vaste duur.",
             "demand_forecast_sensor": "Kies een zelfstandige verbruiksvoorspelling. Deze vervangt de interne verbruiksberekening; de veiligheidsmarge wordt daarna één keer toegepast.",
-            "demand_energy_sensors": "Selecteer Wh/kWh-tellers (total of total_increasing), geen vermogenssensoren. De optionele totaalmeter omvat deze apparaten; alleen het restverbruik wordt erbij geteld.",
+            "demand_energy_sensors": "Kies Wh/kWh-tellers (total of total_increasing), geen vermogenssensoren. De planner leert per apparaat op welke tijden en weekdagen het stroom gebruikt en hoe het reageert op goedkope en dure prijsblokken. De optionele totaalmeter omvat deze apparaten; alleen het restverbruik wordt erbij geteld.",
             "price_peak_min_duration_minutes": "Kortere toekomstige piekblokken worden overgeslagen, niet verlengd. Standaard 60 minuten; 0 schakelt dit filter uit. Een lopend blok blijft behouden. Alleen voor dure prijspieken."
-          }
-        },
-        "device": {
-          "title": "Apparaatverbruik",
-          "description": "Instellingen voor {entity}. Energie en duur worden uit de historie geleerd. Een vaste start of prijsblok verplaatst het geleerde profiel; dit schakelt geen apparaten. Kies voor continue verwarming een prijsresponsief aandeel onder 1 om de overige klokgebonden basis te behouden; 0 schakelt verschuiving uit. Dit aandeel is ingesteld, niet uit actuele prijzen afgeleid.",
-          "data": {
-            "timing": "Startwijze"
-          }
-        },
-        "device_schedule": {
-          "title": "Apparaatverbruik",
-          "description": "Instellingen voor {entity}. Energie en duur worden uit de historie geleerd. Een vaste start of prijsblok verplaatst het geleerde profiel; dit schakelt geen apparaten. Kies voor continue verwarming een prijsresponsief aandeel onder 1 om de overige klokgebonden basis te behouden; 0 schakelt verschuiving uit. Dit aandeel is ingesteld, niet uit actuele prijzen afgeleid.",
-          "data": {
-            "start_time": "Vaste starttijd",
-            "offset_hours": "Uren na begin goedkoopste blok",
-            "shiftable_fraction": "Prijsresponsief aandeel (0 = klokprofiel, 1 = volledige verschuiving)",
-            "weekdays": "Actieve weekdagen"
           }
         }
       },
       "error": {
         "duplicate_energy_source": "Dezelfde meter is meermaals geselecteerd.",
         "no_energy_sources": "Selecteer een totaalmeter of apparaatmeters.",
-        "price_sensor_required": "Selecteer eerst een prijssensor voor een goedkoop prijsblok.",
         "demand_source_required": "Selecteer een totaalmeter of verbruiksvoorspelling.",
         "unsupported_energy_meter": "Kies een beschikbare energieteller met eenheid Wh of kWh en state_class total of total_increasing.",
         "self_forecast": "Een planner kan niet zijn eigen verbruiksvoorspelling als bron gebruiken."
@@ -434,32 +360,14 @@
             "price_peak_min_prominence_percent": "Filter kleine pieken op hoogte boven omliggende dalen als percentage van het dagverschil. Voor de venstergrens: dit percentage tussen het volgende dal en de top (50% is halverwege). 0 schakelt het hoogtefilter uit. Alleen voor dure pieken.",
             "price_window_duration_hours": "Maximale duur voor dure pieken. Kort beide flanken in op basis van de top en het volgende dal. Neem latere lagere toppen boven de grens mee in hetzelfde blok. Actieve starts blijven vast. Goedkope blokken behouden hun vaste duur.",
             "demand_forecast_sensor": "Kies een zelfstandige verbruiksvoorspelling. Deze vervangt de interne verbruiksberekening; de veiligheidsmarge wordt daarna één keer toegepast.",
-            "demand_energy_sensors": "Selecteer Wh/kWh-tellers (total of total_increasing), geen vermogenssensoren. De optionele totaalmeter omvat deze apparaten; alleen het restverbruik wordt erbij geteld.",
+            "demand_energy_sensors": "Kies Wh/kWh-tellers (total of total_increasing), geen vermogenssensoren. De planner leert per apparaat op welke tijden en weekdagen het stroom gebruikt en hoe het reageert op goedkope en dure prijsblokken. De optionele totaalmeter omvat deze apparaten; alleen het restverbruik wordt erbij geteld.",
             "price_peak_min_duration_minutes": "Kortere toekomstige piekblokken worden overgeslagen, niet verlengd. Standaard 60 minuten; 0 schakelt dit filter uit. Een lopend blok blijft behouden. Alleen voor dure prijspieken."
-          }
-        },
-        "device": {
-          "title": "Apparaatverbruik",
-          "description": "Instellingen voor {entity}. Energie en duur worden uit de historie geleerd. Een vaste start of prijsblok verplaatst het geleerde profiel; dit schakelt geen apparaten. Kies voor continue verwarming een prijsresponsief aandeel onder 1 om de overige klokgebonden basis te behouden; 0 schakelt verschuiving uit. Dit aandeel is ingesteld, niet uit actuele prijzen afgeleid.",
-          "data": {
-            "timing": "Startwijze"
-          }
-        },
-        "device_schedule": {
-          "title": "Apparaatverbruik",
-          "description": "Instellingen voor {entity}. Energie en duur worden uit de historie geleerd. Een vaste start of prijsblok verplaatst het geleerde profiel; dit schakelt geen apparaten. Kies voor continue verwarming een prijsresponsief aandeel onder 1 om de overige klokgebonden basis te behouden; 0 schakelt verschuiving uit. Dit aandeel is ingesteld, niet uit actuele prijzen afgeleid.",
-          "data": {
-            "start_time": "Vaste starttijd",
-            "offset_hours": "Uren na begin goedkoopste blok",
-            "shiftable_fraction": "Prijsresponsief aandeel (0 = klokprofiel, 1 = volledige verschuiving)",
-            "weekdays": "Actieve weekdagen"
           }
         }
       },
       "error": {
         "duplicate_energy_source": "Dezelfde meter is meermaals geselecteerd.",
         "no_energy_sources": "Selecteer een totaalmeter of apparaatmeters.",
-        "price_sensor_required": "Selecteer eerst een prijssensor voor een goedkoop prijsblok.",
         "demand_source_required": "Selecteer een totaalmeter of verbruiksvoorspelling.",
         "unsupported_energy_meter": "Kies een beschikbare energieteller met eenheid Wh of kWh en state_class total of total_increasing.",
         "self_forecast": "Een planner kan niet zijn eigen verbruiksvoorspelling als bron gebruiken."

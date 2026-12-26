@@ -144,10 +144,10 @@ class Response(unittest.TestCase):
         info = metrics['new']['price_response']
         self.assertEqual(info['model'], 'cheap_start')
         self.assertGreaterEqual(info['replay']['all']['hours'], 48)
-        self.assertEqual(predict({}, 'cheap'), predict(signals, 'cheap'))
-        info = metrics['new']['price_response']
-        self.assertIn('cheap', info['matched_signals'])
-        self.assertEqual(info['status'], 'scheduled')
+        for legacy in ('cheap', 'fixed'):
+            self.assertEqual(a, predict({}, legacy))
+            self.assertEqual(b, predict(signals, legacy))
+            self.assertEqual(metrics['new']['price_response'], info)
         del signals['cheap'][now.date()]
         self.assertEqual(a, predict(signals))
         self.assertIn('cheap', metrics['new']['price_response']['matched_signals'])
@@ -156,15 +156,20 @@ class Response(unittest.TestCase):
         now, history, prices, _, signals = sample()
         # Unrecognised name; invert the known fixed appliance contributions.
         rows = history['house']
+        weekly = 0.
         for i, row in enumerate(rows):
             row.state = str(float(row.state) - sum(float(history[k][i].state)
-                                                   for k in ('dish', 'pump', 'cook')) + 400)
+                                                   for k in ('dish', 'pump', 'cook')) + 400 + weekly)
+            if row.last_updated.weekday() == now.weekday() and row.last_updated.hour == 12:
+                weekly += 1.
         metrics = {}
-        def predict(switches):
-            return build_demand_forecast({'new': rows}, [{'entity_id': 'new'}],
+        def predict(switches, **legacy):
+            return build_demand_forecast({'new': rows}, [{'entity_id': 'new', **legacy}],
                 total_entity=None, now=now+timedelta(hours=1), prices=prices,
                 diagnostics=metrics, switches=switches)[0]
         a, b = predict({}), predict(signals)
+        self.assertEqual(predict(signals, timing='fixed', start_time='04:00', weekdays=[]), b)
+        self.assertGreater(b[48]['estimated_kwh'], b[96+48]['estimated_kwh'] + .15)
         self.assertGreater(b[37]['estimated_kwh'], a[37]['estimated_kwh'])
         self.assertLess(b[60]['estimated_kwh'], a[60]['estimated_kwh'])
         self.assertEqual(a[:4], b[:4])

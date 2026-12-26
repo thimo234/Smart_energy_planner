@@ -1,108 +1,58 @@
 """Device configuration steps preserve selections and reject double counting."""
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
 import unittest
 import math
 from test_planner_types import load_function
 
 
-class DemandConfigTest(unittest.IsolatedAsyncioTestCase):
-    def make_flow(self, data):
-        marker = lambda key, **kw: key
-        factory = lambda *args, **kw: args[0] if args else kw
-        vol = SimpleNamespace(Required=marker, Schema=lambda obj: obj)
-        selector = SimpleNamespace(SelectSelector=factory, SelectSelectorConfig=factory,
-            SelectOptionDict=factory, SelectSelectorMode=SimpleNamespace(DROPDOWN='dropdown'),
-            TimeSelector=factory, NumberSelector=factory, NumberSelectorConfig=factory,
-            NumberSelectorMode=SimpleNamespace(BOX='box'))
-        flow = SimpleNamespace(hass=None, async_show_form=lambda **kwargs: kwargs,
-                               async_step_configure=AsyncMock(side_effect=lambda d: d))
-        step = load_function('config_flow.py','async_step_device',vol=vol,selector=selector)
-        start = load_function('config_flow.py','_start_demand_devices',
-                              _build_demand_schema=lambda hass,data: data,
-                              _demand_meter_ids=lambda hass: ['house','dish','pump','cook'])
-        save = load_function('config_flow.py', '_save_demand_device')
-        schedule = load_function('config_flow.py', 'async_step_device_schedule', vol=vol, selector=selector)
-        flow._save_demand_device = lambda rule: save(flow, rule)
-        flow.async_step_device_schedule = lambda value=None: schedule(flow, value)
-        flow.async_step_device = lambda value=None: step(flow,value)
-        return flow, lambda: start(flow,data,'configure')
+class DemandConfigTest(unittest.TestCase):
+    def test_validate_selected_meters(self):
+        prepare = load_function('config_flow.py', '_prepare_demand_meters',
+            _demand_meter_ids=lambda hass: ['house', 'pump', 'dish'],
+            CONF_HOME_CONSUMPTION_ENERGY_SENSOR='home_consumption_energy_sensor')
+        for total, meters, expected in (
+                ('house', ['house'], 'duplicate_energy_source'),
+                (None, ['pump', 'pump'], 'duplicate_energy_source'),
+                ('house', [], None), (None, [], 'no_energy_sources'),
+                ('power', [], 'unsupported_energy_meter'),
+                (None, ['power'], 'unsupported_energy_meter'),
+                (None, ['dish', 'pump'], None)):
+            with self.subTest(total=total, meters=meters):
+                data = dict(total_energy_sensor=total, demand_energy_sensors=meters,
+                            demand_devices=[dict(entity_id='old', timing='fixed')])
+                self.assertEqual(prepare(None, data), expected)
+                if not expected:
+                    self.assertEqual(data['demand_devices'], [dict(entity_id=m) for m in meters])
 
-    async def test_multiple_devices_keep_independent_rules(self):
-        flow, start = self.make_flow(dict(total_energy_sensor='house', demand_energy_sensors=['dish','pump'],price_sensor='prices'))
-        form = await start()
-        self.assertEqual(form['description_placeholders']['entity'],'dish')
-        self.assertEqual(set(form['data_schema']), {'timing'})
-        form = await flow.async_step_device(dict(timing='cheap'))
-        self.assertEqual(set(form['data_schema']), {'offset_hours', 'shiftable_fraction'})
-        form = await flow.async_step_device_schedule(dict(offset_hours=0))
-        self.assertEqual(form['description_placeholders']['entity'],'pump')
-        await flow.async_step_device(dict(timing='cheap'))
-        saved = await flow.async_step_device_schedule(dict(offset_hours=2))
-        self.assertEqual([r['offset_hours'] for r in saved['demand_devices']],[0,2])
-        self.assertNotIn('weekdays', saved['demand_devices'][1])
-
-    async def test_partial_price_response_is_saved_per_device_and_preserved_as_default(self):
-        flow, start = self.make_flow(dict(demand_energy_sensors=['pump'], price_sensor='prices',
-            demand_devices=[dict(entity_id='pump', timing='cheap', shiftable_fraction=.3)]))
-        await start()
-        form = await flow.async_step_device(dict(timing='cheap'))
-        self.assertEqual(form['data_schema']['shiftable_fraction']['min'], 0)
-        self.assertEqual(form['data_schema']['shiftable_fraction']['max'], 1)
-        saved = await flow.async_step_device_schedule(dict(offset_hours=2, shiftable_fraction=.3))
-        self.assertEqual(saved['demand_devices'][0]['shiftable_fraction'], .3)
-        self.assertEqual(saved['demand_devices'][0]['entity_id'], 'pump')
-
-    async def test_fixed_fields_and_switch_to_learned_remove_stale_rules(self):
-        flow, start = self.make_flow(dict(demand_energy_sensors=['cook'],
-            demand_devices=[dict(entity_id='cook',timing='cheap',offset_hours=2)]))
-        await start()
-        form = await flow.async_step_device(dict(timing='fixed'))
-        self.assertEqual(set(form['data_schema']), {'start_time','weekdays'})
-        saved = await flow.async_step_device_schedule(dict(start_time='17:30:00',weekdays=['1']))
-        self.assertEqual(saved['demand_devices'], [dict(entity_id='cook',timing='fixed',start_time='17:30:00',weekdays=[1])])
-        flow, start = self.make_flow(saved)
-        await start()
-        saved = await flow.async_step_device(dict(timing='learned'))
-        self.assertEqual(saved['demand_devices'], [dict(entity_id='cook',timing='learned')])
-
-    async def test_total_and_appliance_cannot_be_same_meter(self):
-        _, start = self.make_flow(dict(total_energy_sensor='house',demand_energy_sensors=['house']))
-        result = await start()
-        self.assertEqual(result['errors']['base'],'duplicate_energy_source')
-
-    async def test_removing_devices_keeps_total_only_forecast(self):
-        _, start = self.make_flow(dict(total_energy_sensor='house', demand_energy_sensors=[],
-                                       demand_devices=[dict(entity_id='old')]))
-        result = await start()
-        self.assertEqual(result['demand_devices'],[])
-
-    async def test_price_schedule_requires_price_source(self):
-        flow,start = self.make_flow(dict(demand_energy_sensors=['pump']))
-        await start()
-        result = await flow.async_step_device(dict(timing='cheap',offset_hours=2,start_time='17:30:00',weekdays=['1']))
-        self.assertEqual(result['errors']['base'],'price_sensor_required')
-        self.assertEqual(flow._demand_queue,['pump'])
-
-    async def test_invalid_saved_or_submitted_meter_is_rejected(self):
-        for finish in ('configure', 'init'):
-            for data in (dict(demand_energy_sensors=['power']),
-                         dict(total_energy_sensor='power', demand_energy_sensors=[])):
-                flow, _ = self.make_flow(data)
-                start = load_function('config_flow.py','_start_demand_devices',
-                    _build_demand_schema=lambda hass,data: data,
-                    _demand_meter_ids=lambda hass: ['house','pump'])
-                result = await start(flow,data,finish)
-                self.assertEqual(result['errors']['base'],'unsupported_energy_meter')
-                self.assertEqual(result['step_id'],finish)
+    def test_reloaded_meter_records_ignore_overrides_and_allow_removal(self):
+        from test_support import install_package_stub
+        install_package_stub()
+        from custom_components.smart_energy_planner.household import household_overview, merged_data, child_data
+        old = dict(demand_devices=[dict(entity_id='dish', timing='cheap', offset_hours=2,
+                                        weekdays=[0], shiftable_fraction=.3)],
+                   temperature_history_sensor='sensor.temp')
+        entry = SimpleNamespace(data=old, options={}, subentries={}, entry_id='home')
+        for snapshot in (merged_data(entry), child_data(old)):
+            self.assertEqual(snapshot['demand_devices'], [dict(entity_id='dish')])
+            self.assertEqual(snapshot['demand_energy_sensors'], ['dish'])
+            self.assertNotIn('temperature_history_sensor', snapshot)
+        entry.data = {'_home_consumption': {'settings': old}}
+        self.assertEqual(household_overview(entry).data['demand_devices'], [dict(entity_id='dish')])
+        self.assertNotIn('temperature_history_sensor', household_overview(entry).data)
+        for meters in (['pump', 'dish'], []):
+            entry.options = dict(demand_energy_sensors=meters)
+            self.assertEqual(household_overview(entry).data['demand_devices'],
+                             [dict(entity_id=m) for m in meters])
+        self.assertEqual(old['demand_devices'][0]['timing'], 'cheap')
 
     def test_household_optional_weather_selectors_without_global_defaults(self):
         from test_support import install_package_stub
         install_package_stub()
         from custom_components.smart_energy_planner.const import SHARED_SOURCE_KEYS
-        self.assertTrue({'weather_entity','temperature_history_sensor','price_resolution'} <= SHARED_SOURCE_KEYS)
+        self.assertTrue({'weather_entity','price_resolution'} <= SHARED_SOURCE_KEYS)
         self.assertFalse({'solar_energy_sensor', 'solcast_today_sensor', 'solcast_tomorrow_sensor'} & SHARED_SOURCE_KEYS)
         self.assertNotIn('outdoor_temperature_sensor', SHARED_SOURCE_KEYS)
+        self.assertNotIn('temperature_history_sensor', SHARED_SOURCE_KEYS)
         class Marker:
             def __init__(self,key,**kwargs):
                 self.schema,self.kwargs=key,kwargs
@@ -117,17 +67,16 @@ class DemandConfigTest(unittest.IsolatedAsyncioTestCase):
             _demand_meter_ids=lambda hass:['sensor.pv_total'],
             _demand_meter_selector=lambda hass, **kw: kw,
             CONF_HOME_CONSUMPTION_ENERGY_SENSOR='home_consumption_energy_sensor',
-            CONF_WEATHER_ENTITY='weather_entity', CONF_TEMPERATURE_HISTORY_SENSOR='temperature_history_sensor',
+            CONF_WEATHER_ENTITY='weather_entity',
             CONF_SOLAR_ENERGY_SENSOR='solar_energy_sensor')
         result=build(None).schema
         self.assertEqual({m.schema:v for m,v in result.items()},
             {'weather_entity':{'domain':'weather'},
-             'temperature_history_sensor':{'domain':'sensor','device_class':'temperature'},
              'price_resolution':'contract', 'home_consumption_energy_sensor':{'current': []},
              'demand_energy_sensors':{'multiple': True, 'current': []},
              'price_window_duration_hours':{'min': 1, 'max': 24, 'step': 1, 'mode': 'box'},
              'price_window_whole_hour_start':'boolean'})
-        optional_sources = {'weather_entity', 'temperature_history_sensor', 'home_consumption_energy_sensor'}
+        optional_sources = {'weather_entity', 'home_consumption_energy_sensor'}
         self.assertTrue(all('default' not in m.kwargs for m in result if m.schema in optional_sources))
 
     def test_meter_filter_accepts_supplied_meters_and_rejects_wrong_semantics(self):
