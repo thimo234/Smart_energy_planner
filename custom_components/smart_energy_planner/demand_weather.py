@@ -65,10 +65,6 @@ def temperature_points(states, *, now):
     return points
 
 
-def temperature_hours(states, *, now):
-    return observed_hours(temperature_points(states, now=now), now=now)
-
-
 def observed_hours(points, *, now):
     """Time-weight observed states; require full hours and gaps <=75 minutes."""
     current = now.astimezone(timezone.utc).replace(minute=0, second=0, microsecond=0)

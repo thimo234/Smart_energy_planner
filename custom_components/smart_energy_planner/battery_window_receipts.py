@@ -31,14 +31,6 @@ def soc_step_percent(raw, attributes=None):
         return None
 
 
-def recent_sample(sample_at, now, max_age):
-    try:
-        at, tick = _time(sample_at), _time(now)
-        return at if tick - max_age <= at <= tick else None
-    except (ValueError, OverflowError):
-        return None
-
-
 def restore(state, now, max_age):
     """Reject malformed or impossible persisted receipts, independently of cycle state."""
     try:
@@ -282,12 +274,3 @@ def publish(state, now, windows, actions=(), max_draw=0.):
     return dict(state, charges=charges, redemptions=redemptions)
 
 
-def released(state, now):
-    """Expiry needs a measurement at/after the end, not just a forecast clock."""
-    if not state or 'held_at' in state:
-        return 0.
-    measured, now = _time(state['at']), _time(now)
-    if any(max(measured, _time(start)) < min(now, _time(end)) for start, end, _ in state['redemptions']):
-        return 0.
-    tick = min(now, measured)
-    return sum(lot[3] for lot in state['lots'] if _time(lot[2]) <= tick)

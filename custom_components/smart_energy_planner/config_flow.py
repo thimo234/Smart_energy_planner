@@ -10,7 +10,12 @@ from uuid import uuid4
 import voluptuous as vol
 
 from homeassistant.components.sensor import SensorDeviceClass
-from homeassistant.config_entries import ConfigFlow, ConfigFlowResult, ConfigSubentryFlow, OptionsFlow
+from homeassistant.config_entries import (
+    ConfigFlow,
+    ConfigFlowResult,
+    ConfigSubentryFlow,
+    OptionsFlow,
+)
 from homeassistant.const import UnitOfEnergy
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import selector
@@ -147,7 +152,6 @@ def _solcast_selector(candidates, current):
     return selector.SelectSelector(selector.SelectSelectorConfig(options=[], custom_value=False))
 
 
-
 def _filter_energy_sensors(hass: HomeAssistant) -> list[str]:
     """Return likely cumulative energy sensors."""
     return [
@@ -223,7 +227,6 @@ def _merge_options_data(
         **user_input,
         CONF_PLANNER_KIND: planner_kind,
     }
-
 
 
 def _optional_sensor(key, current):

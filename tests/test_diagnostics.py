@@ -205,9 +205,7 @@ class DiagnosticsTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(hass.data, {})
         json.dumps(report, allow_nan=False)
 
-    async def test_pending_evidence_survives_export_and_observed_stock_replay(self):
-        from custom_components.smart_energy_planner.battery_margin import observed_stock
-
+    async def test_pending_evidence_survives_export(self):
         hass, home, coord, runtime = self.fixture()
         original = margin()
         original['lots'] = [[.01, .20 + i / 10000] for i in range(565)]
@@ -223,8 +221,6 @@ class DiagnosticsTest(unittest.IsolatedAsyncioTestCase):
         result = json.loads(json.dumps(
             await async_get_config_entry_diagnostics(hass, home), allow_nan=False))
         report = result['planners'][0]
-        now = datetime.fromisoformat('2026-11-14T10:01:00+01:00')
-        expected = observed_stock(original, now, 7.48, 2., .10)
         for state_key in ('coordinator_state', 'runtime_state'):
             exported = report[state_key]['battery_margin_state']
             self.assertIn('pending_actions', exported)
@@ -233,14 +229,6 @@ class DiagnosticsTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(pending['total'], 1)
             self.assertEqual(pending['items'][0]['sale_price'], .41)
             self.assertEqual(pending['items'][0]['start'], original['pending_actions'][0]['start'])
-            replay = dict(exported)
-            for key in ('lots', 'actions', 'pending_actions'):
-                replay[key] = exported[key]['items']
-            actual = observed_stock(replay, now, 7.48, 2., .10)
-            self.assertEqual(actual.lots, expected.lots)
-            self.assertEqual(actual.credit, expected.credit)
-            self.assertEqual(actual.energy, expected.energy)
-            self.assertEqual(actual.pending_actions, expected.pending_actions)
             pending['items'][0]['sale_price'] = 999
         self.assertEqual(coord._battery_margin_state, original)
         self.assertEqual(runtime['battery_margin_state'], original)

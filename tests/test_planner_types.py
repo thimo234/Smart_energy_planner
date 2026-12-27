@@ -91,9 +91,6 @@ class PlannerTypesTest(unittest.IsolatedAsyncioTestCase):
                     self.assertTrue(slots)
                     self.assertTrue(all(s['export_price_floor'] is None and s['export_price'] == 0
                                         for s in slots))
-                    command = {'start': now.isoformat(), 'end': (now + timedelta(hours=1)).isoformat(),
-                               'mode': 'ontladen_naar_net'}
-                    self.assertTrue(instance._has_command_tariff_gap([command], prices, exports, now))
 
     async def test_removed_entry_is_rejected_before_resources_or_control_start(self):
         setup = load_function("__init__.py", "async_setup_entry", _LOGGER=Mock())

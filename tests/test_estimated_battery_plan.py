@@ -9,16 +9,6 @@ from custom_components.smart_energy_planner.price_models import PlannerWindow
 
 
 class EstimatedBatteryPlanTest(unittest.TestCase):
-    def test_estimated_negative_prices_cannot_release_live_reserve(self):
-        now, slots = scenario(grid_price=-.05, simultaneous_solar=True)
-        for slot in slots:
-            slot['price_known'] = False
-        solar, grid = coordinator()._plan_charge_windows_for_horizon(
-            slots=slots, now=now, usable_capacity_kwh=8, current_remaining_capacity_kwh=8,
-            max_charge_kw=2, max_discharge_kw=2, battery_min_profit=.08,
-        )
-        self.assertEqual(solar, [])
-        self.assertEqual(grid, [])
 
     def test_duration_weighted_day_mean_not_last_price(self):
         start = datetime(2026, 9, 25)

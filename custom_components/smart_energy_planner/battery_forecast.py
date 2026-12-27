@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from datetime import date, datetime, timedelta
-from typing import Any, cast
+from typing import Any
 
 from .battery_models import SolarWindow
 
@@ -570,71 +570,6 @@ def _same_hour_values(
     ]
 
 
-def build_expected_hourly_demand_table_from_observations(
-    table: dict[str, float],
-    *,
-    observed_slots: Iterable[str] | None = None,
-    daily_average_kwh: float = 0.0,
-) -> dict[str, float]:
-    """Build an expected table from legacy observed slots."""
-
-    observed_keys = set(observed_slots or table.keys())
-    observed_table = {
-        slot: value
-        for slot in observed_keys
-        if (value := _coerce_float(table.get(slot))) is not None and value >= 0
-    }
-    if not observed_table:
-        return {
-            slot: value
-            for slot, raw_value in table.items()
-            if (value := _coerce_float(raw_value)) is not None and value >= 0
-        }
-
-    source_table = _stabilize_sparse_observed_table(observed_table)
-    stats: dict[str, dict[str, Any]] = {}
-    for slot_key, value in source_table.items():
-        stats = update_expected_hourly_demand_stats(stats, slot_key=slot_key, measured_kwh=value)
-    return build_expected_hourly_demand_table(stats, daily_average_kwh=daily_average_kwh)
-
-
-def _stabilize_sparse_observed_table(table: dict[str, float]) -> dict[str, float]:
-    stabilized = dict(table)
-    for slot_key, value in table.items():
-        try:
-            slot_index = int(slot_key)
-        except ValueError:
-            continue
-        if not 0 <= slot_index < HOURS_PER_WEEK:
-            continue
-
-        weekday = slot_index // 24
-        hour = slot_index % 24
-        similar_weekdays = [5, 6] if weekday >= 5 else [0, 1, 2, 3, 4]
-        peer_values = [
-            peer_value
-            for peer_weekday in similar_weekdays
-            if (peer_key := str(peer_weekday * 24 + hour)) != slot_key
-            and (peer_value := _coerce_float(table.get(peer_key))) is not None
-        ]
-        if not peer_values:
-            peer_values = [
-                peer_value
-                for peer_weekday in range(7)
-                if (peer_key := str(peer_weekday * 24 + hour)) != slot_key
-                and (peer_value := _coerce_float(table.get(peer_key))) is not None
-            ]
-        if not peer_values:
-            continue
-
-        peer_median = _median(peer_values)
-        sparse_high_threshold = max(1.5, peer_median * 2.75)
-        if value > sparse_high_threshold:
-            stabilized[slot_key] = round(peer_median, 4)
-
-    return stabilized
-
-
 def _median(values: list[float]) -> float:
     sorted_values = sorted(values)
     midpoint = len(sorted_values) // 2
@@ -813,28 +748,6 @@ def sum_remaining_home_demand_until(
     return total
 
 
-def remaining_day_solar_covers_demand(
-    *,
-    slots: list[dict[str, Any]],
-    start: datetime,
-) -> bool:
-    day_end = (start + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
-    remaining_solar_kwh = 0.0
-    remaining_demand_kwh = 0.0
-
-    for slot in slots:
-        slot_start = cast(datetime, slot["start"])
-        slot_end = cast(datetime, slot["end"])
-        overlap_hours = _overlap_hours(slot_start, slot_end, start, day_end)
-        if overlap_hours <= 0:
-            continue
-        slot_hours = max((slot_end - slot_start).total_seconds() / 3600, 0.0001)
-        remaining_solar_kwh += float(slot["solar_kwh"]) * (overlap_hours / slot_hours)
-        remaining_demand_kwh += float(slot["demand_kwh"]) * (overlap_hours / slot_hours)
-
-    return remaining_solar_kwh >= remaining_demand_kwh - 1e-6
-
-
 def build_energy_balance_slots(
     *,
     price_windows: list[Any],
@@ -991,11 +904,6 @@ def build_energy_balance_slots(
             buffered.append(slot)
     flush_run()
     return buffered
-
-
-def chargeable_solar_kwh(slot: dict[str, Any]) -> float:
-    """Surplus available to a solar-only charge command."""
-    return 0.0 if slot.get("solar_transition") else max(0.0, float(slot["net_solar_kwh"]))
 
 
 def match_window_price(

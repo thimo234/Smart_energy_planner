@@ -5,7 +5,9 @@ import unittest
 from test_support import install_package_stub
 install_package_stub()
 from custom_components.smart_energy_planner.demand_weather import (
-    temperature_c, temperature_hours, forecast_temperatures, correct_component,
+    temperature_c,
+    forecast_temperatures,
+    correct_component,
 )
 
 
@@ -53,16 +55,6 @@ class DemandWeatherTest(unittest.TestCase):
         self.assertIn('mae_kwh',metrics['baseline_history'])
         self.assertEqual(metrics['baseline_history']['scope'],'complete_day_energy_chronological_no_intraday_validation')
 
-    def test_dst_history_skips_transition_day_and_keeps_physical_hours(self):
-        from zoneinfo import ZoneInfo
-        zone=ZoneInfo('Europe/Amsterdam')
-        start=datetime(2026,10,24,22,tzinfo=timezone.utc)
-        states=[SimpleNamespace(last_updated=start+timedelta(hours=h),state='sunny',
-                attributes={'temperature':10, 'temperature_unit':'°C'}) for h in range(26)]
-        hours=temperature_hours(states,now=start+timedelta(hours=25))
-        self.assertEqual(len(hours),25)
-        from custom_components.smart_energy_planner.demand_forecast import _days
-        self.assertEqual(_days(hours,zone),{})
 
     def test_conversion_and_invalid_values(self):
         self.assertEqual(temperature_c(50, '°F'), 10)
@@ -70,21 +62,6 @@ class DemandWeatherTest(unittest.TestCase):
         for value, unit in [('unknown','°C'), ('nan','°C'), (200,'°C'), (10,'K')]:
             self.assertIsNone(temperature_c(value, unit))
 
-    def test_hourly_history_requires_coverage_and_does_not_bridge_invalid(self):
-        at = self.now-timedelta(hours=3)
-        states = [SimpleNamespace(last_updated=at+timedelta(minutes=m), state='unavailable' if v == 'unavailable' else 'cloudy',
-                    attributes={'temperature':v, 'temperature_unit':'°F'}) for m,v in [(0,'50'),(60,'50'),(90,'unavailable'),(120,'50'),(180,'50')]]
-        self.assertEqual(temperature_hours(states, now=self.now), {at:10, at+timedelta(hours=2):10})
-
-    def test_partial_or_malformed_observations_cannot_complete_an_hour(self):
-        start = self.now - timedelta(hours=2)
-        rows = [SimpleNamespace(last_updated=at, state='cloudy',
-                                attributes={'temperature': 9, 'temperature_unit': '°C'})
-                for at in (start + timedelta(milliseconds=1), start + timedelta(hours=1), self.now)]
-        self.assertEqual(temperature_hours(rows, now=self.now), {start + timedelta(hours=1): 9})
-        rows.append(SimpleNamespace(last_updated=self.now - timedelta(minutes=10),
-                                    state='cloudy', attributes=None))
-        self.assertEqual(temperature_hours(rows, now=self.now), {})
 
     def test_forecast_is_timezone_aware_hourly_only(self):
         rows=[{'datetime':self.now.isoformat(),'temperature':50},

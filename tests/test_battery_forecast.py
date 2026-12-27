@@ -7,7 +7,6 @@ install_package_stub()
 from custom_components.smart_energy_planner.battery_forecast import (
     align_price_responsive_demand_to_cheap_hours,
     build_expected_hourly_demand_table,
-    build_expected_hourly_demand_table_from_observations,
     build_fallback_solar_windows_for_day,
     build_hourly_home_demand_forecast,
     extract_solar_windows,
@@ -459,47 +458,6 @@ class BatteryForecastTest(unittest.TestCase):
         ]
         self.assertEqual(tomorrow_values, [1.205] * 24)
 
-    def test_build_expected_hourly_demand_table_learns_same_hour_pattern(self):
-        table = {
-            "10": 0.7,
-            str(1 * 24 + 10): 0.8,
-        }
-
-        expected = build_expected_hourly_demand_table_from_observations(
-            table,
-            observed_slots=table.keys(),
-            daily_average_kwh=12.0,
-        )
-
-        self.assertEqual(len(expected), 168)
-        self.assertGreater(expected["10"], expected["11"])
-        self.assertGreater(expected[str(2 * 24 + 10)], expected[str(2 * 24 + 11)])
-
-    def test_build_expected_hourly_demand_table_does_not_flatten_from_single_value(self):
-        expected = build_expected_hourly_demand_table_from_observations(
-            {"10": 1.2},
-            observed_slots=["10"],
-            daily_average_kwh=24.0,
-        )
-
-        self.assertEqual(len(expected), 168)
-        self.assertNotEqual(set(expected.values()), {1.2})
-        self.assertGreater(max(expected.values()) - min(expected.values()), 0.4)
-
-    def test_build_expected_hourly_demand_table_tempers_sparse_high_outlier(self):
-        table = {
-            str(0 * 24 + 18): 0.4,
-            str(1 * 24 + 18): 0.5,
-            str(2 * 24 + 18): 3.0,
-        }
-
-        expected = build_expected_hourly_demand_table_from_observations(
-            table,
-            observed_slots=table.keys(),
-            daily_average_kwh=12.0,
-        )
-
-        self.assertLess(expected[str(2 * 24 + 18)], 1.0)
 
     def test_expected_hourly_demand_stats_store_compact_running_means(self):
         stats = {}

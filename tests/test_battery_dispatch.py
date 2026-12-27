@@ -22,7 +22,14 @@ class DispatchTest(unittest.TestCase):
             self.assertTrue(r.planned_battery_mode_windows)
         self.assertEqual(*plans)
 
-from custom_components.smart_energy_planner.battery_dispatch import dispatch, OFF, HOME, SUN, GRID, ETA
+from custom_components.smart_energy_planner.battery_dispatch import (
+    dispatch,
+    OFF,
+    HOME,
+    SUN,
+    GRID,
+    ETA,
+)
 
 EXPORT = 'ontladen_naar_net'
 
