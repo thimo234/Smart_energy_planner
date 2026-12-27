@@ -155,7 +155,7 @@ async function main() {
       const meter = {attributes:{unit_of_measurement:'kWh',state_class:'total'}};
       const hass = {states:{'sensor.plan':{state:'accu_uit',attributes},'sensor.use':meter,'sensor.pv':meter},
         callApi:async()=>[rows('sensor.use',[[0,10],[34,10.5],[35,10.75],[48,11],[49,11.25]]),
-          rows('sensor.pv',[[0,25]]),rows('sensor.plan',[[0,'accu_uit'],[32,'ontladen'],[35,'accu_uit']])]};
+          rows('sensor.pv',[[0,25]]),rows('sensor.plan',[[0,'unknown'],[31.75,'accu_uit'],[32,'ontladen'],[35,'accu_uit']])]};
       const [large,mini] = ['smart-energy-planner-card','smart-energy-planner-mini-card'].map(name=>{
         const view = document.createElement(name);
         view.setConfig({planner_entity:'sensor.plan'});
@@ -175,13 +175,33 @@ async function main() {
         .dispatchEvent(new MouseEvent('click',{bubbles:true}));
       mini.querySelector('[data-slot="8"]').dispatchEvent(new PointerEvent('pointerdown',{bubbles:true}));
       const past = summary(), tooltip = mini.querySelector('[data-tooltip]').textContent;
-      const block = large.querySelector('.mode-history');
+      const block = large.querySelector('.mode-history.mode-ontladen');
       const span = [+block.dataset.modeStartMs,+block.dataset.modeEndMs].map(ms=>(ms-Date.parse(at(0)))/900000);
+      const solid = element => {
+        const css = getComputedStyle(element);
+        return [css.backgroundColor,css.backgroundImage,css.opacity,css.filter,css.borderStyle.includes('dashed')];
+      };
+      const discharge = solid(block);
+      const off = [...large.querySelectorAll('.mode-history.mode-accu-uit')];
+      large.style.setProperty('--primary-text-color','#222');
+      off[0]?.click();
+      const narrow = off[0]?.getBoundingClientRect().width;
+      const shadow = off[0] && getComputedStyle(off[0]).boxShadow;
+      const label = large.querySelector('[data-selected-mode-pill]').textContent;
+      const grey = off.map(solid);
       large.remove(); mini.remove();
-      return {current,past,tooltip,span,visible:x >= bounds.left && x < bounds.right};
+      return {current,past,tooltip,span,discharge,grey,label,narrow,shadow,visible:x >= bounds.left && x < bounds.right};
     });
     assert.ok(energy.visible);
     assert.deepEqual(energy.span,[32,35]);
+    assert.deepEqual(energy.discharge,['rgb(251, 188, 4)','none','1','none',false]);
+    const grey = ['rgb(154, 160, 166)','none','1','none',false];
+    assert.deepEqual(energy.grey,[grey,grey]);
+    assert.equal(energy.label,'Uit (historie)');
+    assert.ok(energy.narrow > 0 && energy.narrow < 6);
+    // Inset side borders would cover a short off interval entirely.
+    assert.match(energy.shadow,/0px 3px 0px 0px/);
+    assert.match(energy.shadow,/0px -3px 0px 0px/);
     assert.match(energy.current.join(' '),/Nu · 12:00–13:00 0[,.]80 Tot nu 0[,.]25 Tot nu 0[,.]00/);
     assert.match(energy.past.join(' '),/08:00–09:00 0[,.]80 Gemeten 0[,.]75 Gemeten 0[,.]00/);
     assert.match(energy.tooltip,/08:00–09:00 · verwacht \/ gemeten.*Verbruik: 0[,.]80 \/ 0[,.]75 kWh.*Zon: 0[,.]00 \/ 0[,.]00 kWh/);

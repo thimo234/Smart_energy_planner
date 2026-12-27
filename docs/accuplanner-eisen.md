@@ -1,5 +1,14 @@
 # Eisen aan de accuplanner
 
+## Effen strategiehistorie op de grote kaart (0.2.50)
+
+Deze weergave vervangt de arcering uit 0.2.45. Toon de geregistreerde
+plannermodus in de normale effen kleur, ook bij selectie. ‘Uit’ blijft grijs.
+Laat ontbrekende of onbeschikbare historie leeg en stop bij het einde van de
+Recorder-gegevens. Alleen een vooruitblik houdt de stippelrand. De blokken
+geven de strategie weer, niet het gemeten accuvermogen. De aansturing en
+reservevrijgave veranderen niet.
+
 ## Ruimte maken voor zonnestroom (0.2.49)
 
 Extra netontlading is een aparte keuze, standaard uit. Vereist APX-aansturing, een geconfigureerde terugleverprijs en een installatie die `ontladen_naar_net` daadwerkelijk ondersteunt. De planner kan die fysieke werking niet bevestigen. Test de keten en de onafhankelijke stop vóór ingebruikname.

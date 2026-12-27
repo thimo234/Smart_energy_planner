@@ -668,8 +668,14 @@ for (const Type of [Card, Mini]) {
   assert.equal(hour(32).running,true);
   assert.equal(hour(32).demand.toFixed(2),'0.80');
   assert.equal(hour(-2).actualDemand,undefined);
-  assert.deepEqual(view.recordedBands(time(0),time(50)).map(b=>[+b.start,+b.end,b.historical]),
-    [[start,+time(8),true],[+time(10),+time(30),true],[+time(40),+time(50),true]]);
+  const history = () => view.recordedBands(time(0),time(50)).map(b=>[+b.start,+b.end,b.mode,b.historical]);
+  assert.deepEqual(history(), [
+    [start,+time(8),'ontladen',true], [+time(10),+time(30),'ontladen',true],
+    [+time(30),+time(40),'accu_uit',true], [+time(40),+time(50),'laden_van_net',true],
+  ]);
+  view._historyUntil = +time(37);
+  assert.deepEqual(history().at(-1), [+time(30),+time(37),'accu_uit',true]);
+  delete view._historyUntil;
   view._history['sensor.use']=rows([[-2,1],[9,'unknown'],[20,2]]);
   assert.equal(hour(32).actualDemand,undefined);
   view._history['sensor.pv']=rows([[-2,200],[9,'unavailable'],[9.02,200],[20,500]]);

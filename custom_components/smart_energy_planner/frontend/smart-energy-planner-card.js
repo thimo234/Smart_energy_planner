@@ -317,9 +317,9 @@ class SmartEnergyPlannerCard extends HTMLElement {
       .map(row => ({at:new Date(row.last_changed || row.last_updated),mode:row.state}))
       .filter(row => row.at < end).sort((a,b) => a.at-b.at);
     schedule.push({at:end});
-    // Keep unavailable/off transitions until after merging, so gaps stay gaps.
-    const active = ['laden_van_net','laden_met_zonne_energie','ontladen','ontladen_naar_net'];
-    return this.modeBands(schedule,start,end).filter(b => active.includes(b.mode))
+    // Filter after splitting: unknown/unavailable are gaps, but recorded standby is a mode.
+    const modes = ['accu_uit','laden_van_net','laden_met_zonne_energie','ontladen','ontladen_naar_net'];
+    return this.modeBands(schedule,start,end).filter(b => modes.includes(b.mode))
       .map(b => ({...b,historical:true}));
   }
 
@@ -1962,8 +1962,10 @@ class SmartEnergyPlannerCard extends HTMLElement {
           top: 0;
         }
         .mode-box.mode-history {
-          background-image: repeating-linear-gradient(135deg, transparent 0 4px, rgba(0,0,0,.32) 4px 7px);
-          border-style: dashed;
+          /* Short recorded states must not extend into a gap or beyond Recorder's cutoff. */
+          min-width: 0;
+          box-sizing: border-box;
+          border: 0;
         }
         .mode-box.mode-preview {
           outline: 1px dashed currentColor;
@@ -1972,8 +1974,13 @@ class SmartEnergyPlannerCard extends HTMLElement {
         }
         .mode-box.selected-mode {
           box-shadow: inset 0 0 0 3px var(--primary-text-color);
-          filter: brightness(1.2);
           z-index: 1;
+        }
+        .mode-box.mode-history.selected-mode {
+          box-shadow: inset 0 3px var(--primary-text-color), inset 0 -3px var(--primary-text-color);
+        }
+        .mode-box.selected-mode:not(.mode-history):not(.mode-accu-uit) {
+          filter: brightness(1.2);
         }
         .legend {
           align-items: center;
