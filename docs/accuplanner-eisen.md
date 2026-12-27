@@ -216,6 +216,16 @@ telt niet mee. Bij 10 kWh, 60% reserve en 2 kWh extra aanvulling in de accu is
 de grens 40%; bij 4 kWh is dat de fysieke ondergrens van 20%. Dat is geen
 leegloopdoel en geeft geen toestemming voor extra teruglevering.
 
+Vanaf 0.2.51 hoeft de prijs niet elk kwartier gelijk te zijn. Volg de
+ononderbroken huisvraag vanaf nu, ook als het eerste kwartier maar deels
+resteert en de normale reserve pas later wordt bereikt. Toets elk kwartier
+tegen hetzelfde concrete laadblok. Stop bij ontbrekende gegevens, een
+onderbreking of een kwartier dat de marge na verliezen niet haalt. Tel geen
+latere piek over zo'n gat heen mee. Gebruik voor de hercontrole van de
+startkosten het laagste betrokken piektarief, ook bij de eerste vrijgave.
+Als een laatste kwartier daardoor de startkosten niet meer dekt, behoud dan
+het langste aaneengesloten deel vanaf nu dat de toets wel doorstaat.
+
 Vergelijk bij gelijke eindvoorraad de vermeden inkoop met extra netinkoop of
 gemiste teruglevering bij echt zonne-overschot. Verwerk verliezen en extra
 startkosten één keer. De nettobesparing per geleverde kWh moet ten minste de

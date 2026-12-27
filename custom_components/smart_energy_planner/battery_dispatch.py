@@ -111,14 +111,18 @@ def _pair_reserve(rows, steps, stock, floor, minimum, continuing, receipt, reser
         receipt = None
     if stock <= minimum or stock < floor - 1e-8 and (not receipt or floor-stock > receipt['amount'] + 1e-8):
         return floor
-    peak = rows[0][2]
+    # The current peak may span different tariffs. Its end depends on the
+    # cost of the particular refill, not on equality with the first price.
+    prefix_price = receipt['peak'] if receipt else rows[0][2]
     energy = stock
     homes = []
     for i, (_, _, price, options) in enumerate(rows):
         mode, delta = steps[i]
         draw = next((-d for m, d, _ in options if m == HOME), 0.)
-        if price != peak or not draw or mode not in (HOME, OFF):
+        if not draw or mode not in (HOME, OFF):
             break
+        if not homes:
+            prefix_price = min(prefix_price, price)
         energy += delta
         if energy <= floor + 1e-8 and draw + delta > 1e-8:
             homes.append((i, draw, -delta))
@@ -128,7 +132,7 @@ def _pair_reserve(rows, steps, stock, floor, minimum, continuing, receipt, reser
         return floor
     # Find consecutive spare intervals with the same source and unit cost.
     blocks = []
-    for i in range(homes[-1][0] + 1, len(rows)):
+    for i in range(homes[0][0] + 1, len(rows)):
         mode, delta = steps[i]
         if mode == HOME:
             break
@@ -144,46 +148,58 @@ def _pair_reserve(rows, steps, stock, floor, minimum, continuing, receipt, reser
     if not blocks:
         return floor
     baseline_starts = _starts(rows, steps, continuing)
-    if receipt:
-        peak = min(peak, receipt['peak'])
     best = None
     for source, rate, slots in blocks:
         first = slots[0][0]
         cutoff = rows[first][0] - STOP_GUARD
+        # rate already includes conversion losses and the required margin.
+        left = min(energy - minimum, sum(d for _, d in slots))
         available = []
         for i, draw, used in homes:
-            start, end = rows[i][:2]
-            spare = draw * min(1., (cutoff-start)/(end-start)) - used
-            if spare > 1e-8:
-                available.append((i, spare))
-        amount = min(energy - minimum, sum(d for _, d in available), sum(d for _, d in slots))
-        if amount <= 1e-8:
-            continue
-        candidate = steps.copy()
-        for mode, direction, parts in ((HOME, -1, available), (source, 1, slots)):
+            start, end, price, _ = rows[i]
+            if left <= 1e-8 or start >= cutoff or min(prefix_price, price) * ETA < rate - 1e-10:
+                break
+            spare = min(left, draw * min(1., (cutoff-start)/(end-start)) - used)
+            if spare <= 1e-8:
+                break
+            available.append((i, spare))
+            left -= spare
+        # A marginal tail can lower the receipt price enough to fail the
+        # start-cost check. Retry shorter contiguous peaks only in that case.
+        while available:
+            candidate = steps.copy()
+            peak = prefix_price
+            amount = gain = 0.
+            for i, spare in available:
+                candidate[i] = HOME, steps[i][1] - spare
+                peak = min(peak, rows[i][2])
+                amount += spare
+                gain += spare * (rows[i][2] * ETA - rate)
             left = amount
-            for i, spare in parts:
+            for i, spare in slots:
                 if spare <= 1e-9:
                     continue
                 used = min(left, spare)
-                candidate[i] = mode, steps[i][1] + direction * used
+                candidate[i] = source, steps[i][1] + used
                 left -= used
                 if left < 1e-9:
                     break
-        starts = max(prior_starts, _starts(rows, candidate, continuing) - baseline_starts)
-        gain = amount * (peak * ETA - rate) - starts * START_COST
-        if receipt:
-            # The baseline already contains the measured refill. Recheck the
-            # whole growing pair, counting overlapping starts only once.
-            starts = max(receipt['starts'], starts + refill_starts)
-            total = floor - stock + amount
+            starts = max(prior_starts, _starts(rows, candidate, continuing) - baseline_starts)
+            gain -= starts * START_COST
+            if receipt:
+                # The baseline already contains the measured refill. Recheck the
+                # whole growing pair, counting overlapping starts only once.
+                starts = max(receipt['starts'], starts + refill_starts)
+            total = amount + max(0., floor - stock)
             if total * (peak * ETA - rate) < starts * START_COST - 1e-10:
+                available.pop()
                 continue
-        if gain >= -1e-10 and (best is None or gain > best[0]):
-            best = gain, amount, candidate, slots, source, rate, starts
+            if gain >= -1e-10 and (best is None or gain > best[0]):
+                best = gain, amount, candidate, slots, source, rate, peak, starts
+            break
     if best is None:
         return floor
-    _, amount, candidate, slots, source, rate, starts = best
+    _, amount, candidate, slots, source, rate, peak, starts = best
     steps[:] = candidate
     limit = max(minimum, energy - amount)
     reserve.update(floor=floor, amount=floor-limit, mode=source, rate=rate, peak=peak, starts=starts,
