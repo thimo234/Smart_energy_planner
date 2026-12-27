@@ -25,7 +25,7 @@ from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 from homeassistant.util import dt as dt_util
 
-from .battery_dispatch import dispatch, OFF, SUN, GRID, HOME, ETA, STOP_GUARD
+from .battery_dispatch import dispatch, OFF, SUN, GRID, HOME, EXPORT, DRAW, ETA, STOP_GUARD
 from .battery_forecast import (
     align_price_responsive_demand_to_cheap_hours,
     build_energy_balance_slots,
@@ -65,6 +65,7 @@ from .battery_planner import (
 )
 from .const import (
     CONF_BATTERY_APX_CONTROL,
+    CONF_BATTERY_SOLAR_EXPORT,
     CONF_BATTERY_NO_CHARGE_MIN_SOC_PERCENT,
     CONF_BATTERY_CAPACITY_KWH,
     CONF_BATTERY_MAX_CHARGE_KW,
@@ -257,7 +258,7 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
             else:
                 self._invalid_energy = True
 
-        modes = (HOME, GRID, SUN)
+        modes = (HOME, EXPORT, GRID, SUN)
         last = state.get('last_direction')
         valid_stop = (isinstance(last, (tuple, list)) and len(last) == 2 and timestamp(last[1])
                       and (last[0] in modes or (last[0] == OFF and last[1] == 0)))
@@ -654,7 +655,7 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                 # The last stop hides any earlier opposite run. Its reversal
                 # pause (including run-on) had to finish by this stop. Merge
                 # this worst case with any known intervals, not on top of them.
-                intervals.append((cursor, stopped - STOP_GUARD, GRID if last == HOME else HOME))
+                intervals.append((cursor, stopped - STOP_GUARD, GRID if last in DRAW else HOME))
                 self._legacy_stop = False
         # Adjacent price windows and a replan during a stop tail overlap.
         # Merge independently by direction to avoid counting seconds twice.
@@ -664,7 +665,7 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                 continue
             if min(t, end) > stopped:
                 last, stopped = mode, min(t, end)
-            home = mode == HOME
+            home = mode in DRAW
             until = min(t, end + STOP_GUARD)
             seconds = max(0., until - max(begin, through[home]))
             through[home] = max(through[home], until)
@@ -781,7 +782,7 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
             # A control gap ends sample eligibility, not the age of the SOC.
             self._soc_seen = (*self._soc_seen[:3], None)
         last, stopped = self._last_direction
-        if continuing == HOME and soc is not None and soc * capacity <= floor * 100:
+        if continuing in DRAW and soc is not None and soc * capacity <= floor * 100:
             return self._hold_for_stop(windows)
         if limits and reason in ('forecast_cost', 'waiting_for_battery_soc'):
             fill_kw, draw_kw = self._dispatch_limits(t, limits)
@@ -794,7 +795,7 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                 continue
             begin = datetime.fromisoformat(w['start']).timestamp()
             end = datetime.fromisoformat(w['execute_until']).timestamp()
-            if last != OFF and (last == HOME) != (w['mode'] == HOME) and begin < stopped + STOP_GUARD:
+            if last != OFF and (last in DRAW) != (w['mode'] in DRAW) and begin < stopped + STOP_GUARD:
                 return self._hold_for_stop(windows)
             intervals.append((begin, end, w['mode']))
         self._released_intervals = intervals
@@ -2388,6 +2389,10 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
             exposure=self._dispatch_energy[1:3], last_direction=self._last_direction,
             minimum=battery_capacity * battery_min_soc_percent / 100,
             receipt=getattr(self, '_reserve_refill', None), reserve=reserve,
+            solar_export=(self._config.get(CONF_BATTERY_SOLAR_EXPORT) is True
+                          and self._config.get(CONF_BATTERY_APX_CONTROL) is True
+                          and bool(self._config_entity_id(CONF_EXPORT_PRICE_SENSOR))
+                          and not getattr(self, '_invalid_energy', False)),
         ) if battery_enabled else ([], 'not_applicable')
         if reserve:
             battery_no_charge_min_soc_percent = max(
@@ -2426,7 +2431,7 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
             if battery_soc_percent is not None and battery_soc_percent >= protected_percent:
                 self._reserve_refill = None
         self._charge_session_started = planned_current_mode in (SUN, GRID)
-        self._discharge_session_started = planned_current_mode == HOME
+        self._discharge_session_started = planned_current_mode in DRAW
         planned_solar_charge_windows = [w for w in full_planned_mode_windows if w['mode'] == SUN]
         planned_grid_charge_windows = [w for w in full_planned_mode_windows if w['mode'] == GRID]
         next_planned_solar_charge_start = min(

@@ -47,6 +47,7 @@
           "export_price_sensor": "Terugleverprijs sensor",
           "solcast_today_sensor": "Solcast zonneverwachting voor vandaag",
           "battery_soc_sensor": "Accu laadstatus sensor",
+          "battery_solar_export": "APX: boven de reserve terugleveren om ruimte te maken voor zon (vereist netontlading)",
           "battery_apx_control": "APX 10 kWh aansturen (zelfstandige stop op 20% en 100%; uit = alleen plannen)",
           "battery_discharge_power_sensor": "Actueel ontlaadvermogen (optioneel, W)",
           "battery_discharged_energy_sensor": "Totale ontlading accu (optioneel, kWh; stap ≤ 0,1, vertraging ≤ 60 s)",
@@ -102,6 +103,7 @@
           "export_price_sensor": "Terugleverprijs sensor",
           "solcast_today_sensor": "Solcast zonneverwachting voor vandaag",
           "battery_soc_sensor": "Accu laadstatus sensor",
+          "battery_solar_export": "APX: boven de reserve terugleveren om ruimte te maken voor zon (vereist netontlading)",
           "battery_apx_control": "APX 10 kWh aansturen (zelfstandige stop op 20% en 100%; uit = alleen plannen)",
           "battery_discharge_power_sensor": "Actueel ontlaadvermogen (optioneel, W)",
           "battery_discharged_energy_sensor": "Totale ontlading accu (optioneel, kWh; stap ≤ 0,1, vertraging ≤ 60 s)",
@@ -175,6 +177,7 @@
           "description": "Prijzen en hoofdverbruik komen uit het huishouden.",
           "data": {
             "battery_soc_sensor": "Accu laadstatus sensor",
+            "battery_solar_export": "APX: boven de reserve terugleveren om ruimte te maken voor zon (vereist netontlading)",
             "battery_apx_control": "APX 10 kWh aansturen (zelfstandige stop op 20% en 100%; uit = alleen plannen)",
             "battery_discharge_power_sensor": "Actueel ontlaadvermogen (optioneel, W)",
             "battery_discharged_energy_sensor": "Totale ontlading accu (optioneel, kWh; stap ≤ 0,1, vertraging ≤ 60 s)",
@@ -264,6 +267,7 @@
           "description": "Prijzen en hoofdverbruik komen uit het huishouden.",
           "data": {
             "battery_soc_sensor": "Accu laadstatus sensor",
+            "battery_solar_export": "APX: boven de reserve terugleveren om ruimte te maken voor zon (vereist netontlading)",
             "battery_apx_control": "APX 10 kWh aansturen (zelfstandige stop op 20% en 100%; uit = alleen plannen)",
             "battery_discharge_power_sensor": "Actueel ontlaadvermogen (optioneel, W)",
             "battery_discharged_energy_sensor": "Totale ontlading accu (optioneel, kWh; stap ≤ 0,1, vertraging ≤ 60 s)",
@@ -334,6 +338,7 @@
           "description": "Prijzen en hoofdverbruik komen uit het huishouden.",
           "data": {
             "battery_soc_sensor": "Accu laadstatus sensor",
+            "battery_solar_export": "APX: boven de reserve terugleveren om ruimte te maken voor zon (vereist netontlading)",
             "battery_apx_control": "APX 10 kWh aansturen (zelfstandige stop op 20% en 100%; uit = alleen plannen)",
             "battery_discharge_power_sensor": "Actueel ontlaadvermogen (optioneel, W)",
             "battery_discharged_energy_sensor": "Totale ontlading accu (optioneel, kWh; stap ≤ 0,1, vertraging ≤ 60 s)",

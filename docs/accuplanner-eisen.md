@@ -1,5 +1,13 @@
 # Eisen aan de accuplanner
 
+## Ruimte maken voor zonnestroom (0.2.49)
+
+Extra netontlading is een aparte keuze, standaard uit. Vereist APX-aansturing, een geconfigureerde terugleverprijs en een installatie die `ontladen_naar_net` daadwerkelijk ondersteunt. De planner kan die fysieke werking niet bevestigen. Test de keten en de onafhankelijke stop vóór ingebruikname.
+
+De planner vergelijkt per herberekening maximaal één extra verkoopvenster met het gewone plan. Tot het eerste aaneengesloten zonoverschot (binnen 18 uur) moet alle voorspelde huisvraag al gedekt zijn uit de accu. Verkoop mag alleen uit het restant boven de ingestelde reserve, nooit uit een vrijgave voor huisverbruik. De extra ontlading moet in datzelfde zonneblok bovenop de bestaande lading weer worden aangevuld tot dezelfde volle accu, zonder netinkoop. Trek de omschakelpauze van vijf minuten na de laatste ontlading (ook voor het huis) af van de beschikbare laadtijd. Houd bij het berekenen van het verkoopbare restant rekening met meetonnauwkeurigheid en reeds verbruikte energie sinds de meting. Kies het beste positieve verschil na gemiste teruglevering, omzettingsverlies, minimumwinst en extra starts. Geen garantie op een globaal optimum of op de voorspelde zon.
+
+Alleen het actuele verkoopvenster kan worden vrijgegeven, binnen de bestaande grenzen voor meetleeftijd, meetonnauwkeurigheid, vermogen, verbruik sinds de meting en uitlooptijd. Daarna is een nieuwe beoordeling nodig. De economische reserve (bijvoorbeeld 60%) blijft voor eigen verbruik onder de bestaande voorwaarden tijdelijk vrij te geven en is dus geen gegarandeerde noodstroomgrens.
+
 ## Doorlopende meetlijn en automatisch leren (26 december 2026, 0.2.47)
 
 Deze eisen vervangen de eerdere handmatige apparaatschema’s en de aparte temperatuursensor uit 0.2.46. De grote kaart tekent meetwaarden en prognose met dezelfde vloeiende lijn. Het laatste meetpunt sluit bij ‘Nu’ aan op de prognose, ook bij normale vertraging binnen één verversingsinterval. Alleen de tekening sluit aan: de gemeten kWh worden niet aangevuld. Echte gaten blijven open en nul blijft zichtbaar. De uurselectie houdt meting en prognose gescheiden.

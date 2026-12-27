@@ -47,6 +47,7 @@
           "export_price_sensor": "Export price sensor",
           "solcast_today_sensor": "Solcast solar forecast for today",
           "battery_soc_sensor": "Battery state of charge sensor",
+          "battery_solar_export": "APX: export above reserve to make room for solar (requires grid discharge)",
           "battery_apx_control": "Control APX 10 kWh (independent stops at 20% and 100%; off = preview only)",
           "battery_discharge_power_sensor": "Discharge power (optional, W)",
           "battery_discharged_energy_sensor": "Gross discharge meter (optional, kWh; step ≤ 0.1, lag ≤ 60 s)",
@@ -102,6 +103,7 @@
           "export_price_sensor": "Export price sensor",
           "solcast_today_sensor": "Solcast solar forecast for today",
           "battery_soc_sensor": "Battery state of charge sensor",
+          "battery_solar_export": "APX: export above reserve to make room for solar (requires grid discharge)",
           "battery_apx_control": "Control APX 10 kWh (independent stops at 20% and 100%; off = preview only)",
           "battery_discharge_power_sensor": "Discharge power (optional, W)",
           "battery_discharged_energy_sensor": "Gross discharge meter (optional, kWh; step ≤ 0.1, lag ≤ 60 s)",
@@ -175,6 +177,7 @@
           "description": "Prices and total consumption come from the household.",
           "data": {
             "battery_soc_sensor": "Battery state of charge sensor",
+            "battery_solar_export": "APX: export above reserve to make room for solar (requires grid discharge)",
             "battery_apx_control": "Control APX 10 kWh (independent stops at 20% and 100%; off = preview only)",
             "battery_discharge_power_sensor": "Discharge power (optional, W)",
             "battery_discharged_energy_sensor": "Gross discharge meter (optional, kWh; step ≤ 0.1, lag ≤ 60 s)",
@@ -264,6 +267,7 @@
           "description": "Prices and total consumption come from the household.",
           "data": {
             "battery_soc_sensor": "Battery state of charge sensor",
+            "battery_solar_export": "APX: export above reserve to make room for solar (requires grid discharge)",
             "battery_apx_control": "Control APX 10 kWh (independent stops at 20% and 100%; off = preview only)",
             "battery_discharge_power_sensor": "Discharge power (optional, W)",
             "battery_discharged_energy_sensor": "Gross discharge meter (optional, kWh; step ≤ 0.1, lag ≤ 60 s)",
@@ -334,6 +338,7 @@
           "description": "Prices and total consumption come from the household.",
           "data": {
             "battery_soc_sensor": "Battery state of charge sensor",
+            "battery_solar_export": "APX: export above reserve to make room for solar (requires grid discharge)",
             "battery_apx_control": "Control APX 10 kWh (independent stops at 20% and 100%; off = preview only)",
             "battery_discharge_power_sensor": "Discharge power (optional, W)",
             "battery_discharged_energy_sensor": "Gross discharge meter (optional, kWh; step ≤ 0.1, lag ≤ 60 s)",

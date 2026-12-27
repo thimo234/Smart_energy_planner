@@ -69,6 +69,7 @@ from .const import (
     DEFAULT_BATTERY_RESERVE_DAY_PREMIUM_PERCENT,
     CONF_BATTERY_SOC_SENSOR,
     CONF_BATTERY_APX_CONTROL,
+    CONF_BATTERY_SOLAR_EXPORT,
     battery_control_limits,
     CONF_BATTERY_DISCHARGE_POWER_SENSOR,
     CONF_BATTERY_DISCHARGED_ENERGY_SENSOR,
@@ -286,6 +287,9 @@ def _build_battery_schema(hass: HomeAssistant, user_input: dict[str, Any] | None
             ): selector.EntitySelector(selector.EntitySelectorConfig(domain='sensor')),
             vol.Required(
                 CONF_BATTERY_APX_CONTROL, default=bool(battery_control_limits(user_input)),
+            ): selector.BooleanSelector(),
+            vol.Required(
+                CONF_BATTERY_SOLAR_EXPORT, default=user_input.get(CONF_BATTERY_SOLAR_EXPORT, False),
             ): selector.BooleanSelector(),
             vol.Required(
                 CONF_PRICE_RESOLUTION,

@@ -47,6 +47,7 @@ DEFAULT_PRICE_PEAK_MIN_PROMINENCE_PERCENT = 10.0
 CONF_BATTERY_ENABLED = "battery_enabled"
 CONF_BATTERY_SOC_SENSOR = "battery_soc_sensor"
 CONF_BATTERY_APX_CONTROL = "battery_apx_control"
+CONF_BATTERY_SOLAR_EXPORT = "battery_solar_export"
 CONF_BATTERY_DISCHARGE_POWER_SENSOR = "battery_discharge_power_sensor"
 CONF_BATTERY_DISCHARGED_ENERGY_SENSOR = "battery_discharged_energy_sensor"
 CONF_BATTERY_CAPACITY_KWH = "battery_capacity_kwh"
