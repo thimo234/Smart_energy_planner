@@ -1,4 +1,4 @@
-"""Finite horizon battery dispatch. No cycle memory, jobs or retained proposals."""
+"""Finite horizon battery dispatch. Revalidate outstanding reserve purchases on every pass."""
 from datetime import datetime
 from math import isfinite, sqrt
 
@@ -66,9 +66,133 @@ def _choice(stock, capacity, floor, options, future, continuing):
     return best
 
 
+def _valid_receipt(receipt, floor, minimum, now):
+    if not isinstance(receipt, dict) or receipt.get('mode') not in (GRID, SUN):
+        return False
+    if not all(type(receipt.get(k)) in (int, float) and isfinite(receipt[k])
+               for k in ('floor', 'start', 'end', 'rate', 'amount', 'peak')):
+        return False
+    if type(receipt.get('starts')) is not int or receipt['starts'] < 0:
+        return False
+    return (receipt['floor'] == floor and receipt['start'] < receipt['end'] > now.timestamp()
+            and 0 < receipt['amount'] <= floor - minimum + 1e-8)
+
+
+def _matches(receipt, row, mode, rate):
+    return (receipt['start'] <= row[0] and row[1] <= receipt['end']
+            and mode == receipt['mode'] and rate <= receipt['rate'] + 1e-10)
+
+
+def _starts(rows, steps, previous):
+    """Count actual starts, including the stop at the end of a partial slot."""
+    count = 0
+    for row, (mode, delta) in zip(rows, steps):
+        if mode not in (OFF, previous):
+            count += 1
+        full = any(m == mode and abs(d - delta) <= 1e-9 for m, d, _ in row[3])
+        previous = mode if full else OFF
+    return count
+
+
+def _pair_reserve(rows, steps, stock, floor, minimum, continuing, receipt, reserve, refill_starts):
+    """Extend the current household peak, leaving the baseline inventory intact after refill.
+
+    Steps are (mode, signed DC kWh). Only spare charge capacity counts. Never
+    cross another discharge or make a second claim on an outstanding refill.
+    """
+    # Before a measured shortfall, replan the refill but keep the start
+    # costs of the ongoing HOME pair, even while still above reserve.
+    prior_starts = 0
+    if receipt and stock >= floor:
+        if continuing == HOME:
+            prior_starts = receipt['starts']
+        receipt = None
+    if stock <= minimum or stock < floor - 1e-8 and (not receipt or floor-stock > receipt['amount'] + 1e-8):
+        return floor
+    peak = rows[0][2]
+    energy = stock
+    homes = []
+    for i, (_, _, price, options) in enumerate(rows):
+        mode, delta = steps[i]
+        draw = next((-d for m, d, _ in options if m == HOME), 0.)
+        if price != peak or not draw or mode not in (HOME, OFF):
+            break
+        energy += delta
+        if energy <= floor + 1e-8 and draw + delta > 1e-8:
+            homes.append((i, draw, -delta))
+        elif mode == OFF:
+            break
+    if not homes:
+        return floor
+    # Find consecutive spare intervals with the same source and unit cost.
+    blocks = []
+    for i in range(homes[-1][0] + 1, len(rows)):
+        mode, delta = steps[i]
+        if mode == HOME:
+            break
+        for source, change, rate in rows[i][3]:
+            if source not in (GRID, SUN):
+                continue
+            if receipt and not _matches(receipt, rows[i], source, rate):
+                continue
+            if not blocks or blocks[-1][:2] != (source, rate) or blocks[-1][2][-1][0] != i-1:
+                blocks.append((source, rate, []))
+            # Already full slots join the two spare ends of the same block.
+            blocks[-1][2].append((i, max(0., change - delta)))
+    if not blocks:
+        return floor
+    baseline_starts = _starts(rows, steps, continuing)
+    if receipt:
+        peak = min(peak, receipt['peak'])
+    best = None
+    for source, rate, slots in blocks:
+        first = slots[0][0]
+        cutoff = rows[first][0] - STOP_GUARD
+        available = []
+        for i, draw, used in homes:
+            start, end = rows[i][:2]
+            spare = draw * min(1., (cutoff-start)/(end-start)) - used
+            if spare > 1e-8:
+                available.append((i, spare))
+        amount = min(energy - minimum, sum(d for _, d in available), sum(d for _, d in slots))
+        if amount <= 1e-8:
+            continue
+        candidate = steps.copy()
+        for mode, direction, parts in ((HOME, -1, available), (source, 1, slots)):
+            left = amount
+            for i, spare in parts:
+                if spare <= 1e-9:
+                    continue
+                used = min(left, spare)
+                candidate[i] = mode, steps[i][1] + direction * used
+                left -= used
+                if left < 1e-9:
+                    break
+        starts = max(prior_starts, _starts(rows, candidate, continuing) - baseline_starts)
+        gain = amount * (peak * ETA - rate) - starts * START_COST
+        if receipt:
+            # The baseline already contains the measured refill. Recheck the
+            # whole growing pair, counting overlapping starts only once.
+            starts = max(receipt['starts'], starts + refill_starts)
+            total = floor - stock + amount
+            if total * (peak * ETA - rate) < starts * START_COST - 1e-10:
+                continue
+        if gain >= -1e-10 and (best is None or gain > best[0]):
+            best = gain, amount, candidate, slots, source, rate, starts
+    if best is None:
+        return floor
+    _, amount, candidate, slots, source, rate, starts = best
+    steps[:] = candidate
+    limit = max(minimum, energy - amount)
+    reserve.update(floor=floor, amount=floor-limit, mode=source, rate=rate, peak=peak, starts=starts,
+                   start=receipt['start'] if receipt else rows[slots[0][0]][0],
+                   end=receipt['end'] if receipt else rows[slots[-1][0]][1])
+    return limit
+
+
 def dispatch(slots, now, stock, capacity, floor, charge, discharge, margin, *,
              continuing=OFF, reference=None, sample_at=None, soc_step=None, dc_limits=None,
-             exposure=(0., 0.), last_direction=(OFF, 0.)):
+             exposure=(0., 0.), last_direction=(OFF, 0.), minimum=None, receipt=None, reserve=None):
     """Minimize incremental energy cost plus acquisition margin and switch cost.
 
     Terminal energy retains replacement value at the cheapest known tariff.
@@ -110,26 +234,68 @@ def dispatch(slots, now, stock, capacity, floor, charge, discharge, margin, *,
         return datetime.fromtimestamp(ts, tz=now.tzinfo).isoformat()
 
     measured = stock
+    age = None if sample_at is None else now.timestamp() - sample_at.timestamp()
+    stale = age is None or not 0 <= age < 1800
+    # Stale readings may propose an outstanding purchase for the standby
+    # guard, never a new reserve discharge or an executable release here.
+    flexible = (reserve is not None and dc_limits is not None
+                and minimum is not None and 0 <= minimum < floor)
+    if not flexible or not _valid_receipt(receipt, floor, minimum, now):
+        receipt = None
+    due = max(0., min(receipt['amount'], floor - stock)) if receipt else 0.
+
+    def plan_steps(due):
+        stock = measured
+        steps = []
+        previous_mode = continuing
+        refill_starts = 0
+        savings = 0.
+        for row, future in zip(rows, reversed(tables)):
+            options = row[3]
+            initial = stock
+            _, mode, stock, fraction = _choice(stock, capacity, floor, options, future, previous_mode)
+            if due > 1e-8:
+                for source, change, rate in options:
+                    if source in (SUN, GRID) and _matches(receipt, row, source, rate):
+                        # Only the measured addition needs a purchase. Accumulate
+                        # its value across slots, not a start per slot or refresh.
+                        amount = min(due, change)
+                        if stock - initial < amount - 1e-9:
+                            if source not in (mode, previous_mode):
+                                refill_starts += 1
+                            savings += (amount - (stock-initial)) * (receipt['peak'] * ETA - rate)
+                            mode = source
+                            stock = initial + amount
+                            fraction = amount / change
+                        break
+                due = max(0., due - (stock-initial))
+            steps.append((mode, stock-initial))
+            previous_mode = mode if fraction >= 1.-1e-9 else OFF
+        return steps, due, refill_starts, savings
+
+    steps, due, refill_starts, savings = plan_steps(due)
+    if flexible and not stale and due <= 1e-8:
+        floor = _pair_reserve(rows, steps, measured, floor, minimum, continuing, receipt, reserve,
+                              refill_starts)
+    # A growing peak can still fund the whole pair. Otherwise a standalone
+    # refill must cover its starts on the actual shortfall, not the forecast.
+    if refill_starts and not reserve and savings < max(receipt['starts'], refill_starts) * START_COST - 1e-10:
+        steps, *_ = plan_steps(0.)
     commands = []
-    previous_mode = continuing
-    for (start, end, price, options), future in zip(rows, reversed(tables)):
-        initial = stock
-        _, mode, stock, fraction = _choice(stock, capacity, floor, options, future, previous_mode)
+    for (start, end, price, options), (mode, delta) in zip(rows, steps):
+        fraction = min(1., delta/next(d for m, d, _ in options if m == mode)) if mode != OFF else 1.
+
         stop = start + (end - start) * fraction
         if iso(start) != iso(stop):
             command = dict(start=iso(start), end=iso(stop), mode=mode, price=price)
             if mode in (SUN, GRID):
-                command.update(charge_kwh=round((stock-initial)/ETA, 6),
+                command.update(charge_kwh=round(delta/ETA, 6),
                                usable_hours=round((stop-start)/3600, 6))
             commands.append(command)
-        previous_mode = mode
         if iso(stop) != iso(end):
             commands.append(dict(start=iso(stop), end=iso(end), mode=OFF, price=price))
-            previous_mode = OFF
     # A report grants one bounded budget, even across a restart. Deduct
     # worst-case unobserved operation since the measurement, in both directions.
-    age = None if sample_at is None else now.timestamp() - sample_at.timestamp()
-    stale = age is None or not 0 <= age < 1800
     if stale or dc_limits is None:
         # Forecast rates cannot bound depletion during a delayed stop. Preserve
         # the economic preview, but never authorize a command on those alone.

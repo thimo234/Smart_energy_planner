@@ -238,6 +238,7 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
         def timestamp(value):
             return type(value) in (float, int) and 0 <= value < 253402300800
 
+        self._reserve_refill = state.get('reserve_refill')
         # Restore age and ordering constraints, never a live SOC.
         baseline = state.get('soc_baseline')
         if baseline is not None:
@@ -465,6 +466,7 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
     def _dispatch_snapshot(self):
         seen = getattr(self, '_soc_seen', None)
         return {
+            'reserve_refill': getattr(self, '_reserve_refill', None),
             'soc_sample_at': seen[3].timestamp() if seen and seen[3] else None,
             'last_direction': getattr(self, '_last_direction', None),
             'released_intervals': getattr(self, '_released_intervals', ()),
@@ -2376,13 +2378,20 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
         dc_limits = battery_control_limits(self._config)
         self._settle_dispatch(now.timestamp(), continuing)
         effective_limits = self._dispatch_limits(now.timestamp(), dc_limits)
+        protected_percent = battery_no_charge_min_soc_percent
+        reserve = {}
         full_planned_mode_windows, engine_reason = dispatch(
             energy_balance_slots, now, battery_total_energy_kwh if battery_soc_percent is not None else None,
             battery_capacity, battery_capacity * battery_no_charge_min_soc_percent / 100,
             max_charge, max_discharge, battery_min_profit, continuing=continuing, reference=reference,
             sample_at=window_sample_at, soc_step=window_soc_step, dc_limits=effective_limits,
             exposure=self._dispatch_energy[1:3], last_direction=self._last_direction,
+            minimum=battery_capacity * battery_min_soc_percent / 100,
+            receipt=getattr(self, '_reserve_refill', None), reserve=reserve,
         ) if battery_enabled else ([], 'not_applicable')
+        if reserve:
+            battery_no_charge_min_soc_percent = max(
+                battery_min_soc_percent, (reserve['floor'] - reserve['amount']) * 100 / battery_capacity)
         engine_reason = self._extend_discharge(
             full_planned_mode_windows, engine_reason, now, window_sample_at, battery_soc_percent,
             window_soc_step, battery_capacity, battery_capacity * battery_no_charge_min_soc_percent / 100,
@@ -2409,6 +2418,13 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
             first = full_planned_mode_windows[0]
             if first['execute_until'] != first['start']:
                 planned_current_mode = first['mode']
+        if reserve and planned_current_mode == HOME:
+            self._reserve_refill = reserve
+            no_charge_reserve_kwh = max(0., no_charge_reserve_kwh - reserve['amount'])
+        else:
+            battery_no_charge_min_soc_percent = protected_percent
+            if battery_soc_percent is not None and battery_soc_percent >= protected_percent:
+                self._reserve_refill = None
         self._charge_session_started = planned_current_mode in (SUN, GRID)
         self._discharge_session_started = planned_current_mode == HOME
         planned_solar_charge_windows = [w for w in full_planned_mode_windows if w['mode'] == SUN]

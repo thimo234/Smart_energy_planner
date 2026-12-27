@@ -189,15 +189,22 @@ Bij vrijwel zelfvoorzienend zomergebruik mag de accu voor het huishouden tot
 Toets vanaf vol respectievelijk 4 en 8 kWh vóór verliezen; bij 98% in de
 winter 3,8 kWh. Geen ontlading op of onder de toepasselijke grens.
 
-## E16-B6-R3 — prijs en noodreserve (beleidskeuze nog open)
+## E16-B6-R3 — evenredige reservevrijgave (vanaf 0.2.48)
 
-De besparing op de extra kWh onder 60% is leidend, niet de kalender. Vergelijk
-bij gelijke eindvoorraad de vermeden inkoop met de kosten van opnieuw laden
-(netprijs of gemiste teruglevering bij echt overschot), inclusief verlies,
-marge voor slijtage en startkosten. Het opgegeven verschil van 11 ct/kWh is
-bruto: pas het niet nogmaals toe als het al in de tarieven zit. Laat bij kleine
-verschillen de noodbuffer staan. Drempel en vrijgave bij uitsluitend netladen
-zijn niet afgesproken; geen automatische verlaging van de ingestelde reserve.
+Deze regel vervangt de vaste seizoensgrens voor eigen verbruik. Geef tijdens
+het huidige dure blok alleen het deel van de reserve vrij dat de planner in
+een volgend laadblok extra kan aanvullen. Plan beide acties samen. Een lage
+prijs of zonverwachting alleen is niet voldoende. Reeds benutte laadruimte
+telt niet mee. Bij 10 kWh, 60% reserve en 2 kWh extra aanvulling in de accu is
+de grens 40%; bij 4 kWh is dat de fysieke ondergrens van 20%. Dat is geen
+leegloopdoel en geeft geen toestemming voor extra teruglevering.
+
+Vergelijk bij gelijke eindvoorraad de vermeden inkoop met extra netinkoop of
+gemiste teruglevering bij echt zonne-overschot. Verwerk verliezen en extra
+startkosten één keer. De nettobesparing per geleverde kWh moet ten minste de
+bestaande minimumwinst halen. Hercontroleer bij elke herplanning accustand,
+tarief en beschikbare laadruimte; vul alleen het gemeten tekort aan. Zonder
+uitvoerbaar laadblok blijft de normale reserve voor verdere ontlading gelden.
 
 De ingestelde 60% verhindert op zichzelf geen beveiligde start voor netladen
 bij de 10 kWh APX met fysieke grens 20%. Alle overige startvoorwaarden blijven

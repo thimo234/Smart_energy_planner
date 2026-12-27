@@ -195,7 +195,8 @@ class WakeTest(unittest.TestCase):
 class PurchaseMarginTest(unittest.TestCase):
     start = datetime(2026, 12, 18, 19, tzinfo=timezone.utc)
 
-    def replay(self, tariffs, *, soc=94, margin=.10, demand=2., instance=None):
+    def replay(self, tariffs, *, soc=94, margin=.10, demand=2., instance=None,
+               solar=None, minutes=0, age=0):
         data = dict(upcoming_energy_price_windows=[], estimated_hourly_home_demand=[],
                     estimated_hourly_solar_forecast=[])
         for i, price in enumerate(tariffs):
@@ -203,16 +204,156 @@ class PurchaseMarginTest(unittest.TestCase):
             window = dict(start=hour.isoformat(), end=(hour + timedelta(hours=1)).isoformat())
             if demand is not None:
                 data['estimated_hourly_home_demand'].append(dict(**window, estimated_kwh=demand))
-            data['estimated_hourly_solar_forecast'].append(dict(**window, estimated_kwh=0.))
+            data['estimated_hourly_solar_forecast'].append(dict(**window, estimated_kwh=solar[i] if solar else 0.))
             for j in range(4):
                 at = hour + timedelta(minutes=15*j)
                 data['upcoming_energy_price_windows'].append(dict(
                     start=at.isoformat(), end=(at + timedelta(minutes=15)).isoformat(),
                     price=price, price_known=True))
-        return replay_full_plan(timestamp=self.start.isoformat(), fixture_data=data, instance=instance,
-                                soc=soc, profit=margin, reserve=60, sample_at=self.start, soc_step=1.,
+        now = self.start + timedelta(minutes=minutes)
+        if instance is not None:
+            at = now - timedelta(seconds=age)
+            instance._soc_observation('sensor.soc', soc, at, False, now)
+        return replay_full_plan(timestamp=now.isoformat(), fixture_data=data, instance=instance,
+                                soc=soc, profit=margin, reserve=60, soc_step=1.,
+                                sample_at=now - timedelta(seconds=age),
                                 isolated_cycles=True, live_battery_replan=True,
                                 legacy_options={'battery_apx_control': True})[2]
+
+    def test_partial_refill_survives_reload_without_duplicate_purchase(self):
+        import json
+        c = coordinator()
+        prices = [.40, .40, .15]
+        plan = self.replay(prices, soc=60, margin=.02, instance=c)
+        self.assertAlmostEqual(plan.battery_no_charge_min_soc_percent, 60 - 30 * ETA)
+        again = self.replay(prices, minutes=30, soc=50, margin=.02, instance=c)
+        self.assertAlmostEqual(again.battery_no_charge_min_soc_percent, 60 - 30 * ETA)
+        restored = coordinator()
+        restored._restore_dispatch_guard(json.loads(json.dumps(c._dispatch_snapshot())))
+        result = self.replay(prices, minutes=120, soc=45, margin=.02, instance=restored)
+        self.assertEqual(result.battery_strategy, GRID)
+        durations = (datetime.fromisoformat(w['end']) - datetime.fromisoformat(w['start'])
+                     for w in result.planned_battery_mode_windows if w['mode'] == GRID)
+        self.assertAlmostEqual(sum(d.total_seconds() for d in durations) * 3 / 3600,
+                               1.5 / ETA, places=5)
+
+    def test_outstanding_refill_can_wake_apx_after_idle(self):
+        c = coordinator()
+        prices = [.40, .40, .15]
+        plan = self.replay(prices, soc=60, margin=.02, instance=c)
+        self.assertEqual(plan.battery_strategy, HOME)
+        due = self.replay(prices, minutes=120, soc=32, age=2340, margin=.02, instance=c)
+        self.assertEqual(due.battery_strategy, GRID)
+        self.assertEqual(due.battery_no_charge_min_soc_percent, 60.)
+
+    def test_measured_refill_must_cover_incremental_starts_once(self):
+        prices = [.40, .40, .335]
+        # The full pair clears two starts; 2 kWh covers only one, 0.1 neither.
+        for soc, expected in ((59, OFF), (40, OFF), (32, GRID)):
+            with self.subTest(soc=soc):
+                c = coordinator()
+                plan = self.replay(prices, soc=60, margin=.02, instance=c)
+                self.assertEqual(plan.battery_strategy, HOME)
+                if soc != 59:
+                    c.data = plan
+                    c.data = self.replay(prices, minutes=5, soc=59, margin=.02, instance=c)
+                    self.assertEqual(c.data.battery_strategy, HOME)
+                due = self.replay(prices, minutes=120, soc=soc, margin=.02, instance=c)
+                self.assertEqual(due.battery_strategy, expected)
+                if expected == GRID:
+                    # Keep the purchase active as the remaining shortfall shrinks.
+                    c.data = due
+                    for minute in range(125, 176, 5):
+                        c.data = self.replay(prices, minutes=minute, soc=32 + (minute-120)//2,
+                                             margin=.02, instance=c)
+                        self.assertEqual(c.data.battery_strategy, GRID, minute)
+
+    def test_home_refresh_before_shortfall_keeps_original_start_costs(self):
+        prices = [.40, .40, .335]
+        for refresh_soc, final_soc, expected in ((60, 40, OFF), (62, 40, OFF),
+                                                 (60, 60, OFF), (60, 32, GRID)):
+            with self.subTest(refresh_soc=refresh_soc, final_soc=final_soc):
+                c = coordinator()
+                c.data = self.replay(prices, soc=60, margin=.02, instance=c)
+                self.assertEqual(c.data.battery_strategy, HOME)
+                self.assertEqual(c._reserve_refill['starts'], 2)
+                c.data = self.replay(prices, minutes=1, soc=refresh_soc, margin=.02, instance=c)
+                self.assertEqual(c.data.battery_strategy, HOME)
+                due = self.replay(prices, minutes=120, soc=final_soc, margin=.02, instance=c)
+                self.assertEqual(due.battery_strategy, expected)
+
+    def test_smaller_peak_before_shortfall_must_still_cover_both_starts(self):
+        prices = [.40, .40, .335]
+        c = coordinator()
+        c.data = self.replay(prices, soc=60, margin=.02, instance=c)
+        self.assertEqual(c.data.battery_strategy, HOME)
+        smaller = self.replay(prices, minutes=1, soc=60, demand=1., margin=.02, instance=c)
+        self.assertEqual(smaller.battery_strategy, OFF)
+        self.assertIsNone(c._reserve_refill)
+
+    def test_reserve_requires_current_evidence(self):
+        c = coordinator()
+        for prices, age, expected in (([.40, .40, .15], 1800, OFF),
+                                      ([.40, .40, .15], 0, HOME),
+                                      ([.40, .40], 0, OFF)):
+            plan = self.replay(prices, soc=60, margin=.02, age=age, instance=c)
+            self.assertEqual(plan.battery_strategy, expected)
+            if expected == OFF:
+                self.assertEqual(plan.battery_no_charge_min_soc_percent, 60.)
+
+    def test_solar_refill_uses_only_surplus_and_forgone_export(self):
+        # A single surplus hour already goes entirely into ordinary charging.
+        used = self.replay([.40, .40, .30], soc=60, margin=.02, solar=[0, 0, 4])
+        self.assertEqual(used.battery_strategy, OFF)
+        for price, expected in ((.30, HOME), (.46, OFF)):
+            plan = self.replay([.40, .40, price, price], soc=60, margin=.02, solar=[0, 0, 5, 5])
+            self.assertEqual(plan.battery_strategy, expected)
+            if expected == HOME:
+                self.assertAlmostEqual(plan.battery_no_charge_min_soc_percent, 60 - 10 * (6 * ETA - 4))
+                self.assertTrue(any(w['mode'] == SUN for w in plan.planned_battery_mode_windows))
+
+    def test_solar_refill_revalidated_at_start(self):
+        c = coordinator()
+        prices = [.40, .40, .30, .30]
+        solar = [0, 0, 5, 5]
+        for minutes, soc, expected in ((0, 60, HOME), (30, 52, HOME), (120, 45, SUN)):
+            plan = self.replay(prices, minutes=minutes, soc=soc, margin=.02, solar=solar, instance=c)
+            self.assertEqual(plan.planned_battery_mode_schedule[0]['mode'], expected)
+
+    def test_reserve_margin_includes_both_starts_once(self):
+        # 3 kWh bought, 2.7 kWh delivered; both starts cost one cent.
+        threshold = .90 * (.40 - .02) - .02 / 3
+        for price, expected in ((threshold, HOME), (threshold + .000001, OFF)):
+            slots = [dict(start=self.start + timedelta(hours=i),
+                          end=self.start + timedelta(hours=i+1), price_known=True,
+                          demand_known=True, import_price=p, net_kw=-2.)
+                     for i, p in enumerate((.40, .40, price))]
+            commands, _ = dispatch(slots, self.start, 6., 10., 6., 3., 3., .02,
+                                   minimum=2., reserve={}, sample_at=self.start, dc_limits=(6., 6.))
+            self.assertEqual(commands[0]['mode'], expected)
+
+    def test_midnight_refill_rechecked_before_executing(self):
+        self.start = self.start.replace(hour=22)
+        c = coordinator()
+        plan = self.replay([.40, .40, .15], soc=60, margin=.02, instance=c)
+        self.assertEqual(plan.planned_battery_mode_schedule[0]['mode'], HOME)
+        self.assertEqual(datetime.fromisoformat(plan.next_charge_window_start),
+                         self.start + timedelta(hours=2))
+        for minutes in (10, 120):
+            changed = self.replay([.40, .40, .39], minutes=minutes, soc=55, margin=.02, instance=c)
+            self.assertEqual(changed.battery_strategy, OFF)
+            self.assertEqual(changed.battery_no_charge_min_soc_percent, 60.)
+        empty = self.replay([.40, .40, .15], soc=20, margin=.02, instance=c)
+        self.assertEqual(empty.battery_strategy, OFF)
+
+    def test_reserve_needs_profitable_extra_charge(self):
+        plan = self.replay([.40, .40, .15, .15], soc=60, margin=.02)
+        self.assertEqual(plan.battery_strategy, HOME)
+        self.assertAlmostEqual(plan.battery_no_charge_min_soc_percent, 20.)
+        self.assertEqual(datetime.fromisoformat(plan.next_charge_window_start), self.start + timedelta(hours=2))
+        self.assertFalse(any(w['mode'] == GRID and w['start'] != w['execute_until']
+                             for w in plan.planned_battery_mode_windows))
+        self.assertEqual(self.replay([.40, .40, .35], soc=60, margin=.02).battery_strategy, OFF)
 
     def test_reload_then_peak_uses_stock_without_uneconomic_refill(self):
         prices = [.350, .345, .236, .340, .340]
@@ -669,6 +810,8 @@ class HomeStandbyTest(unittest.TestCase):
 
     def test_real_drop_hands_over_and_floor_stops(self):
         self.assertEqual(self.tick().battery_strategy, HOME)
+        # Isolate the stop guard: the hard floor itself must never be released.
+        self.options['battery_min_soc_percent'] = 60
         self.mode.state, self.mode.last_changed = 'alleen ontladen', self.start
         result = self.tick(300, 97, self.start+timedelta(seconds=300))
         self.assertEqual((result.battery_strategy, result.battery_planner_engine_reason), (HOME, 'forecast_cost'))
@@ -893,11 +1036,16 @@ class HomeStandbyTest(unittest.TestCase):
                          dict(mode=OFF, at='2026-12-20T19:33:05+01:00'))
         self.options = {'battery_apx_control': True}
         self.assertEqual(self.tick(480, 74, self.start).battery_strategy, HOME)
+        # The cheap block disappears. No exception to the protected reserve.
+        for row in self.fixture['upcoming_energy_price_windows'][2:]:
+            row['price'] = .44
         for sec, soc in ((481, 60), (482, 59)):
             self.assertEqual(self.tick(sec, soc, self.start + timedelta(seconds=sec)).battery_strategy, OFF)
 
     def test_legacy_reload_matches_measured_home_deadline_without_renewing_sample(self):
         self.options = ApxCapacityTest.limits.copy()
+        # Isolate the stop guard: the hard floor itself must never be released.
+        self.options['battery_min_soc_percent'] = 60
         self.c._soc_observation('sensor.soc', 74, self.old, False, self.old)
         self.assertEqual(self.tick(0, 73, self.start).battery_strategy, HOME)
         self.snapshot(0)
