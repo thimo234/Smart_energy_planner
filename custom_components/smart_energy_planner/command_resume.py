@@ -7,8 +7,10 @@ off, which takes minutes to undo.
 
 from __future__ import annotations
 
+import logging
 from datetime import datetime, timedelta, timezone
 
+_LOGGER = logging.getLogger(__name__)
 RESUME_LIMIT = timedelta(minutes=5)
 # A command expires early to be renewed by the next plan; downtime prevents that.
 RENEWAL_GRACE = timedelta(minutes=15)
@@ -57,6 +59,27 @@ def command_record(mode, data, now: datetime) -> dict:
     floor = max(float(getattr(data, key, 0) or 0) for key in (
         'battery_min_soc_percent', 'battery_no_charge_min_soc_percent'))
     return {'mode': mode, 'until': min(until, expiry + RENEWAL_GRACE).isoformat(), 'floor': floor}
+
+
+class LastCommand:
+    """Keep the published command on disk, also through a crash."""
+
+    def __init__(self, store) -> None:
+        self._store = store
+        self._loaded = False
+        self.record = None
+
+    async def async_load(self) -> None:
+        try:
+            self.record = await self._store.async_load()
+            self._loaded = True
+        except Exception:  # Storage trouble must not take the battery down.
+            _LOGGER.warning("Last battery command could not be read", exc_info=True)
+
+    def save(self, record: dict) -> None:
+        if self._loaded and record != self.record:
+            self.record = record
+            self._store.async_delay_save(lambda: record, 1)
 
 
 class ResumedCommand:

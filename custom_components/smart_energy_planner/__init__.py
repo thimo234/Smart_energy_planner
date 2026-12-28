@@ -49,6 +49,7 @@ from .const import (
     STORAGE_VERSION,
 )
 from .coordinator import SmartEnergyPlannerCoordinator
+from .command_resume import LastCommand
 from .plan_feedback import PlanFeedback
 from .const import PLANNER_KIND_HOUSEHOLD
 from .household import (SharedSources, async_adopt_legacy, planner_bindings,
@@ -144,6 +145,11 @@ async def _async_setup_planner(hass, entry, shared=None):
         if planner_kind == PLANNER_KIND_BATTERY:
             coordinator._plan_feedback = PlanFeedback(hass, entry.entry_id, coordinator)
             await coordinator._plan_feedback.async_load()
+            # Read before the sensors exist: an entity that waits for the disk
+            # while being added makes Home Assistant reject the ones after it.
+            coordinator.last_command = LastCommand(
+                Store(hass, 1, f"{DOMAIN}.last_command.{entry.entry_id}"))
+            await coordinator.last_command.async_load()
         await coordinator.async_refresh()
         if coordinator.data is None and shared is None:
             raise ConfigEntryNotReady("Planner data is not ready yet")

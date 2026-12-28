@@ -167,7 +167,7 @@ class BatteryStrategyBoundaryTest(unittest.IsolatedAsyncioTestCase):
             planned_battery_mode_windows=[], estimated_battery_mode_windows=[],
         )
         self.coordinator = Mock(
-            data=self.data, last_update_success=True, async_add_listener=Mock(),
+            data=self.data, last_update_success=True, last_command=None, async_add_listener=Mock(),
             async_request_refresh=Mock(),
         )
         self.entity = BatteryStrategySensor(

@@ -1,6 +1,6 @@
 # Eisen aan de accuplanner
 
-## Veilig herstarten (28 december 2026, 0.2.60)
+## Veilig herstarten (28 december 2026, 0.2.61)
 
 Eis van de gebruiker: Home Assistant moet altijd veilig kunnen herstarten, ook tijdens laden of ontladen.
 

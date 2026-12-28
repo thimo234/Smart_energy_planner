@@ -559,12 +559,13 @@ class BatteryStrategySensor(BatteryPlannerSensor):
         self._revoked_plan = None
         self._stopped_at = None
         self._resumed: ResumedCommand | None = None
-        self._command_store = None
-        self._saved_command = None
 
     async def async_added_to_hass(self) -> None:
         # Before the first published state, which already drives the inverter.
-        await self._load_last_command()
+        last = getattr(self.coordinator, 'last_command', None)
+        if last is not None:
+            self._resumed = ResumedCommand.restore(
+                last.record, dt_util.now().astimezone(timezone.utc), _BATTERY_STRATEGY_OPTIONS)
         await super().async_added_to_hass()
         self.async_on_remove(self._cancel_boundary)
         source = _configured_source_entity(self.coordinator, 'battery_soc_sensor')
@@ -573,18 +574,6 @@ class BatteryStrategySensor(BatteryPlannerSensor):
             self.async_on_remove(async_track_state_change_event(self.hass, [source], self._soc_changed))
         self._schedule_boundary()
         self._remember_command()
-
-    async def _load_last_command(self) -> None:
-        try:
-            from homeassistant.helpers.storage import Store
-            store = Store(self.hass, 1, f"{DOMAIN}.last_command.{self._entry_id}")
-            self._saved_command = await store.async_load()
-            self._command_store = store
-        except Exception:  # Storage trouble must not take the battery sensor down.
-            _LOGGER.warning("Last battery command could not be read", exc_info=True)
-            return
-        self._resumed = ResumedCommand.restore(
-            self._saved_command, dt_util.now().astimezone(timezone.utc), _BATTERY_STRATEGY_OPTIONS)
 
     def _resumed_command(self) -> ResumedCommand | None:
         """Return the pre-restart command until the first real plan arrives."""
@@ -604,13 +593,12 @@ class BatteryStrategySensor(BatteryPlannerSensor):
     @callback
     def _remember_command(self) -> None:
         """Store the published command, except while resuming or shutting down."""
-        if (self._command_store is None or not self.available or self._resumed_command() is not None
+        last = getattr(self.coordinator, 'last_command', None)
+        if (last is None or not self.available or self._resumed_command() is not None
                 or self.hass.is_stopping):
             return
-        record = command_record(self.native_value, self.coordinator.data, dt_util.now().astimezone(timezone.utc))
-        if record != self._saved_command:
-            self._saved_command = record
-            self._command_store.async_delay_save(lambda: record, 1)
+        last.save(command_record(
+            self.native_value, self.coordinator.data, dt_util.now().astimezone(timezone.utc)))
 
     @callback
     def _soc_changed(self, event) -> None:

@@ -736,7 +736,8 @@ def load_runtime(feedback=None):
             EventStateChangedData=object, HomeAssistant=object, callback=lambda func: func),
         'homeassistant.helpers': helpers,
         'homeassistant.helpers.event': events,
-        'homeassistant.helpers.storage': module('storage', Store=Mock()),
+        'homeassistant.helpers.storage': module('storage',
+            Store=Mock(return_value=Mock(async_load=AsyncMock(return_value=None)))),
         'custom_components.smart_energy_planner.button': None,  # platform is not loaded during setup
         FEEDBACK_MODULE: feedback,
         'custom_components.smart_energy_planner.coordinator': module('coordinator',

@@ -1,5 +1,6 @@
 """A restart must not switch the inverter off while the sources still load."""
 
+import asyncio
 import sys
 import types
 import unittest
@@ -9,7 +10,7 @@ from unittest.mock import Mock, patch
 import test_sensor  # noqa: F401 - installs the Home Assistant stubs
 
 from custom_components.smart_energy_planner import sensor
-from custom_components.smart_energy_planner.command_resume import RESUME_LIMIT
+from custom_components.smart_energy_planner.command_resume import LastCommand, RESUME_LIMIT
 
 HOME, GRID, SOLAR, EXPORT, OFF = (
     'ontladen', 'laden_van_net', 'laden_met_zonne_energie', 'ontladen_naar_net', 'accu_uit')
@@ -27,6 +28,7 @@ class RestartTest(unittest.IsolatedAsyncioTestCase):
                 self.key = key
 
             async def async_load(self):
+                await asyncio.sleep(0)
                 return test.disk.get(self.key)
 
             def async_delay_save(self, data, delay):
@@ -38,8 +40,7 @@ class RestartTest(unittest.IsolatedAsyncioTestCase):
             return lambda: timer in self.timers and self.timers.remove(timer)
 
         event = sys.modules['homeassistant.helpers.event']
-        self.enterContext(patch.dict(sys.modules, {
-            'homeassistant.helpers.storage': types.SimpleNamespace(Store=Store)}))
+        self.Store = Store
         self.enterContext(patch.object(event, 'async_track_state_change_event', Mock(), create=True))
         self.enterContext(patch.object(sensor, 'async_track_point_in_time', track))
         self.enterContext(patch.object(sensor.dt_util, 'now', lambda: self.now))
@@ -67,6 +68,8 @@ class RestartTest(unittest.IsolatedAsyncioTestCase):
         self.timers.clear()
         coordinator = Mock(data=data, last_update_success=success, _config={'battery_soc_sensor': SOC})
         coordinator.standby_soc.return_value = None
+        coordinator.last_command = LastCommand(self.Store(None, 1, 'smart_energy_planner.last_command.b'))
+        await coordinator.last_command.async_load()
         entity = sensor.BatteryStrategySensor(
             coordinator, Mock(spec=['entry_id', 'title'], entry_id='b', title='Accu'))
         entity.hass = Mock(is_stopping=False)
@@ -74,7 +77,9 @@ class RestartTest(unittest.IsolatedAsyncioTestCase):
         entity.async_on_remove = Mock()
         entity.published = []
         entity.async_write_ha_state = lambda: entity.published.append(entity.native_value)
-        await entity.async_added_to_hass()
+        # Waiting here makes Home Assistant reject the sensors that follow.
+        with self.assertRaises(StopIteration):
+            entity.async_added_to_hass().send(None)
         entity.async_write_ha_state()
         return entity
 
