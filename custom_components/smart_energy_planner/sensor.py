@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable, Iterator
 from datetime import datetime, timedelta, timezone
 
@@ -15,6 +16,7 @@ from homeassistant.helpers.event import async_track_point_in_time
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from homeassistant.util import dt as dt_util
 
+from .command_resume import ResumedCommand, command_record, is_pending
 from .battery_planner import normalize_full_battery_charge_mode
 from .const import (
     DOMAIN,
@@ -25,6 +27,8 @@ from .const import (
 from .coordinator import SmartEnergyPlannerCoordinator
 from .planner_result import PlannerResult
 from .const import PLANNER_KIND_DEMAND
+
+_LOGGER = logging.getLogger(__name__)
 
 _BATTERY_STRATEGY_OPTIONS = [
     "accu_uit",
@@ -509,6 +513,10 @@ class BatteryStrategySensor(BatteryPlannerSensor):
 
     @property
     def extra_state_attributes(self):
+        resumed = self._resumed_command()
+        if resumed is not None:
+            return {"status": "resuming_after_restart", "resumed_until": resumed.until.isoformat(),
+                    "planned_battery_mode_windows": [], "planned_battery_mode_schedule": []}
         if not getattr(self.coordinator, "last_update_success", True) or not self.available:
             return {"status": "refresh_failed", "planned_battery_mode_windows": [], "planned_battery_mode_schedule": []}
         if self._command_revoked():
@@ -550,8 +558,13 @@ class BatteryStrategySensor(BatteryPlannerSensor):
         self._boundary_generation = 0
         self._revoked_plan = None
         self._stopped_at = None
+        self._resumed: ResumedCommand | None = None
+        self._command_store = None
+        self._saved_command = None
 
     async def async_added_to_hass(self) -> None:
+        # Before the first published state, which already drives the inverter.
+        await self._load_last_command()
         await super().async_added_to_hass()
         self.async_on_remove(self._cancel_boundary)
         source = _configured_source_entity(self.coordinator, 'battery_soc_sensor')
@@ -559,6 +572,45 @@ class BatteryStrategySensor(BatteryPlannerSensor):
             from homeassistant.helpers.event import async_track_state_change_event
             self.async_on_remove(async_track_state_change_event(self.hass, [source], self._soc_changed))
         self._schedule_boundary()
+        self._remember_command()
+
+    async def _load_last_command(self) -> None:
+        try:
+            from homeassistant.helpers.storage import Store
+            store = Store(self.hass, 1, f"{DOMAIN}.last_command.{self._entry_id}")
+            self._saved_command = await store.async_load()
+            self._command_store = store
+        except Exception:  # Storage trouble must not take the battery sensor down.
+            _LOGGER.warning("Last battery command could not be read", exc_info=True)
+            return
+        self._resumed = ResumedCommand.restore(
+            self._saved_command, dt_util.now().astimezone(timezone.utc), _BATTERY_STRATEGY_OPTIONS)
+
+    def _resumed_command(self) -> ResumedCommand | None:
+        """Return the pre-restart command until the first real plan arrives."""
+        resumed = self._resumed
+        if resumed is None:
+            return None
+        if getattr(self.coordinator, "last_update_success", True) and not is_pending(self.coordinator.data):
+            self._resumed = None
+            return None
+        source = _configured_source_entity(self.coordinator, 'battery_soc_sensor')
+        state = self.hass.states.get(source) if isinstance(source, str) and source else None
+        if not resumed.allows(state, dt_util.now().astimezone(timezone.utc)):
+            _LOGGER.warning("Battery command %s from before the restart ended without a new plan", resumed.mode)
+            self._resumed = None
+        return self._resumed
+
+    @callback
+    def _remember_command(self) -> None:
+        """Store the published command, except while resuming or shutting down."""
+        if (self._command_store is None or not self.available or self._resumed_command() is not None
+                or self.hass.is_stopping):
+            return
+        record = command_record(self.native_value, self.coordinator.data, dt_util.now().astimezone(timezone.utc))
+        if record != self._saved_command:
+            self._saved_command = record
+            self._command_store.async_delay_save(lambda: record, 1)
 
     @callback
     def _soc_changed(self, event) -> None:
@@ -568,10 +620,15 @@ class BatteryStrategySensor(BatteryPlannerSensor):
         source = _configured_source_entity(self.coordinator, 'battery_soc_sensor')
         if isinstance(source, str) and source:
             self.coordinator.revoke_standby_soc(source, state)
+        if self._resumed is not None and self._resumed_command() is None:
+            self._schedule_boundary()
+            self.async_write_ha_state()
+            self._remember_command()
         if self.available and self._revoked_plan is not self.coordinator.data:
             if self._stop_at_limit(state):
                 self._cancel_boundary()
                 self.async_write_ha_state()
+                self._remember_command()
 
     def _stop_at_limit(self, state) -> bool:
         data = self.coordinator.data
@@ -691,6 +748,9 @@ class BatteryStrategySensor(BatteryPlannerSensor):
             (at for start, end, _ in self._execution_windows() for at in (start, end) if at > now),
             default=None,
         )
+        resumed = self._resumed_command()
+        if resumed is not None:
+            boundary = resumed.until
         preview = self._next_preview_start(now)
         if preview is not None and (boundary is None or preview < boundary):
             boundary = preview
@@ -707,6 +767,7 @@ class BatteryStrategySensor(BatteryPlannerSensor):
             reached = dt_util.now().astimezone(timezone.utc)
             self._schedule_boundary(reached)
             self.async_write_ha_state()
+            self._remember_command()
             if (preview is not None and preview <= reached and self.available
                     and self.coordinator.last_update_success and not self._command_revoked()):
                 self.hass.async_create_task(self.coordinator.async_request_refresh())
@@ -717,9 +778,13 @@ class BatteryStrategySensor(BatteryPlannerSensor):
     def _handle_coordinator_update(self) -> None:
         self._schedule_boundary()
         super()._handle_coordinator_update()
+        self._remember_command()
 
     @property
     def native_value(self):
+        resumed = self._resumed_command()
+        if resumed is not None:
+            return resumed.mode
         now = dt_util.now().astimezone(timezone.utc)
         mode = next(
             (mode for start, end, mode in self._execution_windows() if start <= now < end),

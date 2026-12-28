@@ -1,5 +1,13 @@
 # Eisen aan de accuplanner
 
+## Veilig herstarten (28 december 2026, 0.2.60)
+
+Eis van de gebruiker: Home Assistant moet altijd veilig kunnen herstarten, ook tijdens laden of ontladen.
+
+Oorzaak: na een herstart ontbraken zon, verbruik en accustand enkele tientallen seconden. De planner publiceerde dan `accu_uit`, waarna de omvormer echt uitschakelde en pas na minuten weer aan mocht.
+
+Geïmplementeerd: de laatste opdracht wordt bewaard met eindtijd en SOC-grens. Na een herstart, crash of herladen blijft die gelden tot het eerste echte plan, met status `resuming_after_restart`. Dit stopt uiterlijk na vijf minuten, bij het einde van het venster (hoogstens vijftien minuten na het verlopen van de opdracht) of zodra de gemeten accustand de grens bereikt. Dan volgt `accu_uit`. Een bewaarde `accu_uit` start niets. Uitval van bronnen buiten een herstart werkt als voorheen. Dit vervangt de oudere regel dat de eerste publicatie na een herstart Accu uit is, met nieuwe uitschakelbevestiging en wachttijd.
+
 ## Geen dip rond het hele uur (28 december 2026, 0.2.59)
 
 Eis van de gebruiker: de verbruikslijn mag bij ‘Nu’ geen vreemde dip hebben.
@@ -339,8 +347,7 @@ starttoestemming. Een onderbroken ontlaadproef vereist opnieuw bewijs van
 isolatie na de stop. Een start die de omkeerpauze tegenhoudt verbruikt geen
 startpoging: test in beide richtingen dat een toegestane start daarna lukt.
 Een uitgevoerde proefstart verbruikt de meting ook voor de andere richting.
-Na een herstart telt de eerste publicatie van Accu uit, ook bij ontbrekende invoer.
-Vereis daarna nieuwe uitschakelbevestiging en de wachttijd vóór hervatting.
+(Vervallen in 0.2.60: de eerste publicatie na een herstart is niet langer Accu uit.)
 
 Een succesvolle simulatie bewijst geen tijdige fysieke stop. Controleer vóór
 praktijkgebruik de werkelijke vermogensgrenzen, terugmelding, SOC en stopvertraging.
