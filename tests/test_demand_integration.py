@@ -52,7 +52,21 @@ class DemandIntegrationTest(unittest.TestCase):
         yesterday = now-timedelta(days=1)
         rows = [SimpleNamespace(last_updated=yesterday+timedelta(hours=h), state=v)
                 for h, v in [(0, 'off'), (1, 'on'), (2, 'off')]]
-        with (patch.object(er, 'async_entries_for_config_entry', return_value=[entry], create=True) as lookup,
+        disk = {'binary_sensor.paused': {'2026-10-01': '0'*96}}
+
+        class Store:
+            def __init__(self, hass, version, key):
+                fixture.assertEqual(key, 'smart_energy_planner.price_signals.home')
+
+            async def async_load(self):
+                return json.loads(json.dumps(disk))
+
+            async def async_save(self, data):
+                disk.update(data)
+
+        fixture = self
+        with (patch.object(demand_coordinator, 'Store', Store, create=True),
+              patch.object(er, 'async_entries_for_config_entry', return_value=[entry], create=True) as lookup,
               patch.object(demand_coordinator, 'get_instance', return_value=SimpleNamespace(async_add_executor_job=load)),
               patch.object(demand_coordinator.history, 'get_significant_states', return_value={entity: rows}, create=True) as query):
             first = asyncio.run(demand_coordinator.async_price_signals(c, now))['cheap']
@@ -60,6 +74,21 @@ class DemandIntegrationTest(unittest.TestCase):
             second = asyncio.run(demand_coordinator.async_price_signals(c, now))['cheap']
             self.assertEqual(lookup.call_args.args[1], 'home')
             query.assert_called_once()
+            # After a restart the Recorder may have purged the day; our copy remains.
+            rows.clear()
+            del c._price_signal_days
+            restored = asyncio.run(demand_coordinator.async_price_signals(c, now))['cheap']
+            self.assertEqual(restored[yesterday.date()], first[yesterday.date()])
+            self.assertIn('binary_sensor.paused', disk)
+            # Days older than four weeks disappear; an unreadable copy is not fatal.
+            del c._price_signal_days
+            later = now+timedelta(days=28)
+            self.assertNotIn(yesterday.date(), asyncio.run(demand_coordinator.async_price_signals(c, later))['cheap'])
+            disk[entity] = {'broken': '1'*96}
+            del c._price_signal_days
+            with self.assertLogs(demand_coordinator._LOGGER, 'WARNING'):
+                asyncio.run(demand_coordinator.async_price_signals(c, now))
+            self.assertEqual(disk[entity], {'broken': '1'*96})
         self.assertEqual(sum(first[yesterday.date()]), 4)
         self.assertEqual(sum(first[now.date()]), 4)
         self.assertEqual(sum(second[now.date()]), 3)

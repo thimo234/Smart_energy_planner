@@ -1,5 +1,13 @@
 # Eisen aan de accuplanner
 
+## Vaste gewoontes rond de prijsvensters (28 december 2026, 0.2.58)
+
+Eis van de gebruiker: koken gebeurt rond dezelfde tijd en de vaatwasser draait meestal op het goedkoopste moment; verwerk dat in de verbruiksprognose. De automatiseringen starten de vaatwasser bij het begin van de goedkoopste vijf uur, verhogen twee uur later het warme water en zetten de thermostaten uit in het dure venster.
+
+Geïmplementeerd: per meter één model met een uurpatroon, een effect voor elk van de zes uur na het begin van het goedkope venster en het deel van het normale verbruik dat in het dure venster overblijft. De gebruiker meldt dat de warmtepomp in dure uren nooit aan staat; gemeten was dat in 11 van de 12 vensters hoogstens 0,08 kWh. Minstens zeven dagen met geregistreerde vensters zijn nodig; de planner bewaart die zelf tot 28 dagen, omdat de Recorder er maar ongeveer acht volledig heeft. Voorbije kwartieren en dagen zonder gepubliceerd venster veranderen niet. Is een apparaat al geweest, dan schuift het verbruik niet door naar de rest van de dag. Dit vervangt de vensterverschuiving, de programmaherkenning en de chronologische poort uit 0.2.42 en 0.2.43: met tien dagen Recorder-historie lieten die het patroon zelden toe.
+
+Nagerekend met nagebootste vensters uit marktprijzen: van 16 november tot en met 27 december daalt de uurfout met ongeveer 10%, de fout in het dure venster met ongeveer 22% en die in het goedkope venster met ongeveer 14%. In oktober tot half november werd de fout in het dure venster groter (0,87 naar 1,01 kWh), bij een iets kleinere uurfout.
+
 ## Verbruiksprognose volgt de buitentemperatuur (28 december 2026, 0.2.57)
 
 Eis van de gebruiker: kijk of de verbruiksprognose beter kan.

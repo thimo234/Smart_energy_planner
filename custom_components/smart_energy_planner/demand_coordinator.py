@@ -1,7 +1,8 @@
 """Recorder-backed standalone consumption prediction, independent of batteries."""
 import asyncio
-from datetime import timedelta, timezone
+from datetime import date, timedelta, timezone
 from functools import partial
+import logging
 from urllib.parse import quote
 
 from homeassistant.components.recorder import get_instance, history
@@ -16,6 +17,8 @@ from .demand_weather import (
     HISTORY_WINDOW, MAX_OBSERVATION_GAP, forecast_temperatures, observed_hours,
     restored_temperatures, temperature_points,
 )
+
+_LOGGER = logging.getLogger(__name__)
 
 
 class _WeatherHistory:
@@ -187,11 +190,21 @@ async def async_price_signals(coordinator, now):
             return {k: past_days(rows.get(entity, []), now) for k, entity in ids.items()}
 
         masks = await get_instance(hass).async_add_executor_job(load)
-        # Short Recorder retention: retain completed days in memory, not forecasts.
-        if cache and cache[0] == ids:
-            for k, previous in cache[2].items():
-                masks[k] = {**{d: v for d, v in previous.items() if 0 < (now.date()-d).days <= 28},
-                            **masks[k]}
+        # The Recorder keeps about ten days: retain completed days ourselves.
+        store = Store(hass, 1, f'{DOMAIN}.price_signals.{parent.entry_id}')
+        try:
+            saved = await store.async_load() or {}
+            for k, entity in ids.items():
+                previous = {date.fromisoformat(d): [int(v) for v in row]
+                            for d, row in saved.get(entity, {}).items() if len(row) == 96 and not row.strip('01')}
+                masks[k] = {**{d: v for d, v in previous.items() if 0 < (now.date()-d).days <= 28}, **masks[k]}
+            # A sensor that is briefly unavailable keeps its stored days.
+            data = {**saved, **{ids[k]: {d.isoformat(): ''.join(map(str, v)) for d, v in days.items()}
+                                for k, days in masks.items()}}
+            if data != saved:
+                await store.async_save(data)
+        except Exception as err:  # Optional history: the Recorder days still work.
+            _LOGGER.warning('Price window history unavailable (%s)', type(err).__name__)
         cache = coordinator._price_signal_days = (ids, now.date(), masks)
     return {k: {**cache[2][k], **planned_days(k, sensor.attributes, now)}
             for k, sensor in sensors.items()}

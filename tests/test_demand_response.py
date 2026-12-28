@@ -29,256 +29,152 @@ def sample():
     return now, history, prices, devices, switches
 
 
-def mixed_response():
-    """Two replay days: a strong peak gain masks a worse cheap-only profile."""
-    now = fixtures()[0]
-    profile = {now+timedelta(minutes=15*i): .08 for i in range(96)}
-    days = {}
-    switches = {'cheap': {}, 'expensive': {}}
-    for i in range(6):
-        day = now.date()-timedelta(days=6-i)
-        cheap, peak = (2, 18) if i%2 else (6, 20)
-        switches['cheap'][day] = mask(cheap*4)
-        switches['expensive'][day] = mask(peak*4)
-        days[day] = [.3]*24
-        days[day][peak] -= .25
-        if i < 4:
-            days[day][cheap] += .1
-        else:
-            # Both clock hours now have load, not just the cheap one.
-            days[day][2] = days[day][6] = .37
-    switches['cheap'][now.date()] = mask(37)
-    switches['expensive'][now.date()] = mask(60)
-    return now, profile, days, switches
+def flat(now, days=1, value=.08):
+    return {now+timedelta(minutes=15*i): value for i in range(96*days)}
+
+
+def device(now, delay, length=1, count=14, base=.1, amount=1.2):
+    """A load that starts `delay` hours after a cheap window that moves daily."""
+    days, cheap = {}, {}
+    for i in range(1, count+1):
+        d = now.date()-timedelta(days=i)
+        start = (1, 13, 4, 19)[i % 4]
+        cheap[d] = mask(4*start, 20)
+        days[d] = [base]*24
+        for h in range(length):
+            hour = start+delay+h
+            if hour < 24:
+                days[d][hour] += amount/length
+    return days, cheap
+
+
+def hour(result, now, h):
+    return sum(result[now+timedelta(hours=h, minutes=15*q)] for q in range(4))
 
 
 class Response(unittest.TestCase):
-    def test_short_program_requires_repeated_starts_near_target_and_not_elapsed(self):
-        from custom_components.smart_energy_planner.demand_response import _program
+    def test_load_follows_the_window_start_with_its_own_delay(self):
         now = fixtures()[0]
-        d = now.date()
-        days, masks = {}, {}
-        for i in range(1, 10):
-            at = d-timedelta(days=i)
-            h = 1 if i%2 else 3
-            masks[at] = mask(4*h, 20)
-            days[at] = [0.] * 24
-            days[at][h] = 1.
-        values = [.01]*48 + [0.]*48
-        masks[d] = mask(76, 20)
-        self.assertEqual(_program(values, d, days, masks), values)
-        masks[d] = mask(5, 20)
-        self.assertEqual(_program(values, d, days, masks, 6), values)
-        moved = _program(values, d, days, masks, 5)
-        self.assertGreater(moved[5], values[5])
-        self.assertEqual(values[:5], moved[:5])
-        self.assertAlmostEqual(sum(values), sum(moved))
+        for delay in (0, 2):
+            with self.subTest(delay=delay):
+                days, cheap = device(now, delay)
+                cheap[now.date()] = mask(4*9, 20)  # an hour never seen before
+                result, info = adjust(flat(now), days, {'cheap': cheap}, now)
+                self.assertEqual(info['status'], 'active')
+                at = 9+delay
+                self.assertGreater(hour(result, now, at), 5*hour(result, now, at-1))
+                self.assertGreater(hour(result, now, at), 5*hour(result, now, at+1))
+                self.assertEqual(max(range(6), key=info['after_cheap_start_kwh'].__getitem__), delay)
+                self.assertAlmostEqual(sum(result.values()), sum(flat(now).values()))
 
-    def test_program_at_2330_requires_a_known_off_quarter_before_midnight(self):
-        today = fixtures()[0]
-        now = today.replace(hour=23, minute=30)
-        midnight = today+timedelta(days=1)
-        days, masks = {}, {}
+    def test_quarter_start_is_followed(self):
+        now = fixtures()[0]
+        days, cheap = device(now, 0)
+        cheap[now.date()] = mask(37, 20)
+        result = adjust(flat(now), days, {'cheap': cheap}, now)[0]
+        values = [result[now+timedelta(minutes=15*q)] for q in range(96)]
+        self.assertGreater(values[37], 5*values[36])
+        self.assertGreater(values[40], 5*values[41])
+
+    def test_window_that_opened_yesterday_evening_continues_after_midnight(self):
+        now = fixtures()[0]
+        days, cheap = device(now, 2)
+        yesterday = now.date()-timedelta(days=1)
+        cheap[yesterday] = mask(4*23)
+        cheap[now.date()] = mask(0, 16)
+        result = adjust(flat(now), days, {'cheap': cheap}, now)[0]
+        # Two hours after 23:00 is 01:00, not two hours after midnight.
+        self.assertGreater(hour(result, now, 1), 3*hour(result, now, 2))
+
+    def test_lower_use_in_the_peak_window(self):
+        now = fixtures()[0]
+        days, peaks = {}, {}
         for i in range(1, 15):
-            d = today.date()-timedelta(days=i)
-            h = 1 if i%2 else 2
-            masks[d] = mask(4*h)
-            days[d] = [0.]*24
-            days[d][h] = 1.
-        profile = {midnight+timedelta(minutes=15*q): .125 if 4 <= q < 12 else 0.
-                   for q in range(96)}
-        window = dict(start=today.replace(hour=23).isoformat(),
-                      end=midnight.replace(hour=3).isoformat())
-        masks.update(planned_days('cheap', window, now))
-        for boundary in ('on', 'unknown', 'off'):
-            with self.subTest(boundary=boundary):
-                if boundary == 'unknown':
-                    del masks[today.date()]
-                elif boundary == 'off':
-                    masks[today.date()] = [0]*96
-                result, info = adjust(profile, days, {'cheap': masks}, {}, now, device=True)
-                if boundary == 'off':
-                    self.assertEqual(info.get('model'), 'cheap_start')
-                    self.assertGreater(result[midnight], 0.)
-                else:
-                    self.assertNotEqual(info.get('model'), 'cheap_start')
+            d = now.date()-timedelta(days=i)
+            start = 17 if i % 2 else 7
+            peaks[d] = mask(4*start, 12)
+            days[d] = [.2 if start <= h < start+3 else 1. for h in range(24)]
+        peaks[now.date()] = mask(48, 12)
+        result, info = adjust(flat(now, value=.2), days, {'expensive': peaks}, now)
+        self.assertLess(info['share_left_in_expensive_window'], .35)
+        self.assertLess(hour(result, now, 13), .35*hour(result, now, 11))
 
-    def test_program_training_requires_a_known_off_quarter_before_midnight(self):
-        from custom_components.smart_energy_planner.demand_response import _program
-        target = fixtures()[0].date()
-        values = [0.]*48 + [.01]*48
-        days, masks = {}, {target: mask(4)}
-        for i, h in enumerate((1, 1, 0), 1):
-            d = target-timedelta(days=i)
-            masks[d] = mask(4*h, 12)
-            days[d] = [0.]*24
-            days[d][h] = 1.
-        # Only a genuine midnight start supplies the third example and second start hour.
-        previous = min(days)-timedelta(days=1)
-        self.assertIs(_program(values, target, days, masks), values)
-        masks[previous] = mask(92)
-        self.assertIs(_program(values, target, days, masks), values)
-        masks[previous] = [0]*96
-        self.assertGreater(_program(values, target, days, masks)[4], values[4])
-
-    def test_program_follows_quarter_start_only_after_paired_gain(self):
-        now, history, prices, _, signals = sample()
-        del signals['expensive']
-        rows = history['dish']
-        counter = 100.
-        for i, row in enumerate(rows):
-            row.state = str(counter)
-            start = 2 if i//24 % 2 else 11
-            signals['cheap'][row.last_updated.date()] = mask(start*4, 20)
-            counter += {0: .7, 1: .3, 2: .4}.get(i%24-start, 0.)
-        signals['cheap'][now.date()] = mask(37, 20)
-        metrics = {}
-        def predict(switches, timing='learned'):
-            return build_demand_forecast({'new': rows}, [{'entity_id': 'new', 'timing': timing}],
-                total_entity=None, now=now, prices=prices, diagnostics=metrics, switches=switches)[0]
-        a, b = predict({}), predict(signals)
-        self.assertGreater(b[37]['estimated_kwh'], .07)
-        self.assertEqual(b[36], a[36])
-        self.assertAlmostEqual(sum(x['estimated_kwh'] for x in a),
-                               sum(x['estimated_kwh'] for x in b), places=4)
-        info = metrics['new']['price_response']
-        self.assertEqual(info['model'], 'cheap_start')
-        self.assertGreaterEqual(info['replay']['all']['hours'], 48)
-        for legacy in ('cheap', 'fixed'):
-            self.assertEqual(a, predict({}, legacy))
-            self.assertEqual(b, predict(signals, legacy))
-            self.assertEqual(metrics['new']['price_response'], info)
-        del signals['cheap'][now.date()]
-        self.assertEqual(a, predict(signals))
-        self.assertIn('cheap', metrics['new']['price_response']['matched_signals'])
-
-    def test_new_learned_meter_without_house_gets_its_own_validated_shift(self):
-        now, history, prices, _, signals = sample()
-        # Unrecognised name; invert the known fixed appliance contributions.
-        rows = history['house']
-        weekly = 0.
-        for i, row in enumerate(rows):
-            row.state = str(float(row.state) - sum(float(history[k][i].state)
-                                                   for k in ('dish', 'pump', 'cook')) + 400 + weekly)
-            if row.last_updated.weekday() == now.weekday() and row.last_updated.hour == 12:
-                weekly += 1.
-        metrics = {}
-        def predict(switches, **legacy):
-            return build_demand_forecast({'new': rows}, [{'entity_id': 'new', **legacy}],
-                total_entity=None, now=now+timedelta(hours=1), prices=prices,
-                diagnostics=metrics, switches=switches)[0]
-        a, b = predict({}), predict(signals)
-        self.assertEqual(predict(signals, timing='fixed', start_time='04:00', weekdays=[]), b)
-        self.assertGreater(b[48]['estimated_kwh'], b[96+48]['estimated_kwh'] + .15)
-        self.assertGreater(b[37]['estimated_kwh'], a[37]['estimated_kwh'])
-        self.assertLess(b[60]['estimated_kwh'], a[60]['estimated_kwh'])
-        self.assertEqual(a[:4], b[:4])
-        self.assertEqual(a[96:], b[96:])
-        self.assertAlmostEqual(sum(x['estimated_kwh'] for x in a),
-                               sum(x['estimated_kwh'] for x in b), places=4)
-        info = metrics['new']['price_response']
-        self.assertEqual(info['status'], 'active')
-        for band in ('cheap', 'expensive', 'all'):
-            row = info['replay'][band]
-            self.assertLess(row['after_mae_kwh'], row['before_mae_kwh'])
-
-    def test_one_validated_peak_hour_cannot_license_a_worse_cheap_shift(self):
-        now, profile, days, switches = mixed_response()
-        switches['expensive'][now.date()-timedelta(days=2)] = [0]*96
-        result, info = adjust(profile, days, switches, {}, now)
-        self.assertEqual(info['status'], 'no_replay_gain')
-        self.assertEqual(result, profile)
-        replay = info['replay']
-        self.assertEqual(replay['expensive']['hours'], 1)
-        self.assertEqual(replay['cheap']['hours'], 2)
-        self.assertGreater(replay['all']['after_mae_kwh'], replay['all']['before_mae_kwh'])
-
-    def test_unfitted_peak_hour_still_vetoes_a_cheap_shift(self):
-        now, profile, days, switches = mixed_response()
-        first, last = sorted(days)[-2:]
-        # The cheap shift takes energy away from this recorded peak hour.
-        switches['expensive'] = {first: mask(8), now.date(): mask(60)}
-        days[last][2], days[last][6] = .4, .3
-        result, info = adjust(profile, days, switches, {}, now)
-        self.assertEqual(info['status'], 'no_replay_gain')
-        self.assertEqual(result, profile)
-        replay = info['replay']
-        for kind in ('all', 'cheap'):
-            self.assertLess(replay[kind]['after_mae_kwh'], replay[kind]['before_mae_kwh'])
-        peak = replay['expensive']
-        self.assertEqual(peak['hours'], 1)
-        self.assertGreater(peak['after_mae_kwh'], peak['before_mae_kwh'])
-
-    def test_recorded_hours_do_not_count_as_validated_before_fit(self):
-        now, profile, days, switches = mixed_response()
-        # Only the second replay day has four prior peak observations.
-        del switches['expensive'][min(days)]
-        result, info = adjust(profile, days, switches, {}, now)
-        self.assertEqual(info['status'], 'no_replay_gain')
-        self.assertEqual(result, profile)
-        replay = info['replay']
-        self.assertEqual(replay['expensive']['hours'], 2)
-        self.assertGreater(replay['all']['after_mae_kwh'], replay['all']['before_mae_kwh'])
-
-    def test_elapsed_peak_cannot_license_a_worse_cheap_shift(self):
-        now, profile, days, switches = mixed_response()
-        switches['expensive'][now.date()] = mask(0)
-        result, info = adjust(profile, days, switches, {}, now+timedelta(hours=1))
-        self.assertEqual(info['status'], 'no_replay_gain')
-        self.assertEqual(result, profile)
-        row = info['replay']['all']
-        self.assertGreater(row['after_mae_kwh'], row['before_mae_kwh'])
-
-    def test_each_day_requires_gain_for_its_own_windows(self):
-        now, today, days, switches = mixed_response()
-        tomorrow = {t+timedelta(days=1): v for t, v in today.items()}
-        switches['cheap'][now.date()+timedelta(days=1)] = mask(37)
-        result, info = adjust({**today, **tomorrow}, days, switches, {}, now)
-        self.assertEqual(info['status'], 'active')
-        self.assertGreater(result[now+timedelta(minutes=15*37)], .08)
-        self.assertLess(result[now+timedelta(minutes=15*60)], .08)
-        self.assertTrue(all(result[t] == v for t, v in tomorrow.items()))
-
-    def test_only_future_residual_moves_and_replay_is_paired(self):
-        now, history, prices, devices, switches = sample()
-        def run(signals, metrics):
-            return build_demand_forecast(history, devices, total_entity='house',
-                now=now+timedelta(hours=1), prices=prices, diagnostics=metrics, switches=signals)[1]
-        metrics = {}
-        before, after = run({}, {}), run(switches, metrics)
-        for device in ('dish', 'pump', 'cook'):
-            self.assertEqual(before[device], after[device])
-        a, b = ([x['estimated_kwh'] for x in comp['remaining_home']] for comp in (before, after))
-        self.assertEqual(a[:4], b[:4])
-        self.assertEqual(a[96:], b[96:])
-        self.assertGreater(b[37], a[37])
-        self.assertGreater(b[37], b[36])
-        self.assertLess(b[60], a[60])
-        self.assertAlmostEqual(sum(a), sum(b), places=4)
-        self.assertGreaterEqual(min(b), 0)
-        for group in ('cheap', 'expensive', 'all'):
-            row = metrics['remaining_home']['price_response']['replay'][group]
-            self.assertGreater(row['hours'], 0)
-            self.assertLess(row['after_mae_kwh'], row['before_mae_kwh'])
-
-    def test_isolated_spike_does_not_create_a_price_response(self):
+    def test_heating_switched_off_in_every_peak_window_leaves_almost_nothing(self):
         now = fixtures()[0]
-        profile = {now+timedelta(minutes=15*i): .08 for i in range(96)}
-        days = {now.date()-timedelta(days=i): [.3]*24 for i in range(1, 13)}
-        days[now.date()-timedelta(days=1)][2] = 2.5
-        masks = {d: mask(8 if i%2 == 0 else 24) for i, d in enumerate(days)}
-        masks[now.date()] = mask(37)
-        result, info = adjust(profile, days, {'cheap': masks}, {}, now)
-        self.assertEqual(info['status'], 'insufficient_signal')
-        self.assertEqual(result, profile)
+        days, peaks = {}, {}
+        for i in range(1, 9):  # as many days as the Recorder can offer at first
+            d = now.date()-timedelta(days=i)
+            start = 15+i % 3
+            peaks[d] = mask(4*start, 20)
+            days[d] = [0. if start <= h < start+5 else .3 if h < 8 else .8 for h in range(24)]
+        peaks[now.date()] = mask(4*10, 20)  # hours that were never switched off before
+        result, info = adjust(flat(now, value=.12), days, {'expensive': peaks}, now)
+        self.assertLess(info['share_left_in_expensive_window'], .1)
+        for h in range(10, 15):
+            self.assertLess(hour(result, now, h), .1*hour(result, now, 9))
+
+    def test_elapsed_quarters_and_unpublished_days_stay(self):
+        midnight = fixtures()[0]
+        now = midnight+timedelta(hours=11)
+        days, cheap = device(midnight, 0)
+        cheap[now.date()] = mask(4*9, 20)
+        profile = flat(midnight, 2)
+        result, info = adjust(profile, days, {'cheap': cheap}, now)
+        self.assertEqual(info['days'], [now.date().isoformat()])
+        for t, value in profile.items():
+            if t < now or t.date() > now.date():
+                self.assertEqual(result[t], value)
+        # The load already ran: it is not moved into the remaining hours.
+        self.assertLess(sum(v for t, v in result.items() if now <= t and t.date() == now.date()), .8*13*.32)
+
+    def test_intraday_factor_is_kept_without_counting_twice(self):
+        midnight = fixtures()[0]
+        now = midnight+timedelta(hours=6)
+        days, cheap = device(midnight, 0)
+        cheap[now.date()] = mask(4*9, 20)
+        profile = flat(midnight)
+        scaled = {t: v*(1.2 if t >= now else 1.) for t, v in profile.items()}
+        plain = adjust(profile, days, {'cheap': cheap}, now)[0]
+        busy = adjust(scaled, days, {'cheap': cheap}, now, intraday=1.2)[0]
+        for t in profile:
+            self.assertAlmostEqual(busy[t], plain[t]*(1.2 if t >= now else 1.))
+
+    def test_one_missing_signal_does_not_disable_the_other(self):
+        now = fixtures()[0]
+        days, cheap = device(now, 0)
+        peaks = {d: mask(70, 8) for d in days}
+        cheap[now.date()] = mask(4*9, 20)
+        result, info = adjust(flat(now), days, {'cheap': cheap, 'expensive': peaks}, now)
+        self.assertEqual(info['status'], 'active')
+        self.assertGreater(hour(result, now, 9), 3*hour(result, now, 8))
 
     def test_no_evidence_no_change(self):
-        now, _, _, _, signals = sample()
-        profile = {now+timedelta(minutes=15*i): .08 for i in range(96)}
-        days = {day: [.3]*24 for day in signals['cheap'] if day < now.date()}
-        self.assertEqual(adjust(profile, days, signals, {}, now)[0], profile)
-        days = dict(list(days.items())[:2])
-        self.assertEqual(adjust(profile, days, signals, {}, now)[0], profile)
+        now = fixtures()[0]
+        profile = flat(now)
+        days, cheap = device(now, 0, count=6)
+        cheap[now.date()] = mask(37, 20)
+        self.assertEqual(adjust(profile, days, {'cheap': cheap}, now)[0], profile)
+        self.assertEqual(adjust(profile, days, {}, now)[0], profile)
+        # A steady load has no price response.
+        days, cheap = device(now, 0, amount=0.)
+        cheap[now.date()] = mask(37, 20)
+        for t, value in adjust(profile, days, {'cheap': cheap}, now)[0].items():
+            self.assertAlmostEqual(value, profile[t])
+        # A meter without energy stays at zero.
+        zero = {d: [0.]*24 for d in days}
+        self.assertEqual(adjust(flat(now, value=0.), zero, {'cheap': cheap}, now)[0], flat(now, value=0.))
+
+    def test_build_applies_it_per_meter_and_keeps_the_household_sum(self):
+        now, history, prices, devices, switches = sample()
+        metrics = {}
+        total, parts, _ = build_demand_forecast(history, devices, total_entity='house', now=now,
+            prices=prices, diagnostics=metrics, switches=switches)
+        for i, row in enumerate(total):
+            self.assertAlmostEqual(row['estimated_kwh'], sum(p[i]['estimated_kwh'] for p in parts.values()), places=4)
+        rest = [row['estimated_kwh'] for row in parts['remaining_home']]
+        self.assertGreater(rest[37], rest[36])
+        self.assertLess(rest[60], rest[59])
+        self.assertEqual(metrics['remaining_home']['price_response']['status'], 'active')
 
     def test_no_data_is_not_off_and_dst_is_skipped(self):
         now = fixtures()[0]

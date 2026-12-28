@@ -141,19 +141,17 @@ temperature caches refresh on each completed-hour boundary.
 When the same household has one unambiguous cheap and/or peak window sensor,
 `demand_accuracy` reports `price_response` for each configured appliance meter
 and for `remaining_home` when available. New meters are checked automatically,
-even without a household total. `matched_signals` describes observed behaviour,
-not proof that using it improves predictions.
+even without a household total.
 
-The model compares the same local hours on up to 28 recent days, weighting
-recency, day type and available temperature. A chronological replay compares
-hourly errors with and without the correction using earlier days and recorded
-switches, not archived live forecasts. Learned devices can follow the window
-or a repeated short cycle at the start of a cheap block. A correction requires
-lower mean absolute error overall and in each evaluated signal group. Otherwise
-the original profile stays in place. Only future energy within a local day is
-redistributed; the daily total is unchanged. Check `status`, `model`, `replay`
-and `shifted_kwh` when available. Missing history, ambiguous signals and DST
-transition days require no user action.
+For each meter the model learns a clock profile, the extra or missing energy in
+each of the six hours after a cheap window opens, and the share of its normal use
+that is left during a peak window. This follows a dishwasher that starts with the window as well as hot
+water that heats two hours later. It uses up to 28 recent days with recorded
+switches (at least seven), weights recent days more and shrinks weakly supported
+effects towards zero. Only future quarters change, and only on days with a
+published window; the predicted energy level of the day is kept. Check `status`,
+`training_days`, `after_cheap_start_kwh` and `share_left_in_expensive_window`.
+DST transition days are skipped.
 
 The demand sensor exposes `demand_weather_sources` and per-component
 `demand_accuracy`: source availability, training/validation counts, baseline and
