@@ -1,7 +1,8 @@
-"""What solar, the battery and well-timed appliances save, per completed quarter.
+"""What solar, the battery and well-timed consumption save, per completed quarter.
 
 The grid meter is the reference. Removing the battery and then the panels from
-it gives what the same quarter would have cost, so the parts add up exactly.
+it gives what the same quarter would have cost; the average price of the day
+gives what it would have cost at any time. So the parts add up exactly.
 """
 from __future__ import annotations
 
@@ -50,8 +51,8 @@ def _without(bought, sold, produced):
     return bought - avoided, sold - produced - avoided
 
 
-def quarter_savings(flow, buy, sell):
-    """EUR: what was paid, and what the battery and the panels made cheaper."""
+def quarter_savings(flow, buy, sell, average):
+    """EUR: what was paid, and what battery, panels and well-timed use made cheaper."""
     bought, sold, solar, charge, discharge = (flow[key] for key in FLOWS)
     from_grid = max(0., charge - solar)
     if flow.get('output') is None:
@@ -63,7 +64,8 @@ def quarter_savings(flow, buy, sell):
     bought, sold = _without(bought, sold, battery)
     no_battery = bought * buy - sold * sell
     bought, sold = _without(bought, sold, solar)
-    return {'cost': cost, 'battery': no_battery - cost, 'solar': bought * buy - sold * sell - no_battery}
+    return {'cost': cost, 'battery': no_battery - cost, 'solar': bought * buy - sold * sell - no_battery,
+            'shift': bought * (average - buy)}
 
 
 def feed_in_price(price, year):
@@ -83,13 +85,11 @@ class SavingsSource:
 
     household_device_id = None
 
-    def __init__(self, hass, prices, *, battery=None, solar=None, smart=None):
+    def __init__(self, hass, prices, *, battery=None, solar=None):
         self.hass = hass
         self.prices = prices
         self.devices = {'solar': solar, 'battery': battery}
         self.output = battery.data.get('inverter_output_sensor') if battery else None
-        self.smart = smart
-        self.appliances = list(smart.data.get('appliances', ())) if smart else []
         self.status = 'waiting_for_first_quarter'
         self.state = {}
         self.listeners = set()
@@ -99,9 +99,7 @@ class SavingsSource:
     @property
     def starts(self):
         """Savings before counting began; None until the user has entered them."""
-        result = {key: device.data.get('savings_start') for key, device in self.devices.items() if device}
-        result.update({'smart:' + a['entity_id']: a.get('savings_start') for a in self.appliances})
-        return result
+        return {**{key: device.data.get('savings_start') for key, device in self.devices.items() if device}, 'shift': 0.}
 
     async def load(self, entry_id):
         from homeassistant.helpers.storage import Store
@@ -170,8 +168,7 @@ class SavingsSource:
         cursor = self.state.get('until', midnight)
         if cursor >= end:
             return False
-        appliances = [a['entity_id'] for a in self.appliances]
-        wanted = {meter for group in meters.values() for meter in group} | set(appliances)
+        wanted = {meter for group in meters.values() for meter in group}
         if self.output:
             wanted.add(self.output)
         energy = await self.read(wanted, cursor, end)
@@ -203,10 +200,7 @@ class SavingsSource:
             amounts = {}
             if all(value is None or isfinite(value) and -.01 <= value <= MAX_QUARTER_KWH for value in flow.values()):
                 price = prices[at]
-                amounts = quarter_savings(flow, price['buy'], feed_in_price(price, day.year))
-            for meter in appliances:
-                if 0 <= (kwh := used(meter, at)) <= MAX_QUARTER_KWH:
-                    amounts['smart:' + meter] = kwh * (average - prices[at]['buy'])
+                amounts = quarter_savings(flow, price['buy'], feed_in_price(price, day.year), average)
             if today.get('date') != day.isoformat():
                 today = {'date': day.isoformat()}
             for key, amount in amounts.items():
@@ -246,7 +240,7 @@ def unique_id(entry_id, key, scope):
 
 
 def remove_stale_sensors(entry, source, registry):
-    """An appliance that is no longer selected must not leave dead sensors behind."""
+    """A removed device must not leave dead sensors behind."""
     wanted = {unique_id(entry.entry_id, *pair) for pair in sensor_keys(source)}
     prefix = f'{entry.entry_id}_savings_'
     for entity in list(registry.entities.values()):

@@ -127,8 +127,7 @@
           "household": "Huis en bronnen",
           "battery": "Accu",
           "solar": "Zonneprognose",
-          "prices": "Stroomprijzen",
-          "smart": "Slim aansturen"
+          "prices": "Stroomprijzen"
         }
       },
       "household": {
@@ -252,24 +251,6 @@
           "solar_forecast": "Kies het apparaat Zonneprognose of de Solcast-sensor voor vandaag. Voeg de zonneprognose eerst als apart apparaat toe als deze ontbreekt.",
           "savings_start": "Wat dit volgens jou al heeft opgeleverd. De teller telt vanaf dit bedrag door. Vul 0 in als je vanaf nul wilt beginnen; zolang dit leeg is, blijft de totaalsensor leeg.",
           "inverter_output_sensor": "De teller van alle stroom die de omvormer aan huis en net levert. Daarmee telt het omzettingsverlies van de accu mee in de besparing. Zonder deze teller rekent de planner met 5% verlies."
-        }
-      },
-      "smart": {
-        "title": "Slim aansturen",
-        "description": "Houdt bij wat het oplevert dat apparaten op goedkope momenten draaien: gemiddelde dagprijs × verbruik, min wat de stroom werkelijk kostte. Kies alleen apparaten die je op prijs aanstuurt.",
-        "data": {
-          "planner_name": "Naam",
-          "appliance_meters": "Energiemeters van de apparaten (kWh)"
-        }
-      },
-      "appliance": {
-        "title": "Apparaat: {meter}",
-        "data": {
-          "appliance_name": "Naam van het apparaat",
-          "savings_start": "Al bespaard vóór de start (€)"
-        },
-        "data_description": {
-          "savings_start": "Wat dit volgens jou al heeft opgeleverd. De teller telt vanaf dit bedrag door. Vul 0 in als je vanaf nul wilt beginnen; zolang dit leeg is, blijft de totaalsensor leeg."
         }
       }
     },
@@ -594,41 +575,6 @@
       },
       "abort": {
         "already_configured": "Er zijn al stroomprijzen. Pas het bestaande apparaat aan."
-      }
-    },
-    "smart": {
-      "entry_type": "Slim aansturen",
-      "initiate_flow": {
-        "user": "Slim aansturen"
-      },
-      "step": {
-        "user": {
-          "title": "Slim aansturen"
-        },
-        "configure": {
-          "title": "Slim aansturen",
-          "description": "Houdt bij wat het oplevert dat apparaten op goedkope momenten draaien: gemiddelde dagprijs × verbruik, min wat de stroom werkelijk kostte. Kies alleen apparaten die je op prijs aanstuurt.",
-          "data": {
-            "planner_name": "Naam",
-            "appliance_meters": "Energiemeters van de apparaten (kWh)"
-          }
-        },
-        "appliance": {
-          "title": "Apparaat: {meter}",
-          "data": {
-            "appliance_name": "Naam van het apparaat",
-            "savings_start": "Al bespaard vóór de start (€)"
-          },
-          "data_description": {
-            "savings_start": "Wat dit volgens jou al heeft opgeleverd. De teller telt vanaf dit bedrag door. Vul 0 in als je vanaf nul wilt beginnen; zolang dit leeg is, blijft de totaalsensor leeg."
-          }
-        }
-      },
-      "error": {
-        "no_energy_sources": "Kies minstens één energiemeter."
-      },
-      "abort": {
-        "already_configured": "Slim aansturen bestaat al. Pas het bestaande apparaat aan."
       }
     }
   }

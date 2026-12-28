@@ -120,19 +120,15 @@ def _add_savings_sensors(entry, source, async_add_entities):
     from .household import HouseholdOverview, PlannerBinding
     from .savings import sensor_keys
 
-    solar, battery, smart = source.devices['solar'], source.devices['battery'], source.smart
+    solar, battery = source.devices['solar'], source.devices['battery']
     places = {'solar': (solar, {'identifiers': {(DOMAIN, entry.entry_id + '_solar')}}),
-              'battery': (battery, {'identifiers': {(DOMAIN, PlannerBinding(entry, battery).entry_id)}} if battery else None),
-              'smart': (smart, {'identifiers': {(DOMAIN, entry.entry_id + '_smart')}, 'name': smart.title,
-                                'manufacturer': 'Smart Energy Planner',
-                                'via_device_id': source.household_device_id} if smart else None)}
-    names = {'smart:' + a['entity_id']: a['name'] for a in source.appliances}
+              'battery': (battery, {'identifiers': {(DOMAIN, PlannerBinding(entry, battery).entry_id)}} if battery else None)}
     home = {'identifiers': {(DOMAIN, entry.entry_id)}}
     for key, scope in sensor_keys(source):
-        device, info = places.get(key.split(':')[0], (None, home))
+        device, info = places.get(key, (None, home))
         period = 'vandaag' if scope == 'today' else 'totaal'
-        name = {'cost': 'Stroomkosten vandaag', 'total': 'Bespaard met alles ' + period}.get(
-            key, f'{names[key]} bespaard {period}' if key in names else 'Bespaard ' + period)
+        name = {'cost': 'Stroomkosten vandaag', 'total': 'Bespaard met alles ' + period,
+                'shift': 'Bespaard door verschuiven ' + period}.get(key, 'Bespaard ' + period)
         async_add_entities([SavingsSensor(entry.entry_id, source, key, scope, name, info)],
                            config_subentry_id=device.subentry_id if device else HouseholdOverview(entry).subentry_id)
 

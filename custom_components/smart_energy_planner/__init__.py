@@ -309,7 +309,11 @@ async def _async_setup_household(hass, entry):
     shared = SharedSources()
     children = {}
     from .household import (ensure_forecast_device, link_forecast_entities, migrate_household_solar,
-                            battery_device, price_device, smart_device, solar_device, use_own_prices)
+                            battery_device, price_device, solar_device, use_own_prices)
+    # The separate appliance device of 0.2.69 no longer exists; its sensors go with it.
+    for child in list(getattr(entry, 'subentries', {}).values()):
+        if child.subentry_type == 'smart':
+            hass.config_entries.async_remove_subentry(entry, child.subentry_id)
     migrate_household_solar(hass, entry, er.async_get(hass), dr.async_get(hass))
     device = solar_device(entry)
     if device:
@@ -352,8 +356,7 @@ async def _async_setup_household(hass, entry):
     savings = None
     if prices:
         from .savings import SavingsSource, remove_stale_sensors
-        savings = SavingsSource(hass, prices, battery=battery_device(entry), solar=solar_device(entry),
-                                smart=smart_device(entry))
+        savings = SavingsSource(hass, prices, battery=battery_device(entry), solar=solar_device(entry))
         await savings.load(entry.entry_id)
         remove_stale_sensors(entry, savings, er.async_get(hass))
         prices.savings = savings

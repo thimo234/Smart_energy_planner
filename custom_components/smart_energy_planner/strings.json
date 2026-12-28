@@ -127,8 +127,7 @@
           "household": "Household",
           "battery": "Battery",
           "solar": "Solar forecast",
-          "prices": "Electricity prices",
-          "smart": "Smart control"
+          "prices": "Electricity prices"
         }
       },
       "household": {
@@ -252,24 +251,6 @@
           "solar_forecast": "Choose the solar forecast device or today’s Solcast sensor. Add the solar forecast as a separate device first if it is missing.",
           "savings_start": "What you estimate this has saved so far. The counter continues from this amount. Enter 0 to begin at zero; the total sensor stays empty while this is empty.",
           "inverter_output_sensor": "The meter of all electricity the inverter delivers to the home and grid. It includes the conversion loss of the battery in the savings. Without this meter the planner assumes a 5% loss."
-        }
-      },
-      "smart": {
-        "title": "Smart control",
-        "description": "Tracks what running appliances at cheap moments saves: average price of the day × use, minus what the electricity really cost. Only select appliances that you control by price.",
-        "data": {
-          "planner_name": "Name",
-          "appliance_meters": "Energy meters of the appliances (kWh)"
-        }
-      },
-      "appliance": {
-        "title": "Appliance: {meter}",
-        "data": {
-          "appliance_name": "Name of the appliance",
-          "savings_start": "Already saved before the start (€)"
-        },
-        "data_description": {
-          "savings_start": "What you estimate this has saved so far. The counter continues from this amount. Enter 0 to begin at zero; the total sensor stays empty while this is empty."
         }
       }
     },
@@ -594,41 +575,6 @@
       },
       "abort": {
         "already_configured": "Electricity prices already exist. Edit the existing device."
-      }
-    },
-    "smart": {
-      "entry_type": "Smart control",
-      "initiate_flow": {
-        "user": "Smart control"
-      },
-      "step": {
-        "user": {
-          "title": "Smart control"
-        },
-        "configure": {
-          "title": "Smart control",
-          "description": "Tracks what running appliances at cheap moments saves: average price of the day × use, minus what the electricity really cost. Only select appliances that you control by price.",
-          "data": {
-            "planner_name": "Name",
-            "appliance_meters": "Energy meters of the appliances (kWh)"
-          }
-        },
-        "appliance": {
-          "title": "Appliance: {meter}",
-          "data": {
-            "appliance_name": "Name of the appliance",
-            "savings_start": "Already saved before the start (€)"
-          },
-          "data_description": {
-            "savings_start": "What you estimate this has saved so far. The counter continues from this amount. Enter 0 to begin at zero; the total sensor stays empty while this is empty."
-          }
-        }
-      },
-      "error": {
-        "no_energy_sources": "Select at least one energy meter."
-      },
-      "abort": {
-        "already_configured": "Smart control already exists. Edit the existing device."
       }
     }
   }

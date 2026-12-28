@@ -46,10 +46,10 @@ Shared sources are inherited and do not appear again in the child forms. Changin
 ### Savings
 
 With an electricity prices device and a configured Home Assistant energy
-dashboard, the solar, battery and `Smart control` devices each show what they
-saved today and in total; the household shows the sum and today's costs.
-`Smart control` compares the actual costs of the selected appliances with the
-average price of that day. Totals stay unavailable until a starting amount is
+dashboard, the solar and battery devices show what they saved today and in
+total. The household shows today's costs, what shifting consumption to cheaper
+quarters saved compared with the average price of that day, and the sum:
+average price times consumption minus actual costs. Totals stay unavailable until a starting amount is
 entered (0 is allowed).
 
 ### Automatic appliance behaviour

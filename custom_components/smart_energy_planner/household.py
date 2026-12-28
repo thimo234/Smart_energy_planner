@@ -56,10 +56,6 @@ def use_own_prices(hass, parent, registry):
         hass.config_entries.async_update_entry(parent, options={**parent.options, **own})
 
 
-def smart_device(parent):
-    return next((s for s in getattr(parent, 'subentries', {}).values() if s.subentry_type == 'smart'), None)
-
-
 _OVERVIEW_SOLAR = '_overview_solar'
 _SOLAR_MIGRATION_ID = '_solar_migration_id'
 SOLAR_MIGRATED = '_solar_migrated'

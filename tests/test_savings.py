@@ -22,32 +22,35 @@ def flow(**kwh):
 
 class QuarterTest(unittest.TestCase):
     def test_solar_is_worth_the_purchase_price_at_home_and_the_feed_in_price_outside(self):
-        result = quarter_savings(flow(export=1., solar=1.5), .30, .10)
+        result = quarter_savings(flow(export=1., solar=1.5), .30, .10, .25)
         self.assertAlmostEqual(result['cost'], -.10)
         self.assertAlmostEqual(result['solar'], .5 * .30 + 1. * .10)
         self.assertAlmostEqual(result['battery'], 0)
 
     def test_battery_pays_when_charging_and_earns_when_discharging(self):
-        charging = quarter_savings(flow(**{'import': 1.5}, charge=.95, output=0.), .10, .05)
+        charging = quarter_savings(flow(**{'import': 1.5}, charge=.95, output=0.), .10, .05, .25)
         self.assertAlmostEqual(charging['battery'], -.10)
-        discharging = quarter_savings(flow(discharge=1., output=.9), .40, .05)
+        discharging = quarter_savings(flow(discharge=1., output=.9), .40, .05, .25)
         self.assertAlmostEqual(discharging['battery'], .36)
         # Without the output meter an assumed loss takes its place.
-        self.assertAlmostEqual(quarter_savings(flow(discharge=1.), .40, .05)['battery'], .38)
+        self.assertAlmostEqual(quarter_savings(flow(discharge=1.), .40, .05, .25)['battery'], .38)
 
     def test_stored_solar_costs_the_battery_the_missed_feed_in(self):
-        result = quarter_savings(flow(solar=1., charge=1., output=0.), .30, .10)
+        result = quarter_savings(flow(solar=1., charge=1., output=0.), .30, .10, .25)
         self.assertAlmostEqual(result['battery'], -.10)
         self.assertAlmostEqual(result['solar'], .10)
 
     def test_parts_always_add_up_to_the_costs_without_them(self):
         for f in (flow(**{'import': .2}, export=.1, solar=.8, discharge=.4, output=1.15),
                   flow(**{'import': 2.}, solar=.3, charge=1.2, output=0.), flow(export=2., solar=1., discharge=1.2)):
-            result = quarter_savings(f, .30, .10)
+            result = quarter_savings(f, .30, .10, .25)
             produced = (f['output'] if f['output'] is not None else f['discharge'] * .95 + f['solar']
                         - min(f['charge'], f['solar'])) - max(0, f['charge'] - f['solar']) / .95
             home = f['import'] - f['export'] + produced
-            self.assertAlmostEqual(sum(result.values()), home * (.30 if home > 0 else .10))
+            self.assertAlmostEqual(result['cost'] + result['battery'] + result['solar'], home * (.30 if home > 0 else .10))
+            # With all savings: the average price times the consumption.
+            if home > 0:
+                self.assertAlmostEqual(sum(result.values()), home * .25)
 
     def test_netting_ends_in_2027(self):
         price = {'buy': .3, 'sell': .1}
@@ -76,16 +79,14 @@ class SourceTest(unittest.IsolatedAsyncioTestCase):
             left, right = prices.day_bounds(day, NL)
             price.days[day.isoformat()] = [[left, left + 43200, 100.], [left + 43200, right, 300.]]
         device = lambda **data: types.SimpleNamespace(data=data)
-        source = savings.SavingsSource(None, price, solar=device(savings_start=start), battery=device(savings_start=0),
-                                       smart=device(appliances=[{'entity_id': 'dish', 'name': 'Vaatwasser', 'savings_start': 5}]))
+        source = savings.SavingsSource(None, price, solar=device(savings_start=start), battery=device(savings_start=0))
         source.state = state or {}
         source.store = types.SimpleNamespace(async_save=AsyncMock())
         self.lag = 0
 
         async def read(wanted, begin, end):
-            self.assertLessEqual({'in', 'dish'}, wanted)
-            return {meter: {at: kwh for at in range(begin, end - self.lag, 300)}
-                    for meter, kwh in (('in', .1), ('dish', .02))}
+            self.assertIn('in', wanted)
+            return {'in': {at: .1 for at in range(begin, end - self.lag, 300)}}
         source.read = read
         return source
 
@@ -93,8 +94,8 @@ class SourceTest(unittest.IsolatedAsyncioTestCase):
         now = datetime(2026, 12, 31, 6, 1, 30, tzinfo=NL)
         await self.source.update(now)
         self.assertAlmostEqual(self.source.today('cost', now), 24 * .3 * .121, places=3)
-        self.assertAlmostEqual(self.source.today('smart:dish', now), 24 * .06 * .121, places=3)
-        self.assertAlmostEqual(self.source.total('smart:dish'), 5 + 24 * .06 * .121, places=3)
+        self.assertAlmostEqual(self.source.today('shift', now), 24 * .3 * .121, places=3)
+        self.assertAlmostEqual(self.source.total('shift'), 24 * .3 * .121, places=3)
         await self.source.update(now + timedelta(minutes=5))
         self.source.store.async_save.assert_awaited_once()
         again = self.create(json.loads(json.dumps(self.source.state)))
@@ -108,7 +109,7 @@ class SourceTest(unittest.IsolatedAsyncioTestCase):
         await self.source.update(midnight + timedelta(minutes=16))
         self.assertAlmostEqual(self.source.today('cost', midnight), .3 * .121, places=3)
         # Equal use all day at .121 and .363 saves nothing; the first new quarter does.
-        self.assertAlmostEqual(self.source.total('smart:dish'), 5 + .06 * .121, places=3)
+        self.assertAlmostEqual(self.source.total('shift'), .3 * .121, places=3)
 
     async def test_waits_for_late_statistics_and_missing_prices(self):
         now = datetime(2026, 12, 31, 6, 1, 30, tzinfo=NL)
@@ -135,7 +136,7 @@ class SourceTest(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(source.total('battery'))
         self.assertIsNotNone(source.today('total', now))
         await self.source.update(now)
-        self.assertAlmostEqual(self.source.total('total'), 105 + self.source.today('total', now), places=3)
+        self.assertAlmostEqual(self.source.total('total'), 100 + self.source.today('total', now), places=3)
 
     async def test_an_implausible_meter_jump_is_not_counted(self):
         read = self.source.read
@@ -149,10 +150,10 @@ class SourceTest(unittest.IsolatedAsyncioTestCase):
         await self.source.update(now)
         self.assertAlmostEqual(self.source.today('cost', now), 23 * .3 * .121, places=3)
 
-    def test_sensors_of_a_removed_appliance_disappear(self):
+    def test_sensors_of_a_removed_device_disappear(self):
         entity = lambda uid, owner='home': types.SimpleNamespace(unique_id=uid, entity_id=uid, config_entry_id=owner)
         removed = []
-        ids = ['home_savings_smart:dish_total', 'home_savings_smart:oven_total', 'home_savings_solar_today', 'home_prices_buy']
+        ids = ['home_savings_solar_total', 'home_savings_smart:oven_total', 'home_savings_solar_today', 'home_prices_buy']
         registry = types.SimpleNamespace(entities={i: entity(i) for i in ids}, async_remove=removed.append)
         savings.remove_stale_sensors(types.SimpleNamespace(entry_id='home'), self.source, registry)
         self.assertEqual(removed, ['home_savings_smart:oven_total'])

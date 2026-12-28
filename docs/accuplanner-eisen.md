@@ -1,5 +1,11 @@
 # Eisen aan de accuplanner
 
+## Eén besparing door verschuiven (28 december 2026, 0.2.71)
+
+Eis van de gebruiker: haal het apparaat Slim aansturen (0.2.69) helemaal weg en houd niet per apparaat bij. In plaats daarvan één besparing bij Energieoverzicht: gemiddelde dagprijs × verbruik van vandaag, min de kosten van vandaag.
+
+Geïmplementeerd: die formule is precies "Bespaard met alles", want accu en zonnepanelen verlagen de werkelijke kosten ook. "Bespaard door verschuiven" is het deel dat daarna overblijft: verbruik × (gemiddelde dagprijs − prijs van dat kwartier). Zo telt niets dubbel. De gemiddelde prijs geldt voor de hele dag, dus overdag kan de stand nog dalen; op dagen met veel verbruik op dure uren is hij negatief. Telt vanaf nul, zonder beginbedrag.
+
 ## Doorlopen na een herstart, ook vlak boven de reserve (28 december 2026, 0.2.70)
 
 Gemeten na de herstart van 22:00: bij 62% (reserve 60%) koos het eerste plan een pauze tot 22:30. Oorzaak: een verversing zonder accustand verbruikt de vrijgegeven vensters, waarna het eerste echte plan rekende alsof de accu uit stond. Dan telt een nieuwe start mee en wordt de reserve niet vrijgegeven. Naspelen met de echte prijzen gaf exact dezelfde pauze. Nu geldt de bewaarde opdracht (`command_resume.py`) ook als beginstand van dat eerste plan, zolang hij nog geldig is en de accu boven de toen geldende grens zit.

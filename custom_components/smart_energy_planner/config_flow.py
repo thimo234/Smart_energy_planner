@@ -26,7 +26,7 @@ from .const import (PLANNER_KIND_HOUSEHOLD, PRICE_SOURCE_KEYS, SHARED_SOURCE_KEY
 from .solar_source import reference as solcast_reference
 from .household import (adoption_conflicts, child_data, is_self_forecast, legacy_available, merged_data,
                         PRICE_WINDOW_MEMBERS, SOLAR_MIGRATED, price_window_members, price_window_source_retired,
-                        CONF_HOME_CONSUMPTION_ENERGY_SENSOR, DEMAND_SETTINGS, household_overview, battery_device, price_device, smart_device, solar_device)
+                        CONF_HOME_CONSUMPTION_ENERGY_SENSOR, DEMAND_SETTINGS, household_overview, battery_device, price_device, solar_device)
 
 
 def _build_household_schema(hass, data=None):
@@ -542,8 +542,7 @@ def _prepare_demand_meters(hass, data, *, household=False, previous=()):
 
 
 # A household has at most one of each; Home Assistant then hides the add button.
-SINGLE_DEVICES = {PLANNER_KIND_BATTERY: battery_device, 'solar': solar_device, 'prices': price_device,
-                  'smart': smart_device}
+SINGLE_DEVICES = {PLANNER_KIND_BATTERY: battery_device, 'solar': solar_device, 'prices': price_device}
 
 
 def _savings_start(data):
@@ -653,42 +652,6 @@ class DeviceForms:
                 data.pop(key, None)
         title = data.get(CONF_PLANNER_NAME) or _title_for_kind(PLANNER_KIND_BATTERY)
         return self._finish_device(str(title), child_data(data))
-
-    async def _configure_smart(self, user_input):
-        current = dict(self._editing.data) if self._editing else {}
-        chosen = [a['entity_id'] for a in current.get('appliances', ())]
-        errors = {}
-        if user_input is not None:
-            chosen = list(user_input.get('appliance_meters') or [])
-            if chosen:
-                self._smart_data = {CONF_PLANNER_NAME: user_input.get(CONF_PLANNER_NAME) or 'Slim aansturen',
-                                    'appliances': []}
-                self._smart_meters = chosen
-                return await self.async_step_appliance()
-            errors['base'] = 'no_energy_sources'
-        return self.async_show_form(step_id=self._device_step, errors=errors, data_schema=vol.Schema({
-            vol.Required(CONF_PLANNER_NAME, default=current.get(CONF_PLANNER_NAME, 'Slim aansturen')):
-                selector.TextSelector(),
-            vol.Required('appliance_meters', default=chosen):
-                _demand_meter_selector(self.hass, multiple=True, current=chosen)}))
-
-    async def async_step_appliance(self, user_input=None):
-        done = self._smart_data['appliances']
-        if user_input is not None:
-            start = user_input.get('savings_start')
-            done.append({'entity_id': self._smart_meters[len(done)], 'name': user_input['appliance_name'].strip()
-                         or self._smart_meters[len(done)], **({'savings_start': start} if start is not None else {})})
-            if len(done) == len(self._smart_meters):
-                return self._finish_device(self._smart_data[CONF_PLANNER_NAME], self._smart_data)
-        meter = self._smart_meters[len(done)]
-        state = self.hass.states.get(meter)
-        label = state.attributes.get('friendly_name', meter) if state else meter
-        saved = next((a for a in (self._editing.data.get('appliances', ()) if self._editing else ())
-                      if a['entity_id'] == meter), {})
-        return self.async_show_form(step_id='appliance', description_placeholders={'meter': label},
-                                    data_schema=vol.Schema({
-            vol.Required('appliance_name', default=saved.get('name', label)): selector.TextSelector(),
-            **_savings_start(saved)}))
 
     def _solar_schema(self, data):
         fields = {vol.Required(CONF_PLANNER_NAME, default=data.get(CONF_PLANNER_NAME, 'Zonneprognose')):
@@ -808,7 +771,7 @@ class PlannerSubentryFlow(DeviceForms, ConfigSubentryFlow):
             return self.async_abort(reason='unsupported_planner_kind')
         if self._subentry_type in SINGLE_DEVICES and SINGLE_DEVICES[self._subentry_type](self._get_entry()):
             return self.async_abort(reason='already_configured')
-        if self._subentry_type in ('solar', 'prices', 'smart'):
+        if self._subentry_type in ('solar', 'prices'):
             return await self.async_step_configure(user_input)
         if user_input is not None:
             identity = user_input.get('legacy_entry_id', 'new')
@@ -954,7 +917,7 @@ class PlannerSubentryFlow(DeviceForms, ConfigSubentryFlow):
             if SINGLE_DEVICES[self._subentry_type](self._get_entry()):
                 return self.async_abort(reason='already_configured')
             return await {PLANNER_KIND_BATTERY: self._configure_battery, 'solar': self._configure_solar,
-                          'prices': self._configure_prices, 'smart': self._configure_smart}[self._subentry_type](user_input)
+                          'prices': self._configure_prices}[self._subentry_type](user_input)
         if self._subentry_type == PLANNER_KIND_PRICE_WINDOW:
             self._price_group()
         errors = {}
@@ -1045,9 +1008,6 @@ class SmartEnergyPlannerOptionsFlow(DeviceForms, OptionsFlow):
 
     async def async_step_prices(self, user_input=None):
         return await self._edit_device('prices', self._configure_prices, user_input)
-
-    async def async_step_smart(self, user_input=None):
-        return await self._edit_device('smart', self._configure_smart, user_input)
 
     async def async_step_household(self, user_input=None):
         return await self._configure_household(user_input, 'household')
