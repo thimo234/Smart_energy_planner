@@ -695,3 +695,29 @@ for (const Type of [Card, Mini]) {
   }
 }
 console.log('Full and mini: selected clock-hour kWh, partial actuals, gaps, DST and recorded strategies passed');
+
+// A stepping counter that corrects itself just after the hour (28 December 2026).
+for (const Type of [Card, Mini]) {
+  const view = new Type();
+  const at = clock => new Date(`2026-12-28T${clock}+01:00`);
+  const rows = [['15:55:30',78.82],['16:10:31',78.95],['16:25:25',79.09],['16:40:37',79.23],['16:47:22',79.33],
+    ['16:51:02',79.32],['16:57:07',79.42],['17:01:40',79.41]].map(([clock,v]) => ({last_changed:at(clock).toISOString(),state:String(v)}));
+  view.config = {consumption_entity:'sensor.use'};
+  view._hass = {states:{'sensor.use':{state:'79.41',attributes:{unit_of_measurement:'kWh',state_class:'total'}}}};
+  view._history = {'sensor.use':rows};
+  const line = clock => {
+    const now = at(clock);
+    view._historyUntil = +now;
+    const points = Type === Card ? view.chartSeries([],'sensor.use',at('16:00:00'),at('18:00:00'),now).history
+      : view.miniHourlyPower({attributes:{}},now,at('16:00:00'),at('18:00:00')).filter(p => !p.future);
+    return points.map(p => p.demandCurve ?? p.value);
+  };
+  // Raw: -0.01 kWh in two minutes would be drawn as -0.3 kW.
+  assert.ok(view.measuredEnergy('sensor.use',at('17:00:00'),at('17:02:00')) < 0);
+  for (const clock of ['17:00:20','17:02:00','17:10:00','17:29:00']) {
+    const [previous, current] = line(clock);
+    assert.ok(previous > .5 && previous < .65, `${Type.name} ${clock} ${previous}`);
+    assert.ok(current >= 0 && current < 1, `${Type.name} ${clock} ${current}`);
+  }
+  assert.ok(Math.abs(line('17:02:00')[1] - .5) < .2);
+}

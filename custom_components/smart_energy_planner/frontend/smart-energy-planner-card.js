@@ -304,6 +304,15 @@ class SmartEnergyPlannerCard extends HTMLElement {
     return missingSince === undefined ? total * (first.unit === 'Wh' ? .001 : 1) : undefined;
   }
 
+  linePower(start, end, read) {
+    // The running hour starts with minutes of data, while a counter moves in
+    // steps of up to 0.1 kWh and may correct itself downwards. Average at least
+    // LINE_SPAN for the drawn point; energy figures keep the exact interval.
+    const running = +end % MINI_HOUR !== 0 && end - start < LINE_SPAN;
+    const value = (running ? read(new Date(+end - LINE_SPAN), end) : undefined) ?? read(start, end);
+    return Number.isFinite(value) ? Math.max(0, value) : undefined;
+  }
+
   hourEnergy(state, time, now) {
     // Align on the absolute timeline so the two autumn 02:00 hours stay distinct.
     const start = new Date(+time - time.getMinutes()*60000 - time.getSeconds()*1000 - time.getMilliseconds());
@@ -644,8 +653,11 @@ class SmartEnergyPlannerCard extends HTMLElement {
     for (let a = +from; a < until;) {
       const b = Math.min(until, (Math.floor(a / MINI_HOUR) + 1) * MINI_HOUR);
       const start = new Date(a), end = new Date(b);
-      const energy = this.measuredEnergy(entity, start, end);
-      if (Number.isFinite(energy)) history.push({start, end, value:energy * MINI_HOUR / (b - a)});
+      const value = this.linePower(start, end, (from, to) => {
+        const energy = this.measuredEnergy(entity, from, to);
+        return energy === undefined ? undefined : energy * MINI_HOUR / (to - from);
+      });
+      if (value !== undefined) history.push({start, end, value});
       a = b;
     }
     // Leave the full original forecast available for the selected hour.
@@ -2180,6 +2192,7 @@ const MINI_HOUR = 3600000;
 const MINI_REFRESH = 300000;
 // Visual transition from the last measurement to the forecast.
 const JOIN_EASE = 90 * 60000;
+const LINE_SPAN = 30 * 60000;
 // Measured and forecast share a hue; the colour changes over half an hour after now.
 const LINE_COLORS = {demand:['#ab47bc','#dc9fe5'], solar:['#fdd835','#ffa94d']};
 const lineGradient = (id, key, x, now) => `<linearGradient id="${id}-${key}" gradientUnits="userSpaceOnUse" x1="${x(now).toFixed(2)}" x2="${x(new Date(+now + 1800000)).toFixed(2)}" y1="0" y2="0"><stop offset="0" stop-color="${LINE_COLORS[key][0]}"/><stop offset="1" stop-color="${LINE_COLORS[key][1]}"/></linearGradient>`;
@@ -2288,9 +2301,11 @@ class SmartEnergyPlannerMiniCard extends SmartEnergyPlannerCard {
         const a = new Date(boundaries[i]), b = new Date(boundaries[i+1]), future = a>=now;
         const pv = future ? this.forecastPowerStats(solarForecast,a,b,true) : this.recordedPowerStats(solar,a,b);
         const solarCurve = future ? (pv.complete ? pv.value : undefined)
-          : this.measuredCurvePower(solar,a,b) ?? this.solarCurvePower(solar,a,b,solarForecast,pv);
-        points.push({start:a,end:b,future,
-          demand:future ? this.forecastPower(demand,a,b) : this.recordedPower(consumption,a,b),
+          : this.linePower(a,b,(from,to) => this.measuredCurvePower(solar,from,to)) ?? this.solarCurvePower(solar,a,b,solarForecast,pv);
+        const used = future ? this.forecastPower(demand,a,b) : this.recordedPower(consumption,a,b);
+        points.push({start:a,end:b,future,demand:used,
+          demandCurve:future ? used : this.linePower(a,b,(from,to) => this.measuredCurvePower(consumption,from,to)
+            ?? this.recordedPower(consumption,from,to)),
           solar:pv.value, solarCurve});
       }
     }
@@ -2313,7 +2328,7 @@ class SmartEnergyPlannerMiniCard extends SmartEnergyPlannerCard {
     let min = Math.min(0, ...values), max = Math.max(0.01, ...values);
     const yp = v => bottom - (v - min) / (max - min) * (bottom - top) * .78;
     const hourlyPower = this.miniHourlyPower(state,now,start,end);
-    const powerMax = Math.max(1, ...hourlyPower.flatMap(s => [s.demand,s.solar]).filter(Number.isFinite));
+    const powerMax = Math.max(1, ...hourlyPower.flatMap(s => [s.demandCurve,s.solarCurve]).filter(Number.isFinite));
     const ye = v => bottom - v / powerMax * (bottom - top);
     const colors = {laden_van_net:'#448aff', laden_met_zonne_energie:'#ffc107', ontladen:'#43a047', ontladen_naar_net:'#ab47bc'};
     // Price columns may be clipped by the rolling viewport; energy always covers the clock hour.
@@ -2363,7 +2378,7 @@ class SmartEnergyPlannerMiniCard extends SmartEnergyPlannerCard {
       if (last && last.mode === slot.mode && last.preview === slot.preview && +last.end === +slot.start) last.end = slot.end;
       else backgrounds.push({start:slot.start,end:slot.end,mode:slot.mode,preview:slot.preview});
     });
-    const curvePaths = {demand:curve('demand'),solar:curve('solarCurve')};
+    const curvePaths = {demand:curve('demandCurve'),solar:curve('solarCurve')};
     const rolling = this.config.rolling_window === true;
     const middle = new Date((+start + +end) / 2);
     const label = rolling ? 'Energie in een rollend venster van 24 uur' : 'Energie vandaag, 00:00 tot 23:59';

@@ -1,5 +1,11 @@
 # Eisen aan de accuplanner
 
+## Geen dip rond het hele uur (28 december 2026, 0.2.59)
+
+Eis van de gebruiker: de verbruikslijn mag bij ‘Nu’ geen vreemde dip hebben.
+
+Oorzaak: net na het hele uur telt het lopende uur maar enkele minuten. Een teller die in stappen van 0,1 kWh loopt en soms 0,01 kWh terugvalt, gaf dan een negatief of veel te hoog vermogen. Geïmplementeerd op beide kaarten: het laatste gemeten punt van de lijnen is een gemiddelde over minstens dertig minuten en komt nooit onder nul. De getoonde kWh per uur blijven de exacte metingen; meetgaten blijven gaten.
+
 ## Vaste gewoontes rond de prijsvensters (28 december 2026, 0.2.58)
 
 Eis van de gebruiker: koken gebeurt rond dezelfde tijd en de vaatwasser draait meestal op het goedkoopste moment; verwerk dat in de verbruiksprognose. De automatiseringen starten de vaatwasser bij het begin van de goedkoopste vijf uur, verhogen twee uur later het warme water en zetten de thermostaten uit in het dure venster.
