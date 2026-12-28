@@ -680,6 +680,12 @@ class CoordinatorDouble:
             self.data = NS(source_errors=[])
 
 
+def at_started(hass, job):
+    if hass.state == 'running':
+        job(hass)
+    return lambda: None
+
+
 def load_runtime():
     events = module('events', async_call_later=Mock(return_value=Mock(return_value=None)),
         async_track_state_change_event=Mock(return_value=Mock(return_value=None)),
@@ -691,13 +697,13 @@ def load_runtime():
         'homeassistant.components.http': module('http', StaticPathConfig=Mock()),
         'homeassistant.config_entries': module('entries', ConfigEntry=object, ConfigEntryNotReady=RuntimeError,
             ConfigSubentry=lambda **kw: NS(subentry_id='overview', **kw)),
-        'homeassistant.const': module('const', EVENT_HOMEASSISTANT_STARTED='started',
-                                     STATE_UNKNOWN='unknown', STATE_UNAVAILABLE='unavailable',
+        'homeassistant.const': module('const', STATE_UNKNOWN='unknown', STATE_UNAVAILABLE='unavailable',
                                      Platform=NS(SENSOR='sensor', BINARY_SENSOR='binary_sensor')),
-        'homeassistant.core': module('core', CoreState=NS(running='running'), Event=object,
+        'homeassistant.core': module('core', Event=object,
             EventStateChangedData=object, HomeAssistant=object, callback=lambda func: func),
         'homeassistant.helpers': helpers,
         'homeassistant.helpers.event': events,
+        'homeassistant.helpers.start': module('start', async_at_started=at_started),
         'homeassistant.helpers.storage': module('storage',
             Store=Mock(return_value=Mock(async_load=AsyncMock(return_value=None)))),
         'custom_components.smart_energy_planner.coordinator': module('coordinator',
@@ -816,7 +822,7 @@ class RuntimeContractTest(unittest.IsolatedAsyncioTestCase):
                         battery_home_cutoff_mode='select.home', battery_soc_sensor='sensor.soc')
         battery.async_on_unload = Mock()
         tasks = []
-        hass = NS(data={}, state='starting', bus=NS(async_listen_once=Mock()),
+        hass = NS(data={}, state='starting',
                   async_create_task=tasks.append)
         await runtime._async_setup_planner(hass, battery)
         tracked, changed = events.async_track_state_change_event.call_args.args[1:3]
@@ -836,7 +842,7 @@ class RuntimeContractTest(unittest.IsolatedAsyncioTestCase):
                         solcast_today_sensor='sensor.sun')
         battery.async_on_unload = Mock()
         tasks = []
-        hass = NS(data={}, state='starting', bus=NS(async_listen_once=Mock()),
+        hass = NS(data={}, state='starting',
                   async_create_task=tasks.append)
         coordinator = await runtime._async_setup_planner(hass, battery)
         changed = events.async_track_state_change_event.call_args.args[2]
@@ -1049,7 +1055,7 @@ class RuntimeContractTest(unittest.IsolatedAsyncioTestCase):
         del home.subentries['broken']
         home.options.update(price_sensor='sensor.new_price', total_energy_sensor='sensor.new_total',
                             home_consumption_energy_sensor='sensor.new_total')
-        hass.state = doubles['homeassistant.core'].CoreState.running
+        hass.state = 'running'
         with patch.dict(sys.modules, doubles):
             self.assertTrue(await runtime.async_setup_entry(hass, home))
         for task in tasks:

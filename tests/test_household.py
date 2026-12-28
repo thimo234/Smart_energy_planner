@@ -4,7 +4,7 @@ from copy import deepcopy
 import json
 from types import SimpleNamespace as NS
 import unittest
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 from test_support import install_package_stub
 install_package_stub()
@@ -64,7 +64,6 @@ class OwnPricesTest(unittest.TestCase):
 
 class SolarMigrationTest(unittest.TestCase):
     def setUp(self):
-        from unittest.mock import patch
         self.home = entry(pv_count=1, pv_primary=False, pv_roofs=[dict(panels=10)], total_energy_sensor='sensor.house',
                           solar_energy_sensor='sensor.a', solcast_today_sensor='sensor.sun')
         self.home.subentries['b'] = sub('b', total_energy_sensor='sensor.house')
@@ -189,19 +188,27 @@ class SolarMigrationTest(unittest.TestCase):
         self.assertEqual(battery.get('solcast_today_sensor'), 'sensor.new')
         self.assertEqual(self.overview_total(), 3)
 
-    def overview_total(self):
+    def test_reload_during_a_refresh_does_not_fail_or_revive_removed_state(self):
+        self.migrate()
+        self.assertEqual(self.overview_total(states={}), 8)
+        self.saved.assert_not_awaited()
+
+    def overview_total(self, states=None):
         from datetime import datetime, timezone
         from custom_components.smart_energy_planner.household import household_overview
         from custom_components.smart_energy_planner.smart_overview import async_overview_metrics, RUNTIME_STATE
         overview = household_overview(self.home)
         config = overview.data
-        local = NS(subentry_id='pv', primary=False, current=lambda _: dict(today=3), windows=lambda _: [])
-        hass = NS(states={'sensor.sun': NS(state='8', attributes={})}, data={RUNTIME_STATE: {overview.entry_id: {}}})
+        local = NS(subentry_id='pv', primary=False, current=lambda _: dict(today=3), windows=lambda _: [NS(start=0, end=1, forecast_kwh=3)])
+        hass = NS(states={'sensor.sun': NS(state='8', attributes={'detailedHourly': [
+            {'period_start': f'2026-01-01T{hour}:00:00+00:00', 'pv_estimate': 4} for hour in (11, 12)]})}, data={RUNTIME_STATE: {overview.entry_id: {}} if states is None else states})
+        self.saved = AsyncMock()
         coordinator = NS(hass=hass, planner_entry=overview, _config=config, _config_entity_id=config.get,
-                         shared_sources=NS(solar=local), _async_persist_runtime_state=AsyncMock())
+                         shared_sources=NS(solar=local), _async_persist_runtime_state=self.saved)
         result = NS(status='unavailable', estimated_hourly_home_demand=[])
-        metrics = asyncio.run(async_overview_metrics(coordinator, datetime(2026, 1, 1, tzinfo=timezone.utc), result))
-        return metrics['estimated_solar_today']
+        with patch('custom_components.smart_energy_planner.smart_overview.remaining_grid', return_value=(1, 1)) as grid:
+            asyncio.run(async_overview_metrics(coordinator, datetime(2026, 1, 1, tzinfo=timezone.utc), result))
+        return sum(row[2] for row in grid.call_args.args[3])
 
     def test_comparison_device_does_not_replace_primary_solcast(self):
         self.migrate()
@@ -317,7 +324,6 @@ class CompositionTest(unittest.TestCase):
 
     def test_move_solar_to_subentry_resumes_after_partial_migration(self):
         from custom_components.smart_energy_planner.household import migrate_household_solar
-        from unittest.mock import patch
         home = entry(pv_count=1, pv_primary=False, solar_energy_sensor='sensor.pv',
                      pv_roofs=[dict(panels=10, wp=400, tilt=90, orientation=180)],
                      solcast_today_sensor='sensor.sun', price_sensor='sensor.price')

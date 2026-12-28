@@ -48,6 +48,7 @@ from .const import PLANNER_KIND_DEMAND, CONF_DEMAND_FORECAST_SENSOR
 from .demand_forecast import read_forecast
 from .battery_models import SolarWindow
 from . import battery_window_receipts as window_receipts
+from .command_resume import ResumedCommand, is_pending
 from .battery_margin import observed_partial_pv
 from .battery_planner import normalize_full_battery_charge_mode, summarize_battery_cycles
 from .const import (
@@ -537,6 +538,20 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                 or not isfinite(loss) or loss <= 0):
             return None
         return entity, loss
+
+    def _mode_from_before_restart(self, now, previous, soc):
+        """What the inverter is still doing until the first real plan replaces it.
+
+        Refreshes without a SOC consume the released intervals. Planning as if
+        the battery were off then charges a new start and can insert a pause.
+        """
+        last = getattr(self, 'last_command', None)
+        if last is None or soc is None or not is_pending(previous):
+            return OFF
+        resumed = ResumedCommand.restore(last.record, now, (HOME, EXPORT, GRID, SUN))
+        if resumed is None or (resumed.mode in DRAW and soc <= resumed.floor):
+            return OFF
+        return resumed.mode
 
     def _settle_dispatch(self, t, continuing=OFF):
         """Debit elapsed commands and their possible run-on once, even after reload.
@@ -2090,6 +2105,8 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
             t = now.timestamp()
             continuing = next((mode for begin, end, mode in getattr(self, '_released_intervals', ())
                                if begin <= t < end), OFF)
+        if continuing == OFF:
+            continuing = self._mode_from_before_restart(now, previous, battery_soc_percent)
         dc_limits = battery_control_limits(self._config)
         self._settle_dispatch(now.timestamp(), continuing)
         effective_limits = self._dispatch_limits(now.timestamp(), dc_limits)

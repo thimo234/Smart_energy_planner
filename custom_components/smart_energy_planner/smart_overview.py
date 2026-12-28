@@ -159,26 +159,20 @@ def _prices(state, now, resolution):
 
 def _solar(state, now):
     if state is None or state.state in ('unknown', 'unavailable'):
-        return None, []
+        return []
     attrs = state.attributes
     total = _number(attrs.get('estimate'))
     if total is None:
         total = _number(state.state)
     start, end = day_bounds(now)
     if total == 0:
-        return 0., [(start, end, 0.)]
-    # The daily number can be usable even if the detailed curve is missing.
+        return [(start, end, 0.)]
     detail = attrs.get('detailedForecast') or attrs.get('detailedHourly') or []
     if not isinstance(detail, list) or any(
             not isinstance(row, dict) or _timestamp(row.get('period_start')) is None
             or (value := _number(row.get('pv_estimate'))) is None or value < 0 for row in detail):
-        return total if total is not None and total >= 0 else None, []
-    windows = [(w.start, w.end, w.forecast_kwh) for w in extract_solar_windows(attrs, include_past=True)]
-    if total is None:
-        today = _clip(windows, start, end, energy=True)
-        if _complete(today, start, end):
-            total = sum(row[2] for row in today)
-    return total if total is not None and total >= 0 else None, windows
+        return []
+    return [(w.start, w.end, w.forecast_kwh) for w in extract_solar_windows(attrs, include_past=True)]
 
 
 async def async_overview_metrics(coordinator, now, result):
@@ -191,25 +185,21 @@ async def async_overview_metrics(coordinator, now, result):
     resolution = config.get(CONF_PRICE_RESOLUTION) or DEFAULT_PRICE_RESOLUTION
     prices = _prices(state(CONF_PRICE_SENSOR), now, resolution)
     metrics = day_price_metrics(prices, now)
-    runtime = coordinator.hass.data[RUNTIME_STATE][coordinator.planner_entry.entry_id]
-    week = dict(runtime.get(WEEK_STATE, {}))
+    # A reload can remove the stored state while this refresh is still running.
+    runtime = coordinator.hass.data.get(RUNTIME_STATE, {}).get(coordinator.planner_entry.entry_id)
+    week = dict((runtime or {}).get(WEEK_STATE, {}))
     signature = f'{entity(CONF_PRICE_SENSOR)}:{resolution}:{now.tzinfo}'
     metrics['average_week_price'] = update_week(week, signature, now, metrics.get('average_price'))
-    if week != runtime.get(WEEK_STATE):
+    if runtime is not None and week != runtime.get(WEEK_STATE):
         await coordinator._async_persist_runtime_state({**runtime, WEEK_STATE: week})
         runtime[WEEK_STATE] = week
 
     local = getattr(getattr(coordinator, 'shared_sources', None), 'solar', None)
     selected = config.get('solar_subentry_id')
     if local and not entity(CONF_SOLCAST_TODAY_SENSOR) and (not selected or selected == local.subentry_id):
-        forecast = local.current(now)
-        solar_total = forecast['today'] if forecast else None
         solar = [(w.start, w.end, w.forecast_kwh) for w in local.windows(now)]
     else:
-        solar_total, solar = _solar(state(CONF_SOLCAST_TODAY_SENSOR), now)
-    metrics['estimated_solar_today'] = solar_total
-    metrics['estimated_home_demand_today'] = (result.estimated_total_home_demand_kwh
-        if result.status in ('ready', 'ready_with_warnings') else None)
+        solar = _solar(state(CONF_SOLCAST_TODAY_SENSOR), now)
     demand = [(datetime.fromisoformat(row['start']), datetime.fromisoformat(row['end']), row['estimated_kwh'])
               for row in result.estimated_hourly_home_demand]
     if entity(CONF_EXPORT_PRICE_SENSOR) and entity(CONF_EXPORT_PRICE_SENSOR) != entity(CONF_PRICE_SENSOR):

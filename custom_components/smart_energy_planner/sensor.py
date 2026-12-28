@@ -95,6 +95,11 @@ async def async_setup_entry(
         async_add_entities([ElectricityPriceSensor(entry.entry_id, prices, 'buy', 'Inkoopprijs'),
                             ElectricityPriceSensor(entry.entry_id, prices, 'sell', 'Terugleverprijs')],
                            config_subentry_id=prices.subentry_id)
+        from .household import HOME_CONSUMPTION, household_overview
+        overview = hass.data[DOMAIN].get(entry.entry_id, {}).get(HOME_CONSUMPTION)
+        if overview is not None:
+            async_add_entities([OverviewSensor(overview, household_overview(entry), *item, prices=prices)
+                                for item in _PRICE_SENSORS], config_subentry_id=prices.subentry_id)
     source = hass.data.get(f'{DOMAIN}_solar', {}).get(entry.entry_id)
     if source:
         async_add_entities([LocalSolarSensor(entry.entry_id, source, *description) for description in (
@@ -303,7 +308,16 @@ async def _async_setup_planner_sensors(hass, entry, async_add_entities):
         entities.append(DemandForecastSensor(coordinator, entry))
         from .household import HouseholdOverview
         if isinstance(entry, HouseholdOverview):
+            # These repeated the solar and consumption forecast sensors.
+            registry = er.async_get(hass)
+            for key in ('estimated_solar_today', 'estimated_home_demand_today'):
+                retired = registry.async_get_entity_id('sensor', DOMAIN, f'{entry.parent.entry_id}_overview_{key}')
+                if retired is not None:
+                    registry.async_remove(retired)
             entities.extend(OverviewSensor(coordinator, entry, *item) for item in _OVERVIEW_SENSORS)
+            prices = hass.data.get(f'{DOMAIN}_prices', {}).get(entry.parent.entry_id)
+            if prices is None:
+                entities.extend(OverviewSensor(coordinator, entry, *item) for item in _PRICE_SENSORS)
 
     async_add_entities(entities)
 
@@ -355,15 +369,16 @@ class PlannerSensor(CoordinatorEntity[SmartEnergyPlannerCoordinator], SensorEnti
         }
 
 
-_OVERVIEW_SENSORS = (
+# On the electricity prices device; without that device on the household.
+_PRICE_SENSORS = (
     ('cheapest_hour', 'Goedkoopste uur vandaag', None),
     ('most_expensive_hour', 'Duurste uur vandaag', None),
     ('lowest_price', 'Laagste prijs vandaag', 'EUR/kWh'),
     ('highest_price', 'Hoogste prijs vandaag', 'EUR/kWh'),
     ('average_price', 'Gemiddelde prijs vandaag', 'EUR/kWh'),
     ('average_week_price', 'Gemiddelde prijs afgelopen zeven dagen', 'EUR/kWh'),
-    ('estimated_solar_today', 'Geschatte zonneopbrengst vandaag', 'kWh'),
-    ('estimated_home_demand_today', 'Geschat huisverbruik vandaag', 'kWh'),
+)
+_OVERVIEW_SENSORS = (
     ('estimated_grid_remaining', 'Geschatte netafname rest van vandaag', 'kWh'),
     ('estimated_cost_remaining', 'Geschatte stroomkosten rest van vandaag', 'EUR'),
 )
@@ -372,9 +387,11 @@ _OVERVIEW_SENSORS = (
 class OverviewSensor(PlannerSensor):
     """Publish individual metrics without coupling source availability."""
 
-    def __init__(self, coordinator, entry, key, name, unit):
+    def __init__(self, coordinator, entry, key, name, unit, prices=None):
         super().__init__(coordinator, entry, key, name, key, native_unit_of_measurement=unit)
         self._attr_unique_id = f'{entry.parent.entry_id}_overview_{key}'
+        if prices is not None:
+            self._attr_device_info = {'identifiers': {(DOMAIN, entry.parent.entry_id + '_prices')}}
         if unit is None:
             self._attr_device_class = SensorDeviceClass.TIMESTAMP
         elif unit == 'kWh':

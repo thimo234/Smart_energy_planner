@@ -8,6 +8,7 @@ from datetime import datetime, timedelta, timezone
 from unittest.mock import Mock, patch
 
 import test_sensor  # noqa: F401 - installs the Home Assistant stubs
+import test_battery_energy_accounting as accounting
 
 from custom_components.smart_energy_planner import sensor
 from custom_components.smart_energy_planner.command_resume import LastCommand, RESUME_LIMIT
@@ -173,6 +174,67 @@ class RestartTest(unittest.IsolatedAsyncioTestCase):
                        {'mode': HOME, 'until': 'x', 'floor': 1}):
             self.disk['smart_energy_planner.last_command.b'] = record
             self.assertEqual((await self.boot(self.pending())).published, [OFF])
+
+
+# Purchase prices per quarter from 28 December 2026 22:00.
+EVENING = (
+    .265, .248, .265, .253, .239, .222, .221, .212, .213, .210, .204, .198, .203, .203, .206, .203, .205,
+    .201, .195, .190, .180, .179, .171, .170, .173, .174, .174, .168, .168, .175, .180, .184, .179, .183,
+    .180, .185, .189, .213, .217, .211, .241, .231, .238, .241, .246, .250, .253, .246, .270, .252, .252,
+    .240, .244, .240, .236, .236, .238, .236, .236, .236, .229, .233, .228, .228, .228, .231, .237, .252,
+    .257, .260, .264, .272, .271, .275, .275, .291, .289, .294, .292, .285, .291, .280, .279, .278, .282,
+    .279, .279, .273, .274, .272, .265, .255, .245, .236, .232, .229, .231, .223, .226, .214, .197, .186,
+    .180, .171,
+)
+
+
+class PlanAfterRestartTest(unittest.TestCase):
+    """Just above the reserve a forgotten discharge became a pause until 22:30."""
+
+    def setUp(self):
+        self.now = datetime(2026, 12, 28, 21, 1, 8, tzinfo=timezone.utc)
+        self.quarter = timedelta(minutes=15)
+        self.record = dict(mode=HOME, until=(self.now + timedelta(minutes=14)).isoformat(), floor=34.07)
+
+    def plan(self, record, previous=None, soc=62.):
+        rows, start = [], self.now.replace(minute=0, second=0)
+        for i, price in enumerate(EVENING):
+            begin = start + i * self.quarter
+            rows.append(dict(start=begin.isoformat(), end=(begin + self.quarter).isoformat(), price=price,
+                             price_known=True))
+        demand = [dict(start=(start + timedelta(hours=i)).isoformat(),
+                       end=(start + timedelta(hours=i + 1)).isoformat(), estimated_kwh=.75)
+                  for i in range(len(EVENING) // 4)]
+        c = accounting.coordinator()
+        c.last_command = types.SimpleNamespace(record=record)
+        c.data = previous
+        c._soc_seen = (SOC, soc, self.now - timedelta(minutes=3), None)
+        _, _, result = accounting.replay_full_plan(
+            fixture_data=dict(upcoming_energy_price_windows=rows, upcoming_export_price_windows=rows,
+                              estimated_hourly_solar_forecast=[], estimated_hourly_home_demand=demand),
+            timestamp=self.now.isoformat(), soc=soc, reserve=60, max_charge=2.5, profit=.02, instance=c,
+            external_demand=demand, legacy_options={'battery_apx_control': True})
+        first = result.planned_battery_mode_windows[0]
+        return first['mode'], first['execute_until'] > first['start']
+
+    def test_running_discharge_continues_and_an_idle_battery_waits(self):
+        self.assertEqual(self.plan(self.record), (HOME, True))
+        self.assertEqual(self.plan(self.record, RestartTest.pending('waiting_for_battery_soc')), (HOME, True))
+        self.assertEqual(self.plan({'mode': OFF})[0], OFF)
+        self.assertEqual(self.plan(None)[0], OFF)
+
+    def test_an_old_or_replaced_command_is_not_continued(self):
+        self.assertEqual(self.plan({**self.record, 'until': self.now.isoformat()})[0], OFF)
+        ready = types.SimpleNamespace(status='ready', battery_soc_percent=62., battery_planner_engine='dispatch_v3',
+                                      planned_battery_mode_windows=[])
+        self.assertEqual(self.plan(self.record, ready)[0], OFF)
+
+    def test_the_measured_limit_still_stops_it(self):
+        c = accounting.coordinator()
+        c.last_command = types.SimpleNamespace(record=self.record)
+        self.assertEqual(c._mode_from_before_restart(self.now, None, 34.), OFF)
+        self.assertEqual(c._mode_from_before_restart(self.now, None, None), OFF)
+        self.assertEqual(c._mode_from_before_restart(self.now, None, 35.), HOME)
 
 
 if __name__ == '__main__':

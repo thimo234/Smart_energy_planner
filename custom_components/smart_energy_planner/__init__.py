@@ -13,17 +13,17 @@ from typing import Any
 from homeassistant.components.http import StaticPathConfig
 from homeassistant.config_entries import ConfigEntry, ConfigEntryNotReady
 from homeassistant.const import (
-    EVENT_HOMEASSISTANT_STARTED,
     STATE_UNAVAILABLE,
     STATE_UNKNOWN,
     Platform,
 )
-from homeassistant.core import CoreState, Event, EventStateChangedData, HomeAssistant, callback
+from homeassistant.core import Event, EventStateChangedData, HomeAssistant, callback
 from homeassistant.helpers.event import (
     async_call_later,
     async_track_state_change_event,
     async_track_time_interval,
 )
+from homeassistant.helpers.start import async_at_started
 from homeassistant.helpers.storage import Store
 
 _LOGGER = logging.getLogger(__name__)
@@ -221,7 +221,7 @@ async def _async_setup_planner(hass, entry, shared=None):
     # Ensure a fresh coordinator refresh runs once HA has fully started so
     # that source entities (ESPHome, Solcast) are available.  Two cases:
     #
-    # 1. HA is still starting: fire at EVENT_HOMEASSISTANT_STARTED then
+    # 1. HA is still starting: fire once Home Assistant has started, then
     #    again 30 seconds later to catch devices that connect after startup.
     # 2. HA already running (integration reloaded after boot, or
     #    ConfigEntryNotReady delayed setup past the startup event):
@@ -237,12 +237,8 @@ async def _async_setup_planner(hass, entry, shared=None):
         _do_refresh()
         entry.async_on_unload(async_call_later(hass, 30, _do_refresh))
 
-    if hass.state is CoreState.running:
-        _on_ha_started()
-    else:
-        entry.async_on_unload(
-            hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STARTED, _on_ha_started)
-        )
+    # Unlike a plain listener, this may be cancelled after it has fired.
+    entry.async_on_unload(async_at_started(hass, _on_ha_started))
 
     # Independent backup recovery: poll every 30s while there are source
     # errors.  Registered at entry level so it is immune to anything the

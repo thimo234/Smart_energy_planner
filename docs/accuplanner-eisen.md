@@ -1,5 +1,13 @@
 # Eisen aan de accuplanner
 
+## Doorlopen na een herstart, ook vlak boven de reserve (28 december 2026, 0.2.70)
+
+Gemeten na de herstart van 22:00: bij 62% (reserve 60%) koos het eerste plan een pauze tot 22:30. Oorzaak: een verversing zonder accustand verbruikt de vrijgegeven vensters, waarna het eerste echte plan rekende alsof de accu uit stond. Dan telt een nieuwe start mee en wordt de reserve niet vrijgegeven. Naspelen met de echte prijzen gaf exact dezelfde pauze. Nu geldt de bewaarde opdracht (`command_resume.py`) ook als beginstand van dat eerste plan, zolang hij nog geldig is en de accu boven de toen geldende grens zit.
+
+Opslaan van instellingen gaf fouten in het log: een lopende verversing vond zijn verwijderde opslag niet meer, en een al gebruikte startluisteraar werd nogmaals afgemeld. Beide zijn opgelost.
+
+Eis van de gebruiker: prijssensoren horen bij Stroomprijzen. Goedkoopste en duurste uur, laagste, hoogste en gemiddelde prijs vandaag en het gemiddelde over zeven dagen staan nu op dat apparaat. Entiteitnamen en geschiedenis blijven gelijk. Zonder apparaat Stroomprijzen blijven ze bij Energieoverzicht. De dubbele sensoren "Geschatte zonneopbrengst vandaag" en "Geschat huisverbruik vandaag" zijn vervallen; Zonneprognose en de verbruiksvoorspelling tonen dezelfde waarden.
+
 ## Energieoverzicht en besparingen (28 december 2026, 0.2.69)
 
 Eisen van de gebruiker: houd bij wat de accu, de zonnepanelen en slim aansturen besparen, elk op het eigen apparaat, plus een totaal. Maak een beginbedrag per apparaat mogelijk. Slim aansturen = gemiddelde dagprijs × kWh, min de werkelijke kosten.
