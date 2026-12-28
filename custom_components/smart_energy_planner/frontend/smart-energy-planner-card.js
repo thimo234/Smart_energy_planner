@@ -81,11 +81,14 @@ class SmartEnergyPlannerCard extends HTMLElement {
   connectedCallback() {
     this._cardConnected = true;
     this._lastHtml = "";
-    // A detached element loses its scroll offset; that is not a manual scroll.
-    this._openAtNow = true;
+    // A reopened page starts at now, whatever was viewed before.
+    this._scrollAnchor = undefined;
     if (typeof ResizeObserver === 'function') {
       this._resizeObserver ||= new ResizeObserver(() => {
-        if (this._openAtNow) this.restoreScrollPosition(undefined, this._scrollDefault);
+        // A hidden chart has no width and no scroll offset: place it again
+        // once it is laid out, but leave a chart alone that only grew taller.
+        const width = this.querySelector(".chart-scroll")?.clientWidth;
+        if (width && width !== this._placedWidth) this.restoreScrollPosition();
       });
       this._resizeObserver.observe(this);
     }
@@ -105,8 +108,6 @@ class SmartEnergyPlannerCard extends HTMLElement {
   }
 
   set hass(hass) {
-    const first = !this._hass;
-    const oldWindows = JSON.stringify(this.selectedPriceWindows());
     const previous = this.readyPlannerState();
     const previousSources = this.historyEntityIds().join(',');
     this._hass = hass;
@@ -123,15 +124,37 @@ class SmartEnergyPlannerCard extends HTMLElement {
       this.refreshHistory();
       return;
     }
-    if (first || previous !== current || oldWindows !== JSON.stringify(this.selectedPriceWindows())) this.render();
+    // Rebuild only for something the viewer can see. The planner also updates
+    // running counters twice a minute; those wait for the regular refresh.
+    const shown = this.displayKey(current);
+    if (shown !== this._displayKey) {
+      this._displayKey = shown;
+      this.render();
+    }
     if (!previous && current) this.refreshHistory();
+  }
+
+  displayKey(state) {
+    const quarter = time => Math.round(+new Date(time) / 900000);
+    const attributes = state?.attributes || {};
+    const list = key => Array.isArray(attributes[key]) ? attributes[key] : [];
+    // A running block restarts at "now" in every plan; only its end is news.
+    return JSON.stringify([
+      !!state, state?.state, attributes.status, attributes.battery_planner_engine_reason,
+      attributes.battery_planner_engine, attributes.battery_plan_rejection_reasons,
+      Math.round(attributes.battery_soc_percent), Math.floor(Date.now() / 900000),
+      list('planned_battery_mode_windows').map(w => [w.mode, quarter(w.end)]),
+      list('upcoming_energy_price_windows').length,
+      quarter(list('upcoming_energy_price_windows').at(-1)?.end),
+      this.selectedPriceWindows(),
+    ]);
   }
 
   async refreshHistory() {
     if (!this._cardConnected || document.hidden || !this.readyPlannerState()) return;
-    this.render();
     const generation = this._historyGeneration;
-    if (await this.loadHistory() && this._cardConnected && !document.hidden && generation === this._historyGeneration) this.render();
+    await this.loadHistory();
+    if (this._cardConnected && !document.hidden && generation === this._historyGeneration) this.render();
   }
 
   miniRange(now) {
@@ -1511,15 +1534,14 @@ class SmartEnergyPlannerCard extends HTMLElement {
     if (html === this._lastHtml) {
       return;
     }
-    const chart = this.querySelector(".chart-scroll");
-    const followDefault = !chart || this._openAtNow || chart.scrollLeft === this._defaultScroll;
+    this.rememberScroll();
     if (Number.isFinite(defaultStart)) this._scrollDefault = defaultStart;
-    const anchor = followDefault ? undefined : this.captureScrollAnchor();
     this._lastHtml = html;
     this.innerHTML = html;
     this.attachSelectionHandlers();
     this.attachScrollSync();
-    this.restoreScrollPosition(anchor, followDefault ? defaultStart : undefined);
+    this._userScrolling = false;
+    this.restoreScrollPosition();
     this.restoreSelection();
   }
 
@@ -1530,30 +1552,34 @@ class SmartEnergyPlannerCard extends HTMLElement {
     return span > 0 && width > 0 ? {start, pxPerMs: width / span} : undefined;
   }
 
-  captureScrollAnchor() {
-    const chart = this.querySelector(".chart-scroll");
-    const scale = this.chartScrollScale(chart);
-    // A manually selected left edge remains at the start of the chart.
-    if (!scale || chart.scrollLeft <= 0) return undefined;
-    const plotX = chart.scrollLeft - this.chartPadding().left;
-    return scale.start + plotX / scale.pxPerMs;
+  defaultScroll(scale) {
+    return (this._scrollDefault - scale.start) * scale.pxPerMs;
   }
 
-  restoreScrollPosition(anchor, defaultStart) {
+  // Only a gesture of the user leaves "now". The offset alone cannot tell:
+  // it also reads 0 while the page is hidden or before the chart has a width.
+  rememberScroll() {
     const chart = this.querySelector(".chart-scroll");
     const scale = this.chartScrollScale(chart);
-    this._defaultScroll = undefined;
+    if (!this._userScrolling || !scale || !chart.clientWidth) return;
+    if (Math.abs(chart.scrollLeft - this._placedScroll) <= 1) return;
+    this._placedScroll = chart.scrollLeft;
+    this._scrollAnchor = Math.abs(chart.scrollLeft - this.defaultScroll(scale)) <= 8
+      ? undefined
+      : scale.start + (chart.scrollLeft - this.chartPadding().left) / scale.pxPerMs;
+  }
+
+  restoreScrollPosition() {
+    const chart = this.querySelector(".chart-scroll");
+    const scale = this.chartScrollScale(chart);
     if (!scale) return;
-    const wanted = Number.isFinite(anchor)
-      ? this.chartPadding().left + (anchor - scale.start) * scale.pxPerMs
-      : (defaultStart - scale.start) * scale.pxPerMs;
+    const wanted = Number.isFinite(this._scrollAnchor)
+      ? this.chartPadding().left + (this._scrollAnchor - scale.start) * scale.pxPerMs
+      : this.defaultScroll(scale);
     if (!Number.isFinite(wanted)) return;
     chart.scrollLeft = Math.max(0, Math.min(wanted, chart.scrollWidth - chart.clientWidth));
-    if (Number.isFinite(defaultStart)) {
-      this._defaultScroll = chart.scrollLeft;
-      // Before layout there is nothing to scroll yet; retry once it has a width.
-      if (chart.clientWidth > 0) this._openAtNow = false;
-    }
+    this._placedScroll = chart.scrollLeft;
+    this._placedWidth = chart.clientWidth;
     const mode = this.querySelector(".mode-scroll");
     if (mode) mode.scrollLeft = chart.scrollLeft;
   }
@@ -1601,8 +1627,15 @@ class SmartEnergyPlannerCard extends HTMLElement {
       });
     };
 
-    chartScroll.addEventListener("scroll", () => sync(chartScroll, modeScroll), { passive: true });
-    modeScroll.addEventListener("scroll", () => sync(modeScroll, chartScroll), { passive: true });
+    for (const [source, target] of [[chartScroll, modeScroll], [modeScroll, chartScroll]]) {
+      for (const gesture of ["pointerdown", "touchstart", "wheel", "keydown"]) {
+        source.addEventListener(gesture, () => { this._userScrolling = true; }, { passive: true, capture: true });
+      }
+      source.addEventListener("scroll", () => {
+        sync(source, target);
+        this.rememberScroll();
+      }, { passive: true });
+    }
   }
 
   attachSelectionHandlers() {

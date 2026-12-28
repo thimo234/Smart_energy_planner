@@ -1,5 +1,13 @@
 # Eisen aan de accuplanner
 
+## Grote kaart blijft bij ‘Nu’ (28 december 2026, 0.2.62)
+
+Eis van de gebruiker: de grote kaart mag niet uit zichzelf terugspringen naar het begin van de dag.
+
+Oorzaak: een verborgen kaart heeft geen breedte en meldt scrollpositie 0. Een verversing op dat moment gold als handmatig naar het begin scrollen. Geïmplementeerd: alleen een gebaar van de gebruiker (vegen, slepen, scrollwiel, toets) verlaat ‘Nu’. Zodra de kaart weer zichtbaar is, wordt de positie hersteld. Een zelfgekozen tijdstip blijft staan tot de pagina opnieuw opent; terugscrollen naar ‘Nu’ laat de kaart weer meelopen.
+
+Beide kaarten tekenden tijdens ontladen elke 30 seconden opnieuw, omdat de planner dan tellers bijwerkt, en bij elke verversing twee keer. Nu gebeurt dat alleen bij een zichtbare wijziging (modus, plan, prijsvenster, melding, heel procent accustand, nieuw kwartier) en verder eens per vijf minuten.
+
 ## Veilig herstarten (28 december 2026, 0.2.61)
 
 Eis van de gebruiker: Home Assistant moet altijd veilig kunnen herstarten, ook tijdens laden of ontladen.

@@ -338,22 +338,82 @@ miniPriceCard._hass.states = {'sensor.planner':miniPlannerState};
 miniPriceCard.render();
 assert.deepEqual(miniBarStyles(), expectedMiniStyles(['#369858','#ae454c']));
 
-const scrollCard = new Card();
-const oldScroll = {scrollLeft:200,dataset:{startMs:'0',endMs:'1000',plotWidth:'560'}};
-const nextScroll = {scrollLeft:0,scrollWidth:658,clientWidth:300,dataset:{startMs:'100',endMs:'1100',plotWidth:'560'}};
-const nextModeScroll = {...nextScroll};
-const activeScroll = {chart:oldScroll};
-scrollCard.querySelector = selector => selector === '.chart-scroll' ? activeScroll.chart : activeScroll.mode;
-Object.defineProperty(scrollCard,'innerHTML',{set(){activeScroll.chart = nextScroll;activeScroll.mode = nextModeScroll;}});
-scrollCard.attachSelectionHandlers = scrollCard.attachScrollSync = scrollCard.restoreSelection = () => {};
-scrollCard.updateHtml('<new chart>');
-assert.equal(nextScroll.scrollLeft,144,'Left-edge timestamp is preserved when the horizon moves');
-assert.equal(nextModeScroll.scrollLeft,144,'Both tracks restore to the same timestamp');
-scrollCard.restoreScrollPosition(1000);
-assert.equal(nextScroll.scrollLeft,358,'Shorter charts clamp the anchor to the end of the scroll range');
-scrollCard.restoreScrollPosition(-1000);
-assert.equal(nextScroll.scrollLeft,0,'Elapsed timestamps clamp to the start of the scroll range');
-assert.equal(scrollCard.captureScrollAnchor(),undefined,'Unscrolled charts keep following the start of the horizon');
+// A track as browsers behave: while hidden it has no width, reads 0 and ignores writes.
+const track = (visible, start = 0) => {
+  const listeners = {};
+  let offset = 0;
+  return {visible, dataset:{startMs:String(start),endMs:String(start+1000),plotWidth:'560'},
+    get clientWidth() { return this.visible ? 300 : 0; },
+    get scrollWidth() { return this.visible ? 658 : 0; },
+    get scrollLeft() { return this.visible ? offset : 0; },
+    set scrollLeft(value) { if (this.visible) offset = Math.max(0,Math.min(value,358)); },
+    addEventListener(type,listener) { (listeners[type] ||= []).push(listener); },
+    fire(type) { (listeners[type] || []).forEach(listener => listener()); }};
+};
+globalThis.requestAnimationFrame = callback => callback();
+const near = (actual, expected, message) => assert.ok(Math.abs(actual-expected) < .01, `${message}: ${actual} != ${expected}`);
+const scrollSetup = () => {
+  const view = new Card(), dom = {visible:true,start:0};
+  view.querySelector = selector => selector === '.chart-scroll' ? dom.chart : selector === '.mode-scroll' ? dom.mode : null;
+  Object.defineProperty(view,'innerHTML',{set(){dom.chart = track(dom.visible,dom.start);dom.mode = track(dom.visible,dom.start);}});
+  view.attachSelectionHandlers = view.restoreSelection = () => {};
+  let version = 0;
+  const show = visible => { dom.visible = dom.chart.visible = dom.mode.visible = visible;
+    if (visible && dom.chart.clientWidth !== view._placedWidth) view.restoreScrollPosition(); };
+  const user = (offset, name = 'chart') => { dom[name].fire('pointerdown'); dom[name].scrollLeft = offset; dom[name].fire('scroll'); };
+  return {dom,show,user,refresh:now => view.updateHtml(`<chart ${++version}>`,now)};
+};
+{
+  const {dom,show,refresh} = scrollSetup();
+  refresh(400);
+  near(dom.chart.scrollLeft,224,'opens at now');
+  refresh(450);
+  near(dom.chart.scrollLeft,252,'follows now');
+  near(dom.mode.scrollLeft,252,'both tracks follow now');
+  show(false); refresh(460); refresh(470); show(true);
+  near(dom.chart.scrollLeft,470*.56,'a refresh while hidden does not jump into history');
+  refresh(480);
+  near(dom.chart.scrollLeft,480*.56,'and keeps following now');
+  dom.chart.scrollLeft = 0; dom.chart.fire('scroll'); refresh(490);
+  near(dom.chart.scrollLeft,490*.56,'a jump without a gesture is not a choice of the user');
+}
+{
+  const {dom,show,user,refresh} = scrollSetup();
+  refresh(400); user(100); refresh(450);
+  near(dom.chart.scrollLeft,100,'a manual position is kept');
+  show(false); refresh(460); show(true);
+  near(dom.chart.scrollLeft,100,'also when refreshed while hidden');
+  dom.start = 50; refresh(470);
+  near(dom.chart.scrollLeft,72,'the same time stays at the left edge');
+  dom.start = 0; refresh(475); user(0,'mode'); refresh(480);
+  near(dom.chart.scrollLeft,0,'the start of the day can be chosen, also on the mode track');
+  user(480*.56); refresh(500);
+  near(dom.chart.scrollLeft,500*.56,'scrolling back to now follows now again');
+}
+
+// The planner writes running counters twice a minute; that is no reason to redraw.
+const redraws = (async () => {
+  globalThis.document ||= {};
+  for (const Type of [Card,Mini]) {
+    const view = new Type();
+    view.setConfig({planner_entity:'sensor.planner'});
+    view._cardConnected = true;
+    let count = 0;
+    view.render = () => { count++; };
+    const slot = Math.ceil(Date.now()/900000)*900000, iso = quarters => new Date(slot+quarters*900000).toISOString();
+    const send = (state = 'ontladen', extra = {}, end = 4) => { view.hass = {callApi:async()=>[],states:{'sensor.planner':{state,attributes:{
+      status:'ready',battery_soc_percent:80,upcoming_energy_price_windows:[{start:iso(0),end:iso(8),price:.2}],
+      planned_battery_mode_windows:[{start:new Date().toISOString(),end:iso(end),mode:'ontladen'}],...extra}}}}; };
+    const drawn = async action => { await new Promise(setImmediate); count = 0; action(); await new Promise(setImmediate); return count; };
+    send();
+    assert.equal(await drawn(() => { for (let i = 0; i < 20; i++) send('ontladen',{next_discharge_window_hours:i,battery_soc_percent:80+i/100}); }),0,'counters do not redraw');
+    assert.equal(await drawn(() => send('accu_uit')),1,'a new mode does');
+    assert.equal(await drawn(() => send('accu_uit',{},8)),1,'a longer block does');
+    assert.equal(await drawn(() => send('accu_uit',{battery_soc_percent:79},8)),1,'a new battery level does');
+    assert.equal(await drawn(() => view.refreshHistory()),1,'the regular refresh draws once');
+  }
+})();
+redraws.catch(error => { console.error(error); process.exit(1); });
 
 const points = card.extractSolarPoints(
   {

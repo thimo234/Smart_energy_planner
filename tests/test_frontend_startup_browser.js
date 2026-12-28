@@ -112,6 +112,7 @@ async function main() {
         period:large.querySelector('[data-selected-time]').textContent,
         price:large.querySelector('[data-selected-price]').textContent,
       };
+      scroll.dispatchEvent(new WheelEvent('wheel'));
       scroll.scrollLeft = 0;
       large.querySelector(`.price-bar[data-window-start-ms="${Date.parse(at(32))}"]`)
         .dispatchEvent(new MouseEvent('click', {bubbles:true}));
