@@ -1,10 +1,10 @@
-# Architectuur (stand 0.2.51.1)
+# Architectuur (stand 0.2.53)
 
 ## Levend pad van de accu
 1. `coordinator._async_update_data` start elke verversing.
 2. `_async_refresh_plan` leest prijzen, zon, verbruik en SOC. Ontbreekt zon, verbruik of SOC, dan volgt een leeg plan.
 3. `_build_plan_for_horizon` maakt kwartierslots met prijs, verbruik en zon.
-4. `battery_dispatch.dispatch()` rekent het goedkoopste plan uit met dynamisch programmeren: 96 voorraadstappen, 90% rendement heen en terug, €0,01 per start.
+4. `battery_dispatch.dispatch()` rekent het goedkoopste plan uit met dynamisch programmeren: 96 voorraadstappen, 90% rendement heen en terug, €0,01 per start (netladen €0,05). `_join_charges` voegt daarna naburige laadblokken samen tot gemiddeld €0,015 per kWh prijsverschil.
 5. `_extend_discharge`, daarna `_standby_start` en `_standby_dispatch`, bepalen tot wanneer de opdracht geldt (`execute_until`).
 6. `sensor.BatteryStrategySensor` publiceert de modus, stopt op de SOC-grens en vraagt op tijd een herberekening aan.
 7. Buiten deze repository voert de omvormer de gepubliceerde modus uit.

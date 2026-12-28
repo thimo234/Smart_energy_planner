@@ -1,5 +1,17 @@
 # Eisen aan de accuplanner
 
+## Vooruitblik op de reserve en rustigere kaart (28 december 2026, 0.2.53)
+
+Eis van de gebruiker: laat zien dat de planner de reserve onder 60% (deels) vrijgeeft, laat de lijnen van zon en verbruik netjes in elkaar overlopen en maak de selectie van een blok mooier.
+
+Geïmplementeerd: het plan toont de verwachte reservevrijgave al vóór het eerstvolgende ontlaadvenster. De vrijgave zelf valt nog steeds pas tijdens dat venster, volgens E16-B6-R3; opdrachten en grenzen veranderen niet. De getekende lijn loopt vanaf ‘Nu’ in ongeveer anderhalf uur over naar de prognose; gemeten waarden en geselecteerde getallen blijven exact. Een geselecteerd blok dimt de overige prijsstaven in plaats van elke staaf te omranden. Op de grote kaart staat boven iedere goedkope en dure periode één haakje met ‘Dal’ of ‘Piek’ en de laagste of hoogste prijs; dit vervangt daar de felle en gedempte staafkleuren. De minikaart houdt die kleuren.
+
+## Laadblokken aan elkaar (28 december 2026, 0.2.52)
+
+Eis van de gebruiker: zet laadblokken zo veel mogelijk achter elkaar. Is het prijsverschil niet te groot, bijvoorbeeld 1,5 cent, maak er dan één blok van.
+
+Geïmplementeerd: naburige laadblokken zonder ontlading ertussen worden één blok als de verschoven energie gemiddeld hoogstens 1,5 ct/kWh duurder wordt. De totale lading blijft gelijk. Een lopende lading wordt niet onderbroken en het aanvullen van een vrijgegeven reserve schuift nooit naar later. Een los netlaadblok moet minstens 5 cent opleveren (was 1 cent), zodat bijladen van enkele minuten vervalt. Dit laatste is een keuze bij de uitwerking. Zonneladen houdt de oude startdrempel. Nog te controleren op de eigen installatie.
+
 ## Effen strategiehistorie op de grote kaart (0.2.50)
 
 Deze weergave vervangt de arcering uit 0.2.45. Toon de geregistreerde

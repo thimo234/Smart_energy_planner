@@ -7,6 +7,10 @@ EXPORT = 'ontladen_naar_net'
 DRAW = (HOME, EXPORT)
 ETA = sqrt(.90)  # 90% round trip, symmetric conversion losses
 START_COST = .01  # euro per new command; avoid fragmenting equivalent sessions
+# A separate grid session must earn this much; a lone top-up of a few minutes does not.
+GRID_START_COST = .05
+# Join neighbouring charge sessions up to this average price difference (euro/kWh).
+JOIN_PRICE = .015
 STEPS = 96
 # Observed OFF acknowledgement took up to 136s, not a physical cutoff.
 # Reserve five minutes at full power both ways, including the wake path.
@@ -62,7 +66,7 @@ def _choice(stock, capacity, floor, options, future, continuing):
         curve = future[OFF if partial else mode]
         value = delta * rate + curve[i] + (x - i) * (curve[i+1] - curve[i])
         if mode not in (OFF, continuing):
-            value += START_COST
+            value += GRID_START_COST if mode == GRID else START_COST
         if best is None or value < best[0] - 1e-10:
             best = value, mode, target, delta / change if change else 1.
     return best
@@ -94,6 +98,68 @@ def _starts(rows, steps, previous):
         full = any(m == mode and abs(d - delta) <= 1e-9 for m, d, _ in row[3])
         previous = mode if full else OFF
     return count
+
+
+def _charge_sessions(rows, steps):
+    """Uninterrupted charging as (first, last); a partial slot ends its session."""
+    found = []
+    joined = False
+    for i, (mode, delta) in enumerate(steps):
+        if mode not in (SUN, GRID):
+            joined = False
+            continue
+        if joined:
+            found[-1][1] = i
+        else:
+            found.append([i, i])
+        joined = any(m == mode and delta >= d - 1e-9 for m, d, _ in rows[i][3])
+    return found
+
+
+def _join_charges(rows, steps, continuing, delay):
+    """Make one session of neighbours when the moved energy costs at most JOIN_PRICE more.
+
+    The total stays equal and nothing is discharged in between, so the
+    inventory after the last session is unchanged. A running charge never waits.
+    """
+    def charge(i):
+        return next(((m, d, rate) for m, d, rate in rows[i][3] if m in (SUN, GRID)), None)
+
+    joined = True
+    while joined:
+        joined = False
+        sessions = _charge_sessions(rows, steps)
+        for (first, end), (begin, last) in zip(sessions, sessions[1:]):
+            if any(steps[i][0] != OFF for i in range(end + 1, begin)):
+                continue
+            span = range(first, last + 1)
+            total = sum(steps[i][1] for i in span)
+            cost = sum(steps[i][1] * charge(i)[2] for i in span if steps[i][0] != OFF)
+            fixed = not delay or first == 0 and continuing in (SUN, GRID)
+            best = None
+            for start in (first,) if fixed else range(first, begin + 1):
+                left = total
+                candidate = {i: (OFF, 0.) for i in span}
+                extra = -cost
+                for i in range(start, last + 1):
+                    option = charge(i)
+                    if option is None or left <= 1e-8:
+                        break
+                    mode, change, rate = option
+                    used = min(left, change)
+                    candidate[i] = mode, used
+                    extra += used * rate
+                    left -= used
+                if left > 1e-8:
+                    continue
+                moved = sum(max(0., candidate[i][1] - steps[i][1]) for i in span)
+                if extra <= moved * JOIN_PRICE / ETA + 1e-10 and (best is None or extra < best[0] - 1e-10):
+                    best = extra, candidate
+            if best:
+                for i, step in best[1].items():
+                    steps[i] = step
+                joined = True
+                break
 
 
 def _pair_reserve(rows, steps, stock, floor, minimum, continuing, receipt, reserve, refill_starts):
@@ -206,6 +272,24 @@ def _pair_reserve(rows, steps, stock, floor, minimum, continuing, receipt, reser
                    start=receipt['start'] if receipt else rows[slots[0][0]][0],
                    end=receipt['end'] if receipt else rows[slots[-1][0]][1])
     return limit
+
+
+def _preview_reserve(rows, steps, stock, floor, minimum, continuing):
+    """Show the reserve release expected in the next discharge window.
+
+    Preview only: the caller keeps its normal floor, so every command budget
+    is unchanged. The release itself is decided when that window is running.
+    """
+    first = next((i for i, (mode, _) in enumerate(steps) if mode in DRAW), 0)
+    if not first or steps[first][0] != HOME or any(mode == EXPORT for mode, _ in steps):
+        return
+    energy = stock + sum(delta for _, delta in steps[:first])
+    later = steps[first:]
+    expected = {}
+    _pair_reserve(rows[first:], later, energy, floor, minimum, OFF, None, expected, 0)
+    if expected:
+        steps[first:] = later
+        _join_charges(rows, steps, continuing, delay=False)
 
 
 def _solar_sale(rows, steps, slots, tables, stock, capacity, floor, discharge, continuing,
@@ -413,6 +497,8 @@ def dispatch(slots, now, stock, capacity, floor, charge, discharge, margin, *,
     # refill must cover its starts on the actual shortfall, not the forecast.
     if refill_starts and not reserve and savings < max(receipt['starts'], refill_starts) * START_COST - 1e-10:
         steps, *_ = plan_steps(0.)
+    # An outstanding reserve refill may move forward, never past its deadline.
+    _join_charges(rows, steps, continuing, delay=not (receipt or reserve))
     uncertainty = capacity * abs(1.0 if soc_step is None else soc_step) / 100
     if (solar_export and not stale and dc_limits and not reserve and not receipt
             and discharge > 0 and measured > floor and isfinite(uncertainty)):
@@ -422,6 +508,8 @@ def dispatch(slots, now, stock, capacity, floor, charge, discharge, margin, *,
         if seconds_left > 1:
             _solar_sale(rows, steps, slots, tables, measured, capacity, floor, discharge,
                         continuing, seconds_left, uncertainty + unconfirmed * draw_kw / 3600)
+    if flexible and not stale and not receipt and not reserve and measured >= floor:
+        _preview_reserve(rows, steps, measured, floor, minimum, continuing)
     commands = []
     for (start, end, price, options), (mode, delta) in zip(rows, steps):
         fraction = min(1., delta/next(d for m, d, _ in options if m == mode)) if mode != OFF else 1.

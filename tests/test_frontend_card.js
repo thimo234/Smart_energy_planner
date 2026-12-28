@@ -302,11 +302,12 @@ cleanCard.hass = {states:{'sensor.planner':{state:'accu_uit', attributes:feedbac
 assert.match(cleanCard.innerHTML, /De planner wacht op een nieuwe accustand/);
 assert.doesNotMatch(cleanCard.innerHTML, /Start vrijgegeven/);
 
-assert.deepEqual([...chart.matchAll(/class="price-bar [^"]*"/g)].map(([match]) => match.match(/price-window-(\w+)/)?.[1]), ['emphasized','muted']);
-assert.deepEqual([...chart.matchAll(/class="price-bar [^"]*"\s+style="fill:(#[0-9a-f]+)"/g)].map(m => m[1]), ['#00a84f','#db7481']);
+// Dips and peaks get one labelled bracket; bar colours only express the price.
+assert.doesNotMatch(chart, /price-window-|style="fill:/);
+assert.match(chart, /price-marker-low[\s\S]*?▼ Dal €/);
 assert.equal(card.priceWindowFill('price-mid', 'emphasized'), '#f0a000');
 assert.equal(card.priceWindowFill('price-mid', 'muted'), '#dfb358');
-assert.doesNotMatch(new Card().renderChart(priceBars,[],[],[],{attributes:{}},horizonStart,horizonEnd,new Date(+horizonStart-1),430), /price-window-muted/);
+assert.doesNotMatch(new Card().renderChart(priceBars,[],[],[],{attributes:{}},horizonStart,horizonEnd,new Date(+horizonStart-1),430), /price-marker/);
 const repeatedHour = new Date('2026-10-25T02:00:00+02:00');
 const winterQuarters = Array.from({length:8}, (_, i) => ({
   start:new Date(+repeatedHour+i*900000),end:new Date(+repeatedHour+(i+1)*900000),price:i < 4 ? .1 : .2,
@@ -332,7 +333,7 @@ assert.deepEqual(miniBarStyles(), expectedMiniStyles(['#00a84f','#db7481']));
 const expensiveStates = {'binary_sensor.high': {state:'off',attributes:{planner_kind:'price_window',price_window_type:'most_expensive',planned_price_peak_windows:[{start:iso(hourBoundary),end:iso(horizonEnd)}]}}};
 card._hass = {states:expensiveStates};
 const expensiveChart = card.renderChart(priceBars,[],[],[],{attributes:{}},horizonStart,horizonEnd,new Date(+horizonStart-1),430);
-assert.deepEqual([...expensiveChart.matchAll(/class="price-bar [^"]*"\s+style="fill:(#[0-9a-f]+)"/g)].map(m => m[1]), ['#55b385','#e93648']);
+assert.match(expensiveChart, /price-marker-high[\s\S]*?▲ Piek €/);
 miniPriceCard._hass.states = {...expensiveStates,'sensor.planner':miniPlannerState};
 miniPriceCard.render();
 assert.deepEqual(miniBarStyles(), expectedMiniStyles(['#55b385','#e93648']));

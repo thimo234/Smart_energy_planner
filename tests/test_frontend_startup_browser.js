@@ -48,8 +48,7 @@ async function main() {
       send(planner,windows);
       const ready = {...layout(), notice:large.querySelector('.dispatch-notice')?.textContent, miniNotice:!!mini.querySelector('.dispatch-notice'), chartScroll:large.querySelector('.chart-scroll')?.scrollWidth,
         historyPending:Boolean(finishHistory),
-        selected:[...large.querySelectorAll('.price-window-emphasized')].map(el=>getComputedStyle(el).fill),
-        regular:[...large.querySelectorAll('.price-window-muted')].map(el=>getComputedStyle(el).fill),
+        markers:[...large.querySelectorAll('.price-marker text')].map(el=>el.textContent),
         preview:large.querySelector('.mode-box.mode-preview')?.dataset.selectedMode,
         previewWidth:mini.querySelector('[data-mode-band][data-preview]')?.getBoundingClientRect().width,
         futureFilter:getComputedStyle(mini.querySelector('[data-price-bar="future"]') || mini).filter};
@@ -82,8 +81,7 @@ async function main() {
     assert.ok(ready.previewWidth > 0);
     assert.ok(ready.historyPending, 'the chart does not wait on the Recorder response');
     assert.ok(ready.chartScroll > 320, 'only the main chart scrolls, not the dashboard');
-    assert.deepEqual(ready.selected,['rgb(0, 168, 79)','rgb(233, 54, 72)']);
-    assert.deepEqual(ready.regular,['rgb(219, 116, 129)']);
+    assert.deepEqual(ready.markers.map(m => m.replace(',','.')),['▼ Dal €0.20','▲ Piek €0.50']);
     assert.equal(ready.futureFilter,'brightness(0.86)');
     console.log('Chromium startup and recovery: both cards and their sibling stay 320px wide; mini stays 105px and recovers before history resolves.');
 
@@ -189,10 +187,18 @@ async function main() {
       const shadow = off[0] && getComputedStyle(off[0]).boxShadow;
       const label = large.querySelector('[data-selected-mode-pill]').textContent;
       const grey = off.map(solid);
+      const chart = large.querySelector('.chart');
+      const range = [chart.classList.contains('range-selected'),
+        large.querySelectorAll('.price-bar.in-range').length > 0, large.querySelectorAll('.price-bar.selected').length];
+      large.querySelector('.price-bar[data-selection-time]').dispatchEvent(new MouseEvent('click',{bubbles:true}));
+      const single = [chart.classList.contains('range-selected'),
+        large.querySelectorAll('.price-bar.in-range').length, large.querySelectorAll('.price-bar.selected').length];
       large.remove(); mini.remove();
-      return {current,past,tooltip,span,discharge,grey,label,narrow,shadow,visible:x >= bounds.left && x < bounds.right};
+      return {range,single,current,past,tooltip,span,discharge,grey,label,narrow,shadow,visible:x >= bounds.left && x < bounds.right};
     });
     assert.ok(energy.visible);
+    assert.deepEqual(energy.range,[true,true,0]);
+    assert.deepEqual(energy.single,[false,0,1]);
     assert.deepEqual(energy.span,[32,35]);
     assert.deepEqual(energy.discharge,['rgb(251, 188, 4)','none','1','none',false]);
     const grey = ['rgb(154, 160, 166)','none','1','none',false];
@@ -340,6 +346,7 @@ async function main() {
         const result = {continuous:path.split('M').length===2 && !/[HV]/.test(path),
           measured:yAt(30)>yAt(60) && yAt(60)>yAt(90) && yAt(90)<yAt(150),
           join:Math.abs(yAt(180)-yAt(150))<.1 && yAt(187)<yAt(180),
+          eased:yAt(195)<yAt(180) && yAt(225)<yAt(195) && yAt(225)-yAt(195)<-1,
           zero:night.width>0 && night.height===0 && night.y===202};
         points[5].value = 99;
         result.pastForecastIgnored = draw() === path;
@@ -350,7 +357,7 @@ async function main() {
         box.remove();
         return result;
       });
-      assert.deepEqual(check,{continuous:true,measured:true,join:true,zero:true,pastForecastIgnored:true,meterChangesCurve:true,gap:true});
+      assert.deepEqual(check,{continuous:true,measured:true,join:true,eased:true,zero:true,pastForecastIgnored:true,meterChangesCurve:true,gap:true});
       console.log(`Chromium ${width}px: measured curve, Now join, gaps and zero solar passed`);
     }
     assert.deepEqual(errors, []);

@@ -589,16 +589,37 @@ class SmartEnergyPlannerCard extends HTMLElement {
         || !['on', 'off'].includes(entity.state)) continue;
       // Off means the window is not active now, not that it is absent.
       if (attrs.price_window_type === 'cheapest') {
-        windows.push(attrs, attrs.tomorrow_cheapest_price_window);
+        windows.push(...[attrs, attrs.tomorrow_cheapest_price_window].map(w => ({...w, kind:'low'})));
       } else if (attrs.price_window_type === 'most_expensive') {
-        windows.push(attrs, ...(Array.isArray(attrs.planned_price_peak_windows) ? attrs.planned_price_peak_windows : []));
+        const peaks = Array.isArray(attrs.planned_price_peak_windows) ? attrs.planned_price_peak_windows : [];
+        windows.push(...[attrs, ...peaks].map(w => ({...w, kind:'high'})));
       }
     }
     return windows.flatMap(window => {
       if (typeof window?.start !== 'string' || typeof window.end !== 'string') return [];
       const start = new Date(window.start), end = new Date(window.end);
-      return start < end ? [{start, end}] : [];
+      return start < end ? [{start, end, kind:window.kind}] : [];
     });
+  }
+
+  renderPriceMarkers(windows, priceWindows, x, horizonStart, horizonEnd) {
+    // One bracket per dip or peak, above the bars. Colours keep their price meaning.
+    const seen = new Set();
+    return windows.map(window => {
+      const start = new Date(Math.max(+window.start, +horizonStart)), end = new Date(Math.min(+window.end, +horizonEnd));
+      const key = `${window.kind}:${+start}:${+end}`;
+      if (start >= end || seen.has(key)) return '';
+      seen.add(key);
+      const prices = priceWindows.filter(p => p.priceKnown !== false && p.start < end && start < p.end).map(p => p.price);
+      if (!prices.length) return '';
+      const low = window.kind === 'low';
+      const left = x(start) + 3, right = Math.max(left + 4, x(end) - 3);
+      const price = this.formatSelectedValue(low ? Math.min(...prices) : Math.max(...prices));
+      return `<g class="price-marker price-marker-${low ? 'low' : 'high'}">
+        <path d="M ${left.toFixed(2)} 23 V 18 H ${right.toFixed(2)} V 23"></path>
+        <text x="${((left + right) / 2).toFixed(2)}" y="12">${low ? '▼ Dal' : '▲ Piek'} €${price}</text>
+        <title>${low ? 'Goedkope' : 'Dure'} periode ${this.formatTime(start)} - ${this.formatTime(end)}</title></g>`;
+    }).join('');
   }
 
   priceWindowTone(bar, windows) {
@@ -651,12 +672,19 @@ class SmartEnergyPlannerCard extends HTMLElement {
       last.time = last.end = now;
     }
     if (+last?.end === +forecast[0]?.start) {
-      // The measurement owns the join at Now. Place the next value inside
-      // the remaining forecast interval instead of drawing a vertical jump.
+      // The measurement owns the join at Now. Ease towards the forecast over
+      // JOIN_EASE instead of drawing a jump; the selected values stay exact.
       const [first, ...rest] = forecast;
-      knots.push(midpoint(first));
-      if (!rest.length || rest[0].start > first.end) knots.push({...first, time:first.end});
-      knots.push(...rest);
+      const later = rest.findIndex(p => +p.time >= +now + JOIN_EASE);
+      const next = later < 0 ? rest.length - 1 : later;
+      const joined = next > 0 && rest.slice(0, next + 1).every((p, i) => +p.start === +(i ? rest[i-1] : first).end);
+      if (joined) {
+        knots.push(...rest.slice(next).map((p, i) => i ? p : {...p, start:now}));
+      } else {
+        knots.push(midpoint(first));
+        if (!rest.length || rest[0].start > first.end) knots.push({...first, time:first.end});
+        knots.push(...rest);
+      }
     } else {
       knots.push(...forecast);
     }
@@ -757,8 +785,6 @@ class SmartEnergyPlannerCard extends HTMLElement {
               const values = this.hourEnergy(plannerState, selectTime, now);
               const selectedMode = this.modeAtTime(modeBands, selectTime);
               const priceCategory = this.priceClass(window.price, lowThreshold, highThreshold, window.priceKnown);
-              const tone = selectedWindows.length && window.priceKnown !== false ? this.priceWindowTone(window, selectedWindows) : undefined;
-              const fill = tone && this.priceWindowFill(priceCategory, tone);
               return `
                 <rect
                   x="${(xStart + 2).toFixed(2)}"
@@ -766,8 +792,7 @@ class SmartEnergyPlannerCard extends HTMLElement {
                   width="${barWidth.toFixed(2)}"
                   height="${barHeight.toFixed(2)}"
                   rx="7"
-                  class="price-bar ${priceCategory}${isCurrentWindow ? " selected" : ""}${tone ? ` price-window-${tone}` : ''}"
-                  ${fill ? `style="fill:${fill}"` : ''}
+                  class="price-bar ${priceCategory}${isCurrentWindow ? " selected" : ""}"
                   data-selection-time="${this.escape(this.hourLabel(values))}"
                   data-selection-ms="${window.start.getTime()}"
                   data-mode-time="${selectTime.getTime()}"
@@ -785,6 +810,7 @@ class SmartEnergyPlannerCard extends HTMLElement {
                 ></rect>
               `;
             }).join("")}
+            ${this.renderPriceMarkers(selectedWindows, priceWindows, x, horizonStart, horizonEnd)}
             ${demandPath ? `<path d="${demandPath}" class="demand-line"></path>` : ""}
             ${solarPath ? `<path d="${solarPath}" class="solar-line"></path>` : ""}
             ${nowInRange ? `
@@ -1254,6 +1280,28 @@ class SmartEnergyPlannerCard extends HTMLElement {
     return parts.join(" ");
   }
 
+  smoothPath(points, x, y) {
+    // Monotone cubic: no overshoot and no corner at a knot.
+    const coords = points.map(p => ({x:x(p.time),y:y(p.value)})).filter((p,i,all) => !i || p.x > all[i-1].x);
+    if (!coords.length) return '';
+    const slopes = coords.slice(1).map((p,i) => (p.y-coords[i].y)/(p.x-coords[i].x));
+    const tangents = coords.map((_p,i) => {
+      if (!i) return slopes[0] || 0;
+      if (i === coords.length-1) return slopes.at(-1) || 0;
+      const a = slopes[i-1], b = slopes[i];
+      if (a*b <= 0) return 0;
+      const before = coords[i].x-coords[i-1].x, after = coords[i+1].x-coords[i].x;
+      const w1 = 2*after+before, w2 = after+2*before;
+      return (w1+w2)/(w1/a+w2/b);
+    });
+    let d = `M ${coords[0].x.toFixed(2)} ${coords[0].y.toFixed(2)}`;
+    for (let i=1;i<coords.length;i++) {
+      const a = coords[i-1], b = coords[i], dx = (b.x-a.x)/3;
+      d += ` C ${(a.x+dx).toFixed(2)} ${(a.y+tangents[i-1]*dx).toFixed(2)}, ${(b.x-dx).toFixed(2)} ${(b.y-tangents[i]*dx).toFixed(2)}, ${b.x.toFixed(2)} ${b.y.toFixed(2)}`;
+    }
+    return d;
+  }
+
   linePath(points, x, y) {
     if (!points.length) {
       return "";
@@ -1262,32 +1310,7 @@ class SmartEnergyPlannerCard extends HTMLElement {
       return `M ${x(points[0].time).toFixed(2)} ${y(points[0].value).toFixed(2)}`;
     }
 
-    const coords = points.map((point) => ({
-      x: x(point.time),
-      y: y(point.value),
-    }));
-    const parts = [`M ${coords[0].x.toFixed(2)} ${coords[0].y.toFixed(2)}`];
-
-    for (let index = 0; index < coords.length - 1; index += 1) {
-      const p1 = coords[index];
-      const p2 = coords[index + 1];
-      const p0 = coords[Math.max(0, index - 1)];
-      const p3 = coords[Math.min(coords.length - 1, index + 2)];
-      const dx = p2.x - p1.x;
-      const cp1x = p1.x + (dx * 0.18);
-      const cp2x = p2.x - (dx * 0.18);
-      const slope1 = (p2.y - p0.y) / Math.max(1, p2.x - p0.x);
-      const slope2 = (p3.y - p1.y) / Math.max(1, p3.x - p1.x);
-      const minY = Math.min(p1.y, p2.y);
-      const maxY = Math.max(p1.y, p2.y);
-      const cp1y = Math.max(minY, Math.min(maxY, p1.y + (slope1 * (cp1x - p1.x))));
-      const cp2y = Math.max(minY, Math.min(maxY, p2.y - (slope2 * (p2.x - cp2x))));
-      parts.push(
-        `C ${cp1x.toFixed(2)} ${cp1y.toFixed(2)}, ${cp2x.toFixed(2)} ${cp2y.toFixed(2)}, ${p2.x.toFixed(2)} ${p2.y.toFixed(2)}`,
-      );
-    }
-
-    return parts.join(" ");
+    return this.smoothPath(points, x, y);
   }
 
   timeTicks(start, end, hoursToShow) {
@@ -1608,6 +1631,11 @@ class SmartEnergyPlannerCard extends HTMLElement {
       selectedModePill.className = `mode-pill mode-${this.modeClass(mode)}`;
     };
 
+    const clearBars = () => {
+      this.querySelector(".chart")?.classList.remove("range-selected");
+      this.querySelectorAll(".selected, .in-range").forEach((bar) => bar.classList.remove("selected", "in-range"));
+    };
+
     const applySelection = (dataset, element, options = {}) => {
       const selectedTimestamp = Number(dataset.selectionMs);
       if (Number.isFinite(selectedTimestamp)) {
@@ -1633,7 +1661,7 @@ class SmartEnergyPlannerCard extends HTMLElement {
       updateModePill(dataset.selectedMode || dataset.nowMode || modeBand?.title || "-", modeBand);
 
       if (element) {
-        this.querySelectorAll(".selected").forEach((selected) => selected.classList.remove("selected"));
+        clearBars();
         element.classList.add("selected");
       }
     };
@@ -1657,8 +1685,9 @@ class SmartEnergyPlannerCard extends HTMLElement {
     });
     const selectPriceBarsForRange = (start, end) => {
       const selectedBars = priceBars().filter((element) => priceBarOverlaps(element, start, end));
-      this.querySelectorAll(".selected").forEach((selected) => selected.classList.remove("selected"));
-      selectedBars.forEach((element) => element.classList.add("selected"));
+      clearBars();
+      this.querySelector(".chart")?.classList.add("range-selected");
+      selectedBars.forEach((element) => element.classList.add("in-range"));
       return selectedBars;
     };
 
@@ -1830,7 +1859,7 @@ class SmartEnergyPlannerCard extends HTMLElement {
         }
         .price-bar {
           cursor: pointer;
-          opacity: 0.58;
+          opacity: 0.72;
         }
         .demand-line {
           fill: none;
@@ -1853,10 +1882,31 @@ class SmartEnergyPlannerCard extends HTMLElement {
           stroke: var(--primary-text-color);
           stroke-width: 3;
         }
-        .price-bar.price-window-emphasized,
-        .price-bar.price-window-muted {
-          opacity: 1;
-          filter: none;
+        .price-marker path {
+          fill: none;
+          stroke: currentColor;
+          stroke-linecap: round;
+          stroke-linejoin: round;
+          stroke-width: 2.5;
+        }
+        .price-marker text {
+          fill: currentColor;
+          font-size: 12px;
+          font-weight: 700;
+          text-anchor: middle;
+        }
+        .price-marker-low {
+          color: #2e9e4f;
+        }
+        .price-marker-high {
+          color: #e5483b;
+        }
+        /* A period is one calm highlight: dim the rest, no outline per bar. */
+        .chart.range-selected .price-bar {
+          opacity: 0.22;
+        }
+        .chart.range-selected .price-bar.in-range {
+          opacity: 0.95;
         }
         .now-line {
           stroke: var(--primary-text-color);
@@ -1956,7 +2006,8 @@ class SmartEnergyPlannerCard extends HTMLElement {
           bottom: 0;
           cursor: pointer;
           left: 0;
-          min-width: 18px;
+          box-sizing: border-box;
+          min-width: 6px;
           overflow: hidden;
           position: absolute;
           top: 0;
@@ -1973,14 +2024,16 @@ class SmartEnergyPlannerCard extends HTMLElement {
           opacity: .75;
         }
         .mode-box.selected-mode {
-          box-shadow: inset 0 0 0 3px var(--primary-text-color);
+          border-radius: 4px;
+          box-shadow: inset 0 0 0 2px var(--primary-text-color);
+          opacity: 1;
+          outline: none;
           z-index: 1;
         }
         .mode-box.mode-history.selected-mode {
+          /* Side borders would cover a short recorded state entirely. */
+          border-radius: 0;
           box-shadow: inset 0 3px var(--primary-text-color), inset 0 -3px var(--primary-text-color);
-        }
-        .mode-box.selected-mode:not(.mode-history):not(.mode-accu-uit) {
-          filter: brightness(1.2);
         }
         .legend {
           align-items: center;
@@ -2113,6 +2166,8 @@ class SmartEnergyPlannerCardEditor extends HTMLElement {
 
 const MINI_HOUR = 3600000;
 const MINI_REFRESH = 300000;
+// Visual transition from the last measurement to the forecast.
+const JOIN_EASE = 90 * 60000;
 
 function miniHistoryHours(value) {
   if (typeof value !== 'number' && (typeof value !== 'string' || !value.trim())) return 6;
@@ -2168,27 +2223,6 @@ class SmartEnergyPlannerMiniCard extends SmartEnergyPlannerCard {
       cursor = Math.max(cursor, b);
     }
     return cursor >= +end ? 0 : undefined;
-  }
-
-  smoothMiniPath(points, x, y) {
-    const coords = points.map(p => ({x:x(p.time),y:y(p.value)})).filter((p,i,all) => !i || p.x > all[i-1].x);
-    if (!coords.length) return '';
-    const slopes = coords.slice(1).map((p,i) => (p.y-coords[i].y)/(p.x-coords[i].x));
-    const tangents = coords.map((_p,i) => {
-      if (!i) return slopes[0] || 0;
-      if (i === coords.length-1) return slopes.at(-1) || 0;
-      const a = slopes[i-1], b = slopes[i];
-      if (a*b <= 0) return 0;
-      const before = coords[i].x-coords[i-1].x, after = coords[i+1].x-coords[i].x;
-      const w1 = 2*after+before, w2 = after+2*before;
-      return (w1+w2)/(w1/a+w2/b);
-    });
-    let d = `M ${coords[0].x.toFixed(2)} ${coords[0].y.toFixed(2)}`;
-    for (let i=1;i<coords.length;i++) {
-      const a = coords[i-1], b = coords[i], dx = (b.x-a.x)/3;
-      d += ` C ${(a.x+dx).toFixed(2)} ${(a.y+tangents[i-1]*dx).toFixed(2)}, ${(b.x-dx).toFixed(2)} ${(b.y-tangents[i]*dx).toFixed(2)}, ${b.x.toFixed(2)} ${b.y.toFixed(2)}`;
-    }
-    return d;
   }
 
   miniSlots(state, now) {
@@ -2293,7 +2327,7 @@ class SmartEnergyPlannerMiniCard extends SmartEnergyPlannerCard {
         previous = s;
       });
       finish();
-      return runs.map(points => this.smoothMiniPath(points,x,ye)).join(' ');
+      return runs.map(points => this.smoothPath(points,x,ye)).join(' ');
     };
     const splitX = Math.max(left,Math.min(right,x(now)));
     const clipId = this._miniClipId || (this._miniClipId = `mini-${Math.random().toString(36).slice(2)}`);
