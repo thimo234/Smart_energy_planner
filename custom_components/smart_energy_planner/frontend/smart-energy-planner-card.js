@@ -85,13 +85,22 @@ class SmartEnergyPlannerCard extends HTMLElement {
         // A hidden chart has no width and no scroll offset: place it again
         // once it is laid out, but leave a chart alone that only grew taller.
         const width = this.querySelector(".chart-scroll")?.clientWidth;
-        if (width && width !== this._placedWidth) this.restoreScrollPosition();
+        if (!width) this._placedWidth = 0;
+        else if (width !== this._placedWidth) this.restoreScrollPosition();
       });
       this._resizeObserver.observe(this);
     }
     clearInterval(this._timer);
     this._timer = setInterval(() => this.refreshHistory(), MINI_REFRESH);
-    this._visibilityHandler = () => { if (!document.hidden) this.refreshHistory(); };
+    this._visibilityHandler = () => {
+      if (document.hidden) return;
+      // An app kept in the background reopens the same page: start at now too.
+      this._scrollAnchor = undefined;
+      this._gestureUntil = 0;
+      this._lastHtml = "";
+      this.render();
+      this.refreshHistory();
+    };
     document.addEventListener('visibilitychange', this._visibilityHandler);
     this.render();
     this.refreshHistory();
@@ -1553,7 +1562,7 @@ class SmartEnergyPlannerCard extends HTMLElement {
     this.innerHTML = html;
     this.attachSelectionHandlers();
     this.attachScrollSync();
-    this._userScrolling = false;
+    this._gestureUntil = 0;
     this.restoreScrollPosition();
     this.restoreSelection();
   }
@@ -1569,12 +1578,16 @@ class SmartEnergyPlannerCard extends HTMLElement {
     return (this._scrollDefault - scale.start) * scale.pxPerMs;
   }
 
+  gestureActive() {
+    return Date.now() < (this._gestureUntil || 0);
+  }
+
   // Only a gesture of the user leaves "now". The offset alone cannot tell:
   // it also reads 0 while the page is hidden or before the chart has a width.
   rememberScroll() {
     const chart = this.querySelector(".chart-scroll");
     const scale = this.chartScrollScale(chart);
-    if (!this._userScrolling || !scale || !chart.clientWidth) return;
+    if (!this.gestureActive() || !scale || !chart.clientWidth) return;
     if (Math.abs(chart.scrollLeft - this._placedScroll) <= 1) return;
     this._placedScroll = chart.scrollLeft;
     this._scrollAnchor = Math.abs(chart.scrollLeft - this.defaultScroll(scale)) <= 8
@@ -1586,6 +1599,8 @@ class SmartEnergyPlannerCard extends HTMLElement {
     const chart = this.querySelector(".chart-scroll");
     const scale = this.chartScrollScale(chart);
     if (!scale) return;
+    // A time chosen yesterday is no longer on the chart.
+    if (this._scrollAnchor < scale.start - this.chartPadding().left / scale.pxPerMs - 1) this._scrollAnchor = undefined;
     const wanted = Number.isFinite(this._scrollAnchor)
       ? this.chartPadding().left + (this._scrollAnchor - scale.start) * scale.pxPerMs
       : this.defaultScroll(scale);
@@ -1641,10 +1656,23 @@ class SmartEnergyPlannerCard extends HTMLElement {
     };
 
     for (const [source, target] of [[chartScroll, modeScroll], [modeScroll, chartScroll]]) {
-      for (const gesture of ["pointerdown", "touchstart", "wheel", "keydown"]) {
-        source.addEventListener(gesture, () => { this._userScrolling = true; }, { passive: true, capture: true });
+      for (const gesture of ["pointerdown", "pointermove", "touchstart", "touchmove", "wheel", "keydown"]) {
+        source.addEventListener(gesture, (event) => {
+          // A mouse that only passes over the chart does not scroll it.
+          if (event?.type === "pointermove" && !event.buttons) return;
+          this._gestureUntil = Date.now() + 3000;
+        }, { passive: true, capture: true });
       }
       source.addEventListener("scroll", () => {
+        if (!this.gestureActive()) {
+          // The browser moved the chart, not the user: put it back at once.
+          if (chartScroll.clientWidth && Math.abs(chartScroll.scrollLeft - this._placedScroll) > 1) {
+            this.restoreScrollPosition();
+          }
+          return;
+        }
+        // Scrolling continues on its own after a swipe.
+        this._gestureUntil = Math.max(this._gestureUntil, Date.now() + 1000);
         sync(source, target);
         this.rememberScroll();
       }, { passive: true });

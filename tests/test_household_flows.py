@@ -484,7 +484,8 @@ class FlowContractTest(unittest.IsolatedAsyncioTestCase):
             fields = {m.schema for m in form['data_schema'].schema}
             self.assertFalse(fields & retired, fields & retired)
             self.assertIn('battery_soc_sensor', fields)
-            self.assertFalse(fields & {'battery_apx_control', 'battery_solar_export'})
+            self.assertFalse(fields & {'battery_apx_control', 'battery_solar_export',
+                                       'battery_reserve_day_premium_percent'})
 
     async def test_saving_the_battery_form_keeps_publishing_an_executable_strategy(self):
         from custom_components.smart_energy_planner.const import battery_control_limits

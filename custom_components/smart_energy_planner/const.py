@@ -33,7 +33,7 @@ RETIRED_CONFIG_KEYS = frozenset({
     CONF_TEMPERATURE_HISTORY_SENSOR, "outdoor_temperature_sensor", "battery_enabled", "battery_charge_safety_margin",
     "battery_demand_safety_margin", "battery_solar_transition_buffer_minutes",
     'battery_running_status_sensor', 'battery_home_cutoff_mode', 'battery_grid_cutoff_mode',
-    'battery_fault_sensor', 'battery_solar_export',
+    'battery_fault_sensor', 'battery_solar_export', 'battery_reserve_day_premium_percent',
 })
 CONF_PRICE_RESOLUTION = "price_resolution"
 CONF_PRICE_WINDOW_TYPE = "price_window_type"
@@ -53,8 +53,6 @@ CONF_BATTERY_DISCHARGED_ENERGY_SENSOR = "battery_discharged_energy_sensor"
 CONF_BATTERY_CAPACITY_KWH = "battery_capacity_kwh"
 CONF_BATTERY_MIN_SOC_PERCENT = "battery_min_soc_percent"
 CONF_BATTERY_NO_CHARGE_MIN_SOC_PERCENT = "battery_no_charge_min_soc_percent"
-CONF_BATTERY_RESERVE_DAY_PREMIUM_PERCENT = "battery_reserve_day_premium_percent"
-DEFAULT_BATTERY_RESERVE_DAY_PREMIUM_PERCENT = 50
 CONF_BATTERY_MIN_PROFIT_PER_KWH = "battery_min_profit_per_kwh"
 CONF_BATTERY_MAX_CHARGE_KW = "battery_max_charge_kw"
 CONF_BATTERY_MAX_DISCHARGE_KW = "battery_max_discharge_kw"

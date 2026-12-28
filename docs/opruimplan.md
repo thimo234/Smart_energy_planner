@@ -7,7 +7,7 @@ Verwijderd: 108 onbereikbare functies, twee lege modules, losse imports en const
 
 ## Volgorde, elke stap apart
 1. Dode functies weg: klaar.
-2. **Instelling zonder werking weg**: `battery_reserve_day_premium_percent` staat in het scherm, maar geen enkele berekening gebruikt hem.
+2. **Instelling zonder werking weg**: gedaan in 0.2.68 (`battery_reserve_day_premium_percent`).
 3. **Losse resten weg**: ongebruikte parameters van `_build_plan_for_horizon` (`cycle_from`, `incumbent_recipe`, `published_plan`, `background_proposal`, `start_background_search`, `retained_replay`).
 4. **Vastloper en zonnecheck herstellen**: zie `accu-blokkades.md`. Dit verandert gedrag en vraagt akkoord en nieuwe tests.
 5. **Bewaking vereenvoudigen**: bij APX-aansturing kan `_extend_discharge` worden overgeslagen; met die wijziging bleven alle 563 tests van 0.2.51 groen. Beslis eerst of installaties zonder APX ondersteund blijven.

@@ -71,8 +71,6 @@ from .const import (
     CONF_BATTERY_MIN_SOC_PERCENT,
     CONF_BATTERY_NO_CHARGE_MIN_SOC_PERCENT,
     CONF_BATTERY_MIN_PROFIT_PER_KWH,
-    CONF_BATTERY_RESERVE_DAY_PREMIUM_PERCENT,
-    DEFAULT_BATTERY_RESERVE_DAY_PREMIUM_PERCENT,
     CONF_BATTERY_SOC_SENSOR,
     CONF_BATTERY_APX_CONTROL,
     CONF_BATTERY_DISCHARGE_POWER_SENSOR,
@@ -321,13 +319,6 @@ def _build_battery_schema(hass: HomeAssistant, user_input: dict[str, Any] | None
                 ),
             ): selector.NumberSelector(
                 selector.NumberSelectorConfig(min=0, max=100, step=1, mode=selector.NumberSelectorMode.BOX)
-            ),
-            vol.Required(
-                CONF_BATTERY_RESERVE_DAY_PREMIUM_PERCENT,
-                default=user_input.get(CONF_BATTERY_RESERVE_DAY_PREMIUM_PERCENT,
-                                       DEFAULT_BATTERY_RESERVE_DAY_PREMIUM_PERCENT),
-            ): selector.NumberSelector(
-                selector.NumberSelectorConfig(min=0, max=1000, step=1, mode=selector.NumberSelectorMode.BOX)
             ),
             vol.Required(
                 CONF_BATTERY_MIN_PROFIT_PER_KWH,

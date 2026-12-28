@@ -1,5 +1,13 @@
 # Eisen aan de accuplanner
 
+## Grote kaart opent altijd bij 'Nu' (28 december 2026, 0.2.68)
+
+Melding van de gebruiker: de grote kaart begon nog vaak bij 0 uur. Oorzaken: een app op de achtergrond opent dezelfde pagina zonder de kaart opnieuw te maken, waardoor een tijdstip van gisteren bleef hangen; een tik maakte elke latere sprong tot een keuze; en een kaart die even breed terugkwam werd niet opnieuw geplaatst. Nu begint de kaart bij elk openen of terugkeren bij 'Nu'. Alleen scrollen dat direct op een gebaar volgt telt als keuze; elke andere verplaatsing wordt meteen hersteld. Dit scherpt 0.2.62 aan.
+
+## Instelling zonder werking weg (28 december 2026, 0.2.68)
+
+De gebruiker laat "Minimale stijging dagprijs boven vorige week voor reservevrijgave" vervallen: geen enkele berekening gebruikte de waarde. De planning verandert niet.
+
 ## APX-instellingen weg en altijd eigen prijzen (28 december 2026, 0.2.67)
 
 Eisen van de gebruiker: haal de APX-instellingen bij de accu weg, gebruik altijd de eigen inkoop- en terugleverprijs, en laat de aansturing van de accu altijd buiten de planner, in een automatisering.

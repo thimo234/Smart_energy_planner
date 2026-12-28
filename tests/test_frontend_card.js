@@ -346,7 +346,7 @@ const track = (visible, start = 0) => {
     get scrollLeft() { return this.visible ? offset : 0; },
     set scrollLeft(value) { if (this.visible) offset = Math.max(0,Math.min(value,358)); },
     addEventListener(type,listener) { (listeners[type] ||= []).push(listener); },
-    fire(type) { (listeners[type] || []).forEach(listener => listener()); }};
+    fire(type, event = {}) { (listeners[type] || []).forEach(listener => listener({type,...event})); }};
 };
 globalThis.requestAnimationFrame = callback => callback();
 const near = (actual, expected, message) => assert.ok(Math.abs(actual-expected) < .01, `${message}: ${actual} != ${expected}`);
@@ -359,7 +359,7 @@ const scrollSetup = () => {
   const show = visible => { dom.visible = dom.chart.visible = dom.mode.visible = visible;
     if (visible && dom.chart.clientWidth !== view._placedWidth) view.restoreScrollPosition(); };
   const user = (offset, name = 'chart') => { dom[name].fire('pointerdown'); dom[name].scrollLeft = offset; dom[name].fire('scroll'); };
-  return {dom,show,user,refresh:now => view.updateHtml(`<chart ${++version}>`,now)};
+  return {view,dom,show,user,refresh:now => view.updateHtml(`<chart ${++version}>`,now)};
 };
 {
   const {dom,show,refresh} = scrollSetup();
@@ -387,6 +387,42 @@ const scrollSetup = () => {
   near(dom.chart.scrollLeft,0,'the start of the day can be chosen, also on the mode track');
   user(480*.56); refresh(500);
   near(dom.chart.scrollLeft,500*.56,'scrolling back to now follows now again');
+}
+{
+  const {dom,show,user,refresh} = scrollSetup(), realNow = Date.now;
+  let clock = 1e6; Date.now = () => clock;
+  refresh(400);
+  dom.chart.scrollLeft = 0; dom.chart.fire('scroll');
+  near(dom.chart.scrollLeft,224,'a jump by the browser is undone at once');
+  dom.mode.scrollLeft = 0; dom.mode.fire('scroll');
+  near(dom.chart.scrollLeft,224,'the mode track cannot drag the chart along');
+  dom.chart.fire('pointermove',{buttons:0}); dom.chart.scrollLeft = 0; dom.chart.fire('scroll');
+  near(dom.chart.scrollLeft,224,'hovering is not scrolling');
+  dom.chart.fire('pointerdown'); clock += 5000;
+  dom.chart.scrollLeft = 0; dom.chart.fire('scroll'); refresh(410);
+  near(dom.chart.scrollLeft,410*.56,'an earlier tap does not turn a later jump into a choice');
+  user(100); clock += 900; dom.chart.scrollLeft = 80; dom.chart.fire('scroll'); clock += 2900;
+  dom.chart.scrollLeft = 60; dom.chart.fire('scroll');
+  near(dom.chart.scrollLeft,80,'only a scroll that follows a gesture counts');
+  user(60); clock += 5000; refresh(420);
+  near(dom.chart.scrollLeft,60,'the choice stays while the card is open');
+  dom.start = 1000; refresh(1400);
+  near(dom.chart.scrollLeft,224,'a time chosen yesterday returns to now');
+  Date.now = realNow;
+}
+{
+  // Reopening an app that stayed in the background starts at now.
+  const {view,dom,user} = scrollSetup(), realDocument = globalThis.document;
+  const handlers = {}; let time = 400, version = 0;
+  globalThis.document = {...realDocument, hidden:false, addEventListener:(type,handler) => { handlers[type] = handler; }, removeEventListener() {}};
+  view.refreshHistory = () => {};
+  view.render = () => view.updateHtml(`<open ${++version}>`,time);
+  view.connectedCallback();
+  user(0); near(dom.chart.scrollLeft,0,'moved to midnight');
+  document.hidden = true; handlers.visibilitychange(); near(dom.chart.scrollLeft,0,'nothing changes while hidden');
+  time = 500; document.hidden = false; handlers.visibilitychange();
+  near(dom.chart.scrollLeft,280,'reopening starts at now');
+  view.disconnectedCallback(); globalThis.document = realDocument;
 }
 
 // Prices come from the price sensor; the planner only fills what it lacks.
