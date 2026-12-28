@@ -10,7 +10,7 @@
   },
   "config": {
     "initiate_flow": {
-      "user": "Huishouden toevoegen"
+      "user": "Huishouden"
     },
     "step": {
       "user": {
@@ -135,6 +135,7 @@
         },
         "menu_options": {
           "household": "Huis en bronnen",
+          "battery": "Accu",
           "solar": "Zonneprognose",
           "prices": "Stroomprijzen"
         }
@@ -226,6 +227,45 @@
           "price_feed_in": "Wat de leverancier per teruggeleverde kWh bovenop de marktprijs betaalt. Vul een negatief bedrag in als dit kosten zijn.",
           "price_energy_tax": "Laat leeg voor het wettelijke tarief: € 0,1108 in 2026 en € 0,1065 in 2027."
         }
+      },
+      "battery": {
+        "title": "Accuplanner",
+        "description": "Prijzen en hoofdverbruik komen uit het huishouden.",
+        "data": {
+          "battery_soc_sensor": "Accu laadstatus sensor",
+          "battery_solar_export": "APX: boven de reserve terugleveren om ruimte te maken voor zon (vereist netontlading)",
+          "battery_apx_control": "APX 10 kWh aansturen (zelfstandige stop op 20% en 100%; uit = alleen plannen)",
+          "battery_discharge_power_sensor": "Actueel ontlaadvermogen (optioneel, W)",
+          "battery_discharged_energy_sensor": "Totale ontlading accu (optioneel, kWh; stap ≤ 0,1, vertraging ≤ 60 s)",
+          "price_resolution": "Prijsinterval energiecontract",
+          "price_window_type": "Type prijsvenster",
+          "price_window_duration_hours": "Duur aaneengesloten prijsvenster (uren)",
+          "price_window_whole_hour_start": "Alleen tijdvakken toestaan die op het hele uur beginnen",
+          "battery_capacity_kwh": "Accucapaciteit (kWh)",
+          "battery_min_soc_percent": "Minimale accu-laadstatus (%)",
+          "battery_no_charge_min_soc_percent": "Extra ontlaadgrens (%; gelijk aan minimum = geen extra reserve)",
+          "battery_min_profit_per_kwh": "Minimale accuwinst per kWh",
+          "battery_reserve_day_premium_percent": "Minimale stijging dagprijs boven vorige week voor reservevrijgave (%)",
+          "battery_max_charge_kw": "Verwacht maximaal laadvermogen (kW)",
+          "battery_max_discharge_kw": "Verwacht maximaal ontlaadvermogen (kW)",
+          "price_peak_min_gap_hours": "Minimale pauze tussen prijspiekblokken (uren)",
+          "price_peak_min_prominence_percent": "Minimale piekhoogte (% van prijsverschil)",
+          "demand_forecast_sensor": "Verbruiksvoorspelling (optioneel)",
+          "demand_energy_sensors": "Energiemeters per apparaat",
+          "price_peak_min_duration_minutes": "Minimale piekduur (minuten)",
+          "planner_name": "Naam",
+          "solar_forecast": "Verwachte zonneopbrengst",
+          "solcast_tomorrow_sensor": "Alleen bij Solcast: morgen (optioneel)"
+        },
+        "data_description": {
+          "price_peak_min_gap_hours": "Alleen voor dure prijspieken. Minimaal 0,25 uur laag tussen blokken. Bestaande blokken blijven vaststaan.",
+          "price_peak_min_prominence_percent": "Filter kleine pieken op hoogte boven omliggende dalen als percentage van het dagverschil. Voor de venstergrens: dit percentage tussen het volgende dal en de top (50% is halverwege). 0 schakelt het hoogtefilter uit. Alleen voor dure pieken.",
+          "price_window_duration_hours": "Maximale duur voor dure pieken. Kort beide flanken in op basis van de top en het volgende dal. Neem latere lagere toppen boven de grens mee in hetzelfde blok. Actieve starts blijven vast. Goedkope blokken behouden hun vaste duur.",
+          "demand_forecast_sensor": "Kies een zelfstandige verbruiksvoorspelling. Deze vervangt de interne verbruiksberekening; de veiligheidsmarge wordt daarna één keer toegepast.",
+          "demand_energy_sensors": "Kies Wh/kWh-tellers (total of total_increasing), geen vermogenssensoren. De planner leert per apparaat op welke tijden en weekdagen het stroom gebruikt en hoe het reageert op goedkope en dure prijsblokken. De optionele totaalmeter omvat deze apparaten; alleen het restverbruik wordt erbij geteld.",
+          "price_peak_min_duration_minutes": "Kortere toekomstige piekblokken worden overgeslagen, niet verlengd. Standaard 60 minuten; 0 schakelt dit filter uit. Een lopend blok blijft behouden. Alleen voor dure prijspieken.",
+          "solar_forecast": "Kies het apparaat Zonneprognose of de Solcast-sensor voor vandaag. Voeg de zonneprognose eerst als apart apparaat toe als deze ontbreekt."
+        }
       }
     },
     "abort": {
@@ -237,14 +277,16 @@
       "no_energy_sources": "Selecteer een totaalmeter of apparaatmeters.",
       "demand_source_required": "Selecteer een totaalmeter of verbruiksvoorspelling.",
       "unsupported_energy_meter": "Kies een beschikbare energieteller met eenheid Wh of kWh en state_class total of total_increasing.",
-      "pv_count_invalid": "Kies 1 tot 8 dakvlakken."
+      "pv_count_invalid": "Kies 1 tot 8 dakvlakken.",
+      "self_forecast": "Een planner kan niet zijn eigen verbruiksvoorspelling als bron gebruiken.",
+      "solar_source_required": "Kies een zonneprognose voor deze accu."
     }
   },
   "config_subentries": {
     "battery": {
       "entry_type": "Accuplanner",
       "initiate_flow": {
-        "user": "Accuplanner toevoegen"
+        "user": "Accuplanner"
       },
       "step": {
         "user": {
@@ -313,13 +355,14 @@
         "unsupported_planner_kind": "Dit plannertype wordt hier niet ondersteund.",
         "legacy_unavailable": "Deze bestaande planner is niet meer beschikbaar voor overname.",
         "shared_source_conflict": "Overname geblokkeerd: de gedeelde bronnen verschillen ({sources}). Maak de huishoudenbronnen en bestaande planner eerst gelijk; er is niets overgenomen.",
-        "reconfigure_successful": "Planner bijgewerkt."
+        "reconfigure_successful": "Planner bijgewerkt.",
+        "already_configured": "Er is al een accu. Pas het bestaande apparaat aan."
       }
     },
     "price_window": {
       "entry_type": "Prijsblokplanner",
       "initiate_flow": {
-        "user": "Prijsblokplanner toevoegen"
+        "user": "Prijsblokplanner"
       },
       "step": {
         "members": {
@@ -405,7 +448,7 @@
     "demand": {
       "entry_type": "Verbruiksvoorspelling",
       "initiate_flow": {
-        "user": "Verbruiksvoorspelling toevoegen"
+        "user": "Verbruiksvoorspelling"
       },
       "step": {
         "user": {
@@ -479,11 +522,11 @@
     "solar": {
       "entry_type": "Zonneprognose",
       "initiate_flow": {
-        "user": "Zonneprognose toevoegen"
+        "user": "Zonneprognose"
       },
       "step": {
         "user": {
-          "title": "Zonneprognose toevoegen"
+          "title": "Zonneprognose"
         },
         "configure": {
           "title": "Zonneprognose",
@@ -525,11 +568,11 @@
     "prices": {
       "entry_type": "Stroomprijzen",
       "initiate_flow": {
-        "user": "Stroomprijzen toevoegen"
+        "user": "Stroomprijzen"
       },
       "step": {
         "user": {
-          "title": "Stroomprijzen toevoegen"
+          "title": "Stroomprijzen"
         },
         "configure": {
           "title": "Stroomprijzen",

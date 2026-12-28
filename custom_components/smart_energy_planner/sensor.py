@@ -450,6 +450,11 @@ class BatteryStrategySensor(PlannerSensor):
             "source_entities": sources,
             "source_errors": data.source_errors,
             "price_resolution": data.price_resolution,
+            # Shown as separate rows on dashboards.
+            "current_price": data.current_price,
+            "next_charge_window_start": getattr(data, "next_charge_window_start", None),
+            "next_discharge_window_start": getattr(data, "next_discharge_window_start", None),
+            "battery_reserved_energy_kwh": getattr(data, "battery_reserved_energy_kwh", 0.0),
             "planned_battery_mode_windows": [
                 {key: window[key] for key in ("start", "end", "mode", "execute_until") if key in window}
                 for window in getattr(data, "planned_battery_mode_windows", [])],

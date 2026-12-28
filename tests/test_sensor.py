@@ -119,6 +119,8 @@ class BatteryStrategyAttributesTest(unittest.TestCase):
         self.assertEqual(set(live), {
             'status', 'battery_planner_engine', 'battery_planner_engine_reason', 'battery_plan_rejection_reasons',
             'source_entities', 'source_errors', 'price_resolution',
+            # The user's dashboard reads these four; do not remove them.
+            'current_price', 'next_charge_window_start', 'next_discharge_window_start', 'battery_reserved_energy_kwh',
             'planned_battery_mode_windows', 'upcoming_energy_price_windows'})
         self.assertEqual(live['upcoming_energy_price_windows'], self.forecast['upcoming_energy_price_windows'])
         self.assertEqual([w['mode'] for w in live['planned_battery_mode_windows']],

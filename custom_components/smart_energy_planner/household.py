@@ -26,6 +26,10 @@ _GROUP_SOURCES = '_price_window_group_sources'
 _RETIRED_SOURCES = '_price_window_retired_sources'
 
 
+def battery_device(parent):
+    return next((s for s in getattr(parent, 'subentries', {}).values() if s.subentry_type == 'battery'), None)
+
+
 def solar_device(parent):
     return next((s for s in getattr(parent, 'subentries', {}).values() if s.subentry_type == 'solar'), None)
 

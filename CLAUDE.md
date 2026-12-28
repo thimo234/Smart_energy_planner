@@ -14,12 +14,13 @@ Home Assistant-integratie die per kwartier bepaalt of de thuisaccu laadt, ontlaa
 - `docs/opruimplan.md`: dode code en volgorde van opruimen
 
 ## Testen
-- `scripts/run_tests.sh . 6`: hele suite parallel (ongeveer 30 s, 560 tests bij 0.2.65). Alleen de Python-standaardbibliotheek is nodig.
+- `scripts/run_tests.sh . 6`: hele suite parallel (ongeveer 30 s, 560 tests bij 0.2.66). Alleen de Python-standaardbibliotheek is nodig.
 - Eén bestand: `PYTHONPATH=tests:. python3 -m unittest test_battery_dispatch`
 - `python3 scripts/dode_code.py .`: onbereikbare functies. Met `--verwijder` past het bestanden aan.
 - De tests bootsen Home Assistant na. `scripts/controleer_in_ha.sh .` laadt alle modules in een wegwerpcontainer met de echte versie en zoekt ontbrekende namen. Draai dit vóór elke installatie.
 
 ## Valkuilen
+- Dashboard "Zon accu" leest `current_price`, `next_charge_window_start`, `next_discharge_window_start` en `battery_reserved_energy_kwh` uit de strategiesensor. Zoek vóór het weghalen van een attribuut in alle `.storage/lovelace*`.
 - De planner is `dispatch()` in `battery_dispatch.py`. `battery_optimizer.py` bevat alleen nog gedeelde namen.
 - Een gepland venster is pas een opdracht als `execute_until` later is dan `start`.
 - `accu_uit` met reden `forecast_cost` of `scheduled_standby` is een keuze van de planner, geen storing.

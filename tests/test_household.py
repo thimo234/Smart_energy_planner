@@ -38,7 +38,7 @@ class SolarMigrationTest(unittest.TestCase):
         self.home.subentries['b'] = sub('b', total_energy_sensor='sensor.house')
         self.api = NS(async_get_entry=lambda _: self.home,
                       async_add_subentry=Mock(side_effect=lambda p, s: p.subentries.update({s.subentry_id: s})),
-                      async_update_subentry=Mock(side_effect=lambda p, s, data: setattr(s, 'data', data)),
+                      async_update_subentry=Mock(side_effect=lambda p, s, data, title=None: setattr(s, 'data', data)),
                       async_update_entry=Mock(side_effect=lambda p, **kw: vars(p).update(kw)))
         sun = NS(entity_id='sensor.new', state='8', attributes={'estimate': 8})
         self.hass = NS(config_entries=self.api, states=NS(async_all=lambda *_: [sun],
@@ -61,12 +61,14 @@ class SolarMigrationTest(unittest.TestCase):
 
     def edit_battery(self):
         from test_household_flows import load_flow
-        flow = load_flow().PlannerSubentryFlow()
-        flow.hass, flow.handler, flow.context = self.hass, ('home', 'battery'), {'subentry_id': 'b'}
-        asyncio.run(flow.async_step_reconfigure())
-        result = asyncio.run(flow.async_step_configure(dict(solar_forecast='sensor.new',
-                                                          total_energy_sensor='sensor.house')))
-        self.assertEqual(result['reason'], 'reconfigure_successful')
+        flow = load_flow().SmartEnergyPlannerOptionsFlow()
+        flow.hass, flow.config_entry = self.hass, self.home
+        asyncio.run(flow.async_step_battery())
+        calls = self.api.async_update_subentry.call_count
+        result = asyncio.run(flow.async_step_battery(dict(solar_forecast='sensor.new',
+                                                        total_energy_sensor='sensor.house')))
+        self.assertEqual(result['type'], 'create_entry')
+        self.edits = self.api.async_update_subentry.call_count - calls
 
     def test_demand_only_keeps_independent_overview_after_cleanup(self):
         from custom_components.smart_energy_planner.household import household_overview, SOLAR_FIELDS
@@ -211,7 +213,7 @@ class SolarMigrationTest(unittest.TestCase):
         self.edit_battery()
         self.api.async_update_entry.side_effect = finish
         self.restart()
-        self.api.async_update_subentry.assert_called_once()
+        self.assertEqual(self.api.async_update_subentry.call_count, 1 + self.edits, 'migrated only once')
         battery = planner_bindings(self.home)[0].data
         self.assertEqual(battery['solcast_today_sensor'], 'sensor.new')
         self.assertEqual(battery['solar_energy_sensor'], 'sensor.a')
@@ -325,7 +327,7 @@ class CompositionTest(unittest.TestCase):
         from custom_components.smart_energy_planner.household import migrate_household_solar
         home = entry(solcast_today_sensor='sensor.sun', solcast_tomorrow_sensor='sensor.next')
         home.subentries = {'a': sub('a'), 'b': sub('b', 'price_window')}
-        api = NS(async_update_subentry=lambda p, s, data: setattr(s, 'data', data), async_update_entry=Mock())
+        api = NS(async_update_subentry=lambda p, s, data, title=None: setattr(s, 'data', data), async_update_entry=Mock())
         migrate_household_solar(NS(config_entries=api), home, None, None)
         self.assertEqual(home.subentries['a'].data['solcast_tomorrow_sensor'], 'sensor.next')
         self.assertNotIn('solcast_today_sensor', home.subentries['b'].data)
