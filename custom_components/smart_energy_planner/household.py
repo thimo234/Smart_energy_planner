@@ -56,6 +56,10 @@ def use_own_prices(hass, parent, registry):
         hass.config_entries.async_update_entry(parent, options={**parent.options, **own})
 
 
+def smart_device(parent):
+    return next((s for s in getattr(parent, 'subentries', {}).values() if s.subentry_type == 'smart'), None)
+
+
 _OVERVIEW_SOLAR = '_overview_solar'
 _SOLAR_MIGRATION_ID = '_solar_migration_id'
 SOLAR_MIGRATED = '_solar_migrated'
@@ -366,7 +370,8 @@ DEMAND_SETTINGS = (CONF_TOTAL_ENERGY_SENSOR, CONF_DEMAND_DEVICES, CONF_DEMAND_EN
 
 
 FORECAST_TYPE = 'energy_forecast'
-FORECAST_TITLE = 'Energievoorspelling'
+FORECAST_TITLE = 'Energieoverzicht'
+OLD_FORECAST_TITLE = 'Energievoorspelling'
 
 
 def forecast_subentry(parent):
@@ -384,6 +389,8 @@ def ensure_forecast_device(hass, parent, devices):
         child = ConfigSubentry(data=MappingProxyType({}), subentry_type=FORECAST_TYPE,
                                title=FORECAST_TITLE, unique_id=None)
         hass.config_entries.async_add_subentry(parent, child)
+    elif child.title == OLD_FORECAST_TITLE:
+        hass.config_entries.async_update_subentry(parent, child, title=FORECAST_TITLE)
     identifier = (DOMAIN, parent.entry_id)
     for device in list(devices.devices.values()):
         if identifier not in device.identifiers:

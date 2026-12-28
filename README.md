@@ -43,6 +43,15 @@ From this household, add one or more config subentries:
 
 Shared sources are inherited and do not appear again in the child forms. Changing household sources reloads its planners. An unavailable child does not prevent healthy siblings from starting. The forecast does not switch physical appliances or change automations.
 
+### Savings
+
+With an electricity prices device and a configured Home Assistant energy
+dashboard, the solar, battery and `Smart control` devices each show what they
+saved today and in total; the household shows the sum and today's costs.
+`Smart control` compares the actual costs of the selected appliances with the
+average price of that day. Totals stay unavailable until a starting amount is
+entered (0 is allowed).
+
 ### Automatic appliance behaviour
 
 No device schedule is required. Old manual start times, weekdays, offsets and

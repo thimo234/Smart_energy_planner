@@ -4,11 +4,12 @@
   "codeowners": ["@wolthi"],
   "config_flow": true,
   "dependencies": ["frontend", "http", "recorder"],
+  "after_dependencies": ["energy"],
   "documentation": "https://github.com/thimo234/Smart_energy_planner",
   "integration_type": "service",
   "iot_class": "calculated",
   "requirements": [],
   "single_config_entry": true,
-  "version": "0.2.68",
+  "version": "0.2.69",
   "icon": "mdi:home-lightning-bolt-outline"
 }

@@ -127,7 +127,8 @@
           "household": "Household",
           "battery": "Battery",
           "solar": "Solar forecast",
-          "prices": "Electricity prices"
+          "prices": "Electricity prices",
+          "smart": "Smart control"
         }
       },
       "household": {
@@ -175,11 +176,13 @@
           "planner_name": "Name",
           "solar_energy_sensor": "Total solar production (Wh or kWh)",
           "pv_count": "Number of roof planes (1–8)",
-          "pv_limit": "Inverter AC limit in W (0 = unlimited)"
+          "pv_limit": "Inverter AC limit in W (0 = unlimited)",
+          "savings_start": "Already saved before the start (€)"
         },
         "data_description": {
           "pv_count": "Choose 1 if all panels have the same tilt and orientation, or 2 for east and west, for example. Enter the panel count for each roof plane in the next steps.",
-          "pv_limit": "Enter 0 for no power limit."
+          "pv_limit": "Enter 0 for no power limit.",
+          "savings_start": "What you estimate this has saved so far. The counter continues from this amount. Enter 0 to begin at zero; the total sensor stays empty while this is empty."
         }
       },
       "roof": {
@@ -235,7 +238,9 @@
           "price_peak_min_duration_minutes": "Minimum peak duration (minutes)",
           "planner_name": "Name",
           "solar_forecast": "Solar production forecast",
-          "solcast_tomorrow_sensor": "Solcast only: tomorrow (optional)"
+          "solcast_tomorrow_sensor": "Solcast only: tomorrow (optional)",
+          "savings_start": "Already saved before the start (€)",
+          "inverter_output_sensor": "Inverter AC output (optional, kWh)"
         },
         "data_description": {
           "price_peak_min_gap_hours": "Only for expensive price peaks. At least 0.25 hours off between blocks. Existing blocks remain locked.",
@@ -244,7 +249,27 @@
           "demand_forecast_sensor": "Select a standalone consumption forecast. It replaces internal demand estimation; the safety margin is applied once afterwards.",
           "demand_energy_sensors": "Select Wh/kWh counters (total or total_increasing), not power sensors. The planner learns when each appliance uses energy by time and weekday and how it responds to cheap and expensive price windows. The optional household total includes these devices; only residual consumption is added.",
           "price_peak_min_duration_minutes": "Skip shorter future peak blocks instead of extending them. Default 60 minutes; 0 disables this filter. Active blocks are retained. Expensive peaks only.",
-          "solar_forecast": "Choose the solar forecast device or today’s Solcast sensor. Add the solar forecast as a separate device first if it is missing."
+          "solar_forecast": "Choose the solar forecast device or today’s Solcast sensor. Add the solar forecast as a separate device first if it is missing.",
+          "savings_start": "What you estimate this has saved so far. The counter continues from this amount. Enter 0 to begin at zero; the total sensor stays empty while this is empty.",
+          "inverter_output_sensor": "The meter of all electricity the inverter delivers to the home and grid. It includes the conversion loss of the battery in the savings. Without this meter the planner assumes a 5% loss."
+        }
+      },
+      "smart": {
+        "title": "Smart control",
+        "description": "Tracks what running appliances at cheap moments saves: average price of the day × use, minus what the electricity really cost. Only select appliances that you control by price.",
+        "data": {
+          "planner_name": "Name",
+          "appliance_meters": "Energy meters of the appliances (kWh)"
+        }
+      },
+      "appliance": {
+        "title": "Appliance: {meter}",
+        "data": {
+          "appliance_name": "Name of the appliance",
+          "savings_start": "Already saved before the start (€)"
+        },
+        "data_description": {
+          "savings_start": "What you estimate this has saved so far. The counter continues from this amount. Enter 0 to begin at zero; the total sensor stays empty while this is empty."
         }
       }
     },
@@ -307,7 +332,9 @@
             "price_peak_min_duration_minutes": "Minimum peak duration (minutes)",
             "planner_name": "Name",
             "solar_forecast": "Solar production forecast",
-            "solcast_tomorrow_sensor": "Solcast only: tomorrow (optional)"
+            "solcast_tomorrow_sensor": "Solcast only: tomorrow (optional)",
+            "savings_start": "Already saved before the start (€)",
+            "inverter_output_sensor": "Inverter AC output (optional, kWh)"
           },
           "data_description": {
             "price_peak_min_gap_hours": "Only for expensive price peaks. At least 0.25 hours off between blocks. Existing blocks remain locked.",
@@ -316,7 +343,9 @@
             "demand_forecast_sensor": "Select a standalone consumption forecast. It replaces internal demand estimation; the safety margin is applied once afterwards.",
             "demand_energy_sensors": "Select Wh/kWh counters (total or total_increasing), not power sensors. The planner learns when each appliance uses energy by time and weekday and how it responds to cheap and expensive price windows. The optional household total includes these devices; only residual consumption is added.",
             "price_peak_min_duration_minutes": "Skip shorter future peak blocks instead of extending them. Default 60 minutes; 0 disables this filter. Active blocks are retained. Expensive peaks only.",
-            "solar_forecast": "Choose the solar forecast device or today’s Solcast sensor. Add the solar forecast as a separate device first if it is missing."
+            "solar_forecast": "Choose the solar forecast device or today’s Solcast sensor. Add the solar forecast as a separate device first if it is missing.",
+            "savings_start": "What you estimate this has saved so far. The counter continues from this amount. Enter 0 to begin at zero; the total sensor stays empty while this is empty.",
+            "inverter_output_sensor": "The meter of all electricity the inverter delivers to the home and grid. It includes the conversion loss of the battery in the savings. Without this meter the planner assumes a 5% loss."
           }
         }
       },
@@ -488,7 +517,7 @@
       }
     },
     "energy_forecast": {
-      "entry_type": "Energy forecast"
+      "entry_type": "Energy overview"
     },
     "solar": {
       "entry_type": "Solar forecast",
@@ -506,11 +535,13 @@
             "planner_name": "Name",
             "solar_energy_sensor": "Total solar production (Wh or kWh)",
             "pv_count": "Number of roof planes (1–8)",
-            "pv_limit": "Inverter AC limit in W (0 = unlimited)"
+            "pv_limit": "Inverter AC limit in W (0 = unlimited)",
+            "savings_start": "Already saved before the start (€)"
           },
           "data_description": {
             "pv_count": "Choose 1 if all panels have the same tilt and orientation, or 2 for east and west, for example. Enter the panel count for each roof plane in the next steps.",
-            "pv_limit": "Enter 0 for no power limit."
+            "pv_limit": "Enter 0 for no power limit.",
+            "savings_start": "What you estimate this has saved so far. The counter continues from this amount. Enter 0 to begin at zero; the total sensor stays empty while this is empty."
           }
         },
         "roof": {
@@ -563,6 +594,41 @@
       },
       "abort": {
         "already_configured": "Electricity prices already exist. Edit the existing device."
+      }
+    },
+    "smart": {
+      "entry_type": "Smart control",
+      "initiate_flow": {
+        "user": "Smart control"
+      },
+      "step": {
+        "user": {
+          "title": "Smart control"
+        },
+        "configure": {
+          "title": "Smart control",
+          "description": "Tracks what running appliances at cheap moments saves: average price of the day × use, minus what the electricity really cost. Only select appliances that you control by price.",
+          "data": {
+            "planner_name": "Name",
+            "appliance_meters": "Energy meters of the appliances (kWh)"
+          }
+        },
+        "appliance": {
+          "title": "Appliance: {meter}",
+          "data": {
+            "appliance_name": "Name of the appliance",
+            "savings_start": "Already saved before the start (€)"
+          },
+          "data_description": {
+            "savings_start": "What you estimate this has saved so far. The counter continues from this amount. Enter 0 to begin at zero; the total sensor stays empty while this is empty."
+          }
+        }
+      },
+      "error": {
+        "no_energy_sources": "Select at least one energy meter."
+      },
+      "abort": {
+        "already_configured": "Smart control already exists. Edit the existing device."
       }
     }
   }

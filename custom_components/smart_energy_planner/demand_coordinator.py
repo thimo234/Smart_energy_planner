@@ -166,6 +166,36 @@ def load_hourly_statistics(hass, entities, now):
                                     set(entities), 'hour', {'energy': 'kWh'}, {'sum'})
 
 
+# Home use = bought - returned + solar - charged + discharged.
+_HOME_BALANCE = {'import': 1, 'export': -1, 'solar': 1, 'charge': -1, 'discharge': 1}
+
+
+async def async_home_meters(hass):
+    """The separate meters behind home use, or nothing without a grid meter."""
+    try:
+        from .savings import async_energy_meters
+        meters = await async_energy_meters(hass)
+    except Exception as err:  # Optional: the configured home meter still works.
+        _LOGGER.warning('Energy dashboard meters unavailable (%s)', type(err).__name__)
+        return {}
+    if not meters['import']:
+        return {}
+    return {meter: sign for flow, sign in _HOME_BALANCE.items() for meter in meters[flow]}
+
+
+def home_use_rows(statistics, balance):
+    """Hourly sums of home use, only for hours that every meter has.
+
+    A combined template meter can have counted grid charging as home use before
+    it was corrected; the separate meters never did.
+    """
+    sums = {meter: {row['start']: row['sum'] for row in statistics.get(meter, ()) if row.get('sum') is not None}
+            for meter in balance}
+    hours = set.intersection(*(set(rows) for rows in sums.values())) if sums else set()
+    return [{'start': at, 'sum': sum(sign * sums[meter][at] for meter, sign in balance.items())}
+            for at in sorted(hours)]
+
+
 async def async_price_signals(coordinator, now):
     """Use only unambiguous price windows in this household; never require them."""
     parent = getattr(getattr(coordinator, 'planner_entry', None), 'parent', None)
@@ -233,11 +263,16 @@ async def async_demand_result(coordinator, now):
     cache = getattr(coordinator, '_demand_history_cache', None)
     signature = (tuple(entities), int(now.timestamp() // 3600))
     if not cache or cache[0] != signature or (now-cache[1]).total_seconds() >= 3600:
+        balance = await async_home_meters(hass) if total else {}
+
         def load():
             states = history.get_significant_states(hass, now-timedelta(days=28), now,
                 entities, include_start_time_state=True, significant_changes_only=False,
                 no_attributes=False)
-            return states, load_hourly_statistics(hass, entities, now)
+            hourly = load_hourly_statistics(hass, [*entities, *balance], now)
+            if total and (rows := home_use_rows(hourly, balance)):
+                hourly = {**hourly, total: rows}
+            return states, {entity: rows for entity, rows in hourly.items() if entity in entities}
         async def async_load():
             return await get_instance(hass).async_add_executor_job(load)
         shared = getattr(coordinator, 'shared_sources', None)

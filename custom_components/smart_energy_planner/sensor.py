@@ -106,6 +106,75 @@ async def async_setup_entry(
             ('samples', 'Leeruren', 'h'),
             ('mae', 'Gemiddelde absolute uurfout', 'kWh'), ('reliability', 'Kwaliteitsscore', '%'),
         )], config_subentry_id=source.subentry_id)
+    if prices and prices.savings:
+        _add_savings_sensors(entry, prices.savings, async_add_entities)
+
+
+def _add_savings_sensors(entry, source, async_add_entities):
+    """Show each saving on the device that earns it and the sum on the household."""
+    from .household import HouseholdOverview, PlannerBinding
+    from .savings import sensor_keys
+
+    solar, battery, smart = source.devices['solar'], source.devices['battery'], source.smart
+    places = {'solar': (solar, {'identifiers': {(DOMAIN, entry.entry_id + '_solar')}}),
+              'battery': (battery, {'identifiers': {(DOMAIN, PlannerBinding(entry, battery).entry_id)}} if battery else None),
+              'smart': (smart, {'identifiers': {(DOMAIN, entry.entry_id + '_smart')}, 'name': smart.title,
+                                'manufacturer': 'Smart Energy Planner',
+                                'via_device_id': source.household_device_id} if smart else None)}
+    names = {'smart:' + a['entity_id']: a['name'] for a in source.appliances}
+    home = {'identifiers': {(DOMAIN, entry.entry_id)}}
+    for key, scope in sensor_keys(source):
+        device, info = places.get(key.split(':')[0], (None, home))
+        period = 'vandaag' if scope == 'today' else 'totaal'
+        name = {'cost': 'Stroomkosten vandaag', 'total': 'Bespaard met alles ' + period}.get(
+            key, f'{names[key]} bespaard {period}' if key in names else 'Bespaard ' + period)
+        async_add_entities([SavingsSensor(entry.entry_id, source, key, scope, name, info)],
+                           config_subentry_id=device.subentry_id if device else HouseholdOverview(entry).subentry_id)
+
+
+class SavingsSensor(SensorEntity):
+    _attr_has_entity_name = True
+    _attr_should_poll = False
+    _attr_device_class = SensorDeviceClass.MONETARY
+    _attr_native_unit_of_measurement = 'EUR'
+    _attr_suggested_display_precision = 2
+
+    def __init__(self, entry_id, source, key, scope, name, device_info):
+        from .savings import unique_id
+        self.source = source
+        self.key = key
+        self.scope = scope
+        self._attr_name = name
+        self._attr_icon = 'mdi:cash-minus' if key == 'cost' else 'mdi:piggy-bank-outline'
+        self._attr_unique_id = unique_id(entry_id, key, scope)
+        self._attr_device_info = device_info
+        # The running totals and the daily costs also give week, month and year.
+        if scope == 'total' or key == 'cost':
+            self._attr_state_class = 'total'
+
+    async def async_added_to_hass(self):
+        await super().async_added_to_hass()
+        self.source.listeners.add(self.async_write_ha_state)
+        self.async_on_remove(lambda: self.source.listeners.discard(self.async_write_ha_state))
+
+    @property
+    def available(self):
+        return self.native_value is not None
+
+    @property
+    def native_value(self):
+        return self.source.total(self.key) if self.scope == 'total' else self.source.today(self.key, dt_util.now())
+
+    @property
+    def last_reset(self):
+        return dt_util.start_of_local_day() if self.key == 'cost' else None
+
+    @property
+    def extra_state_attributes(self):
+        if self.key != 'total':
+            return None
+        return {'status': self.source.status,
+                'start_missing_for': sorted(k for k, v in self.source.starts.items() if v is None)}
 
 
 class ElectricityPriceSensor(SensorEntity):

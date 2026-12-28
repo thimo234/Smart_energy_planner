@@ -523,3 +523,14 @@ class DemandIntegrationTest(unittest.TestCase):
         self.assertEqual(first.status, 'ready')
         self.assertEqual(first.estimated_total_home_demand_kwh,13.8)
         self.assertEqual(len(again.estimated_hourly_home_demand),288)
+
+
+class HomeUseTest(unittest.TestCase):
+    def test_grid_charging_is_not_home_use(self):
+        from custom_components.smart_energy_planner.demand_coordinator import home_use_rows
+        rows = lambda *sums: [{'start': i * 3600., 'sum': s} for i, s in enumerate(sums)]
+        balance = {'in': 1, 'out': -1, 'pv': 1, 'ch': -1, 'dis': 1}
+        statistics = {'in': rows(0, 4, 5), 'out': rows(0, 0, 0), 'pv': rows(0, 0, 0), 'ch': rows(0, 3, 3), 'dis': rows(0, 0, 1)}
+        self.assertEqual([r['sum'] for r in home_use_rows(statistics, balance)], [0, 1, 3])
+        self.assertEqual(home_use_rows({**statistics, 'ch': []}, balance), [])
+        self.assertEqual(home_use_rows(statistics, {}), [])

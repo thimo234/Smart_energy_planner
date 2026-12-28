@@ -1,5 +1,18 @@
 # Eisen aan de accuplanner
 
+## Energieoverzicht en besparingen (28 december 2026, 0.2.69)
+
+Eisen van de gebruiker: houd bij wat de accu, de zonnepanelen en slim aansturen besparen, elk op het eigen apparaat, plus een totaal. Maak een beginbedrag per apparaat mogelijk. Slim aansturen = gemiddelde dagprijs × kWh, min de werkelijke kosten.
+
+Geïmplementeerd in `savings.py`; de planning van de accu gebruikt het niet:
+- Elk voltooid kwartier telt precies één keer, ook na herladen of herstarten. De standen staan in `.storage/smart_energy_planner.savings.<entry>`. De meters komen uit het energiedashboard van Home Assistant, de prijzen uit het apparaat Stroomprijzen. Zonder dat apparaat zijn er geen besparingssensoren.
+- Uitgangspunt is de netmeter. Eerst wordt de accu weggedacht, daarna de panelen; de delen tellen dus precies op. Laden kost de accu geld, ontladen levert op: een dag met een volle accu aan het eind kan negatief zijn.
+- Tot en met 2026 is een teruggeleverde kWh evenveel waard als een ingekochte (saldering), vanaf 2027 de terugleverprijs (`NETTING_ENDS`).
+- De accumeters meten aan de gelijkstroomkant. Met de AC-teller van de omvormer telt het verlies bij ontladen mee; laden van het net heeft geen meter en rekent met 5% verlies.
+- Een totaalsensor blijft leeg tot het beginbedrag is ingevuld (0 mag). Anders zou de langetermijnstatistiek dat bedrag als besparing van één dag tonen.
+
+Het apparaat Energievoorspelling heet nu Energieoverzicht; entiteitnamen blijven gelijk. De verbruiksvoorspelling leert van de afzonderlijke meters uit het energiedashboard, omdat de samengestelde huismeter tot 25 december netladen als huisverbruik telde (28 dagen: ongeveer 6% te hoog).
+
 ## Grote kaart opent altijd bij 'Nu' (28 december 2026, 0.2.68)
 
 Melding van de gebruiker: de grote kaart begon nog vaak bij 0 uur. Oorzaken: een app op de achtergrond opent dezelfde pagina zonder de kaart opnieuw te maken, waardoor een tijdstip van gisteren bleef hangen; een tik maakte elke latere sprong tot een keuze; en een kaart die even breed terugkwam werd niet opnieuw geplaatst. Nu begint de kaart bij elk openen of terugkeren bij 'Nu'. Alleen scrollen dat direct op een gebaar volgt telt als keuze; elke andere verplaatsing wordt meteen hersteld. Dit scherpt 0.2.62 aan.

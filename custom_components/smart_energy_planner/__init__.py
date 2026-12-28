@@ -313,7 +313,7 @@ async def _async_setup_household(hass, entry):
     shared = SharedSources()
     children = {}
     from .household import (ensure_forecast_device, link_forecast_entities, migrate_household_solar,
-                            price_device, solar_device, use_own_prices)
+                            battery_device, price_device, smart_device, solar_device, use_own_prices)
     migrate_household_solar(hass, entry, er.async_get(hass), dr.async_get(hass))
     device = solar_device(entry)
     if device:
@@ -353,7 +353,15 @@ async def _async_setup_household(hass, entry):
         entry.async_on_unload(remove_price_source)
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = children
     root = ensure_forecast_device(hass, entry, dr.async_get(hass))
-    for source in filter(None, (shared, prices, getattr(shared, 'solar', None))):
+    savings = None
+    if prices:
+        from .savings import SavingsSource, remove_stale_sensors
+        savings = SavingsSource(hass, prices, battery=battery_device(entry), solar=solar_device(entry),
+                                smart=smart_device(entry))
+        await savings.load(entry.entry_id)
+        remove_stale_sensors(entry, savings, er.async_get(hass))
+        prices.savings = savings
+    for source in filter(None, (shared, prices, savings, getattr(shared, 'solar', None))):
         source.household_device_id = root.id
     overview = None
     try:
@@ -407,6 +415,7 @@ async def _async_setup_household(hass, entry):
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     if prices:
         prices.start(entry)
+        savings.start(entry)
     if getattr(shared, 'solar', None):
         await shared.solar.start(entry, children)
     entry.async_on_unload(entry.add_update_listener(_async_update_listener))

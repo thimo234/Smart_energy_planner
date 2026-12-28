@@ -1,4 +1,4 @@
-# Architectuur (stand 0.2.68)
+# Architectuur (stand 0.2.69)
 
 ## Levend pad van de accu
 1. `coordinator._async_update_data` start elke verversing.
@@ -20,6 +20,7 @@
 | Verbruik | `demand_*.py` |
 | Zon (mediaan van 8 weermodellen, leerfactor per variabele) | `solar_source.py`, `local_solar.py` |
 | Prijzen (`prices.py` haalt op en berekent inkoop en teruglevering) | `prices.py`, `price_*.py` |
+| Besparingen per kwartier (alleen meten, geen invloed op de planning) | `savings.py` |
 | Huis en instellingen | `household.py`, `config_flow.py`, `const.py` |
 | Weergave | `sensor.py`, `smart_overview.py`, `frontend_resource.py`, kaart in JavaScript |
 
