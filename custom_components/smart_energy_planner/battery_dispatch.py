@@ -508,7 +508,8 @@ def dispatch(slots, now, stock, capacity, floor, charge, discharge, margin, *,
         if seconds_left > 1:
             _solar_sale(rows, steps, slots, tables, measured, capacity, floor, discharge,
                         continuing, seconds_left, uncertainty + unconfirmed * draw_kw / 3600)
-    if flexible and not stale and not receipt and not reserve and measured >= floor:
+    # An idle battery reports no new level, so an old reading still gets a preview.
+    if flexible and not receipt and not reserve and measured >= floor:
         _preview_reserve(rows, steps, measured, floor, minimum, continuing)
     commands = []
     for (start, end, price, options), (mode, delta) in zip(rows, steps):

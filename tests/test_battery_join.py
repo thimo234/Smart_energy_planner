@@ -140,6 +140,16 @@ class ReservePreviewTest(unittest.TestCase):
                 return [(c['mode'], c['start'], c['execute_until']) for c in commands if c['execute_until'] != c['start']]
             self.assertEqual(released(before), released(after))
 
+    def test_idle_battery_with_old_reading_still_shows_release(self):
+        fresh = self.drawn(self.plan())
+        for sample in (T0 - timedelta(hours=3), None):
+            reserve = {}
+            commands = dispatch(slots(self.prices, -1.4), T0, 9.7, 10., 6., 3., 3., .02, sample_at=sample,
+                                soc_step=1, dc_limits=(4., 6.), minimum=2., reserve=reserve)[0]
+            self.assertAlmostEqual(self.drawn(commands), fresh, places=5)
+            self.assertEqual(reserve, {})
+            self.assertTrue(all(c['execute_until'] == c['start'] for c in commands))
+
 
 if __name__ == '__main__':
     unittest.main()
