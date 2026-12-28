@@ -1,10 +1,16 @@
 # Eisen aan de accuplanner
 
+## Beide kaarten gelijk (28 december 2026, 0.2.55)
+
+Eisen van de gebruiker: de grote kaart begint bij ‘Nu’ als de pagina opent; meting en voorspelling hebben op beide kaarten een klein kleurverschil; de zonnelijn van de minikaart sluit aan; piek en dal krijgen ook daar een nieuwe markering; een geselecteerd blok uit de historie ziet er hetzelfde uit als een komend blok.
+
+Geïmplementeerd: opnieuw openen geldt niet als handmatig scrollen. De lijnkleur loopt vanaf ‘Nu’ in een half uur over naar de voorspellingskleur. De minikaart gebruikt dezelfde tellermeting als de grote kaart, zodat een stilstaande teller geen gat geeft; echte uitval blijft een gat. Piek en dal staan op beide kaarten als haakje met prijs; de staafkleur zegt alleen iets over de prijs. Dit vervangt de aparte markering van geselecteerde historie uit 0.2.50.
+
 ## Vooruitblik op de reserve en rustigere kaart (28 december 2026, 0.2.53)
 
 Eis van de gebruiker: laat zien dat de planner de reserve onder 60% (deels) vrijgeeft, laat de lijnen van zon en verbruik netjes in elkaar overlopen en maak de selectie van een blok mooier.
 
-Geïmplementeerd: het plan toont de verwachte reservevrijgave al vóór het eerstvolgende ontlaadvenster. De vrijgave zelf valt nog steeds pas tijdens dat venster, volgens E16-B6-R3; opdrachten en grenzen veranderen niet. Vanaf 0.2.54 geldt dit ook bij een stilstaande accu met een oude accustand. De getekende lijn loopt vanaf ‘Nu’ in ongeveer anderhalf uur over naar de prognose; gemeten waarden en geselecteerde getallen blijven exact. Een geselecteerd blok dimt de overige prijsstaven in plaats van elke staaf te omranden. Op de grote kaart staat boven iedere goedkope en dure periode één haakje met ‘Dal’ of ‘Piek’ en de laagste of hoogste prijs; dit vervangt daar de felle en gedempte staafkleuren. De minikaart houdt die kleuren.
+Geïmplementeerd: het plan toont de verwachte reservevrijgave al vóór het eerstvolgende ontlaadvenster. De vrijgave zelf valt nog steeds pas tijdens dat venster, volgens E16-B6-R3; opdrachten en grenzen veranderen niet. Vanaf 0.2.54 geldt dit ook bij een stilstaande accu met een oude accustand. De getekende lijn loopt vanaf ‘Nu’ in ongeveer anderhalf uur over naar de prognose; gemeten waarden en geselecteerde getallen blijven exact. Een geselecteerd blok dimt de overige prijsstaven in plaats van elke staaf te omranden. Op de grote kaart staat boven iedere goedkope en dure periode één haakje met ‘Dal’ of ‘Piek’ en de laagste of hoogste prijs; dit vervangt daar de felle en gedempte staafkleuren.
 
 ## Laadblokken aan elkaar (28 december 2026, 0.2.52)
 

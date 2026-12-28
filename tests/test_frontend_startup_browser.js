@@ -124,9 +124,20 @@ async function main() {
       const clip = mini.querySelector('clipPath[id$="-past"] rect').getBBox();
       snapshot.miniVisible = bar.height > 0 && bar.x >= clip.x && bar.x + bar.width <= clip.x + clip.width;
       send(.21);
-      return {...snapshot,afterRefresh:large.querySelector('.chart-scroll').scrollLeft};
+      const afterRefresh = large.querySelector('.chart-scroll').scrollLeft;
+      // Home Assistant detaches and re-attaches a cached page: open at now again.
+      const next = large.nextSibling, parent = large.parentNode;
+      large.remove();
+      parent.insertBefore(large,next);
+      const reopened = large.querySelector('.chart-scroll').scrollLeft;
+      const stroke = ['demand','solar'].map(key => [...mini.querySelectorAll(`linearGradient[id$="-${key}"] stop`)]
+        .map(stop => stop.getAttribute('stop-color')));
+      return {...snapshot,afterRefresh,reopened,stroke};
     });
     assert.equal(history.first,history.midnight);
+    assert.ok(history.initial > 0);
+    assert.equal(history.reopened,history.initial,'a reopened page starts at now');
+    for (const [measured,forecast] of history.stroke) assert.notEqual(measured,forecast);
     assert.equal(history.miniBars,24);
     assert.ok(history.miniVisible);
     assert.match(history.miniTooltip,/08:00–09:00 .*Prijs: 0[,.]170* €\/kWh/);
@@ -205,9 +216,8 @@ async function main() {
     assert.deepEqual(energy.grey,[grey,grey]);
     assert.equal(energy.label,'Uit (historie)');
     assert.ok(energy.narrow > 0 && energy.narrow < 6);
-    // Inset side borders would cover a short off interval entirely.
-    assert.match(energy.shadow,/0px 3px 0px 0px/);
-    assert.match(energy.shadow,/0px -3px 0px 0px/);
+    // The ring of a very short block sits outside it; other blocks use the normal ring.
+    assert.match(energy.shadow,/^rgb\(34, 34, 34\) 0px 0px 0px 2px,/);
     assert.match(energy.current.join(' '),/Nu · 12:00–13:00 0[,.]80 Tot nu 0[,.]25 Tot nu 0[,.]00/);
     assert.match(energy.past.join(' '),/08:00–09:00 0[,.]80 Gemeten 0[,.]75 Gemeten 0[,.]00/);
     assert.match(energy.tooltip,/08:00–09:00 · verwacht \/ gemeten.*Verbruik: 0[,.]80 \/ 0[,.]75 kWh.*Zon: 0[,.]00 \/ 0[,.]00 kWh/);

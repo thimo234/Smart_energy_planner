@@ -220,9 +220,6 @@ const windowStates = {
 card._hass = {states:windowStates};
 const selectedWindows = card.selectedPriceWindows();
 assert.deepEqual(selectedWindows.map(w => [w.start.toISOString(),w.end.toISOString()]), [lowWindow,nextDayWindow,highWindow].map(w => [w.start,w.end]));
-assert.equal(card.priceWindowTone({start:horizonStart,end:hourBoundary}, selectedWindows), 'emphasized');
-assert.equal(card.priceWindowTone({start:hourBoundary,end:horizonEnd}, selectedWindows), 'muted');
-assert.equal(card.priceWindowTone({start:horizonStart,end:midHour}, selectedWindows), 'muted');
 card.setConfig({planner_entity:'sensor.planner',price_window_entities:['binary_sensor.high']});
 assert.deepEqual(card.selectedPriceWindows().map(w => iso(w.start)), [highWindow.start]);
 card.setConfig({planner_entity:'sensor.planner'});
@@ -304,9 +301,8 @@ assert.doesNotMatch(cleanCard.innerHTML, /Start vrijgegeven/);
 
 // Dips and peaks get one labelled bracket; bar colours only express the price.
 assert.doesNotMatch(chart, /price-window-|style="fill:/);
+assert.match(chart, /class="chart-bg"/);
 assert.match(chart, /price-marker-low[\s\S]*?▼ Dal €/);
-assert.equal(card.priceWindowFill('price-mid', 'emphasized'), '#f0a000');
-assert.equal(card.priceWindowFill('price-mid', 'muted'), '#dfb358');
 assert.doesNotMatch(new Card().renderChart(priceBars,[],[],[],{attributes:{}},horizonStart,horizonEnd,new Date(+horizonStart-1),430), /price-marker/);
 const repeatedHour = new Date('2026-10-25T02:00:00+02:00');
 const winterQuarters = Array.from({length:8}, (_, i) => ({
@@ -314,7 +310,6 @@ const winterQuarters = Array.from({length:8}, (_, i) => ({
 }));
 const winterBars = card.displayPriceWindows(winterQuarters,{attributes:{}},repeatedHour,winterQuarters.at(-1).end);
 assert.deepEqual(winterBars.map(bar => iso(bar.start)), ['2026-10-25T00:00:00.000Z','2026-10-25T01:00:00.000Z']);
-assert.deepEqual(winterBars.map(bar => card.priceWindowTone(bar,[winterBars[1]])), ['muted','emphasized']);
 const miniPriceCard = new Mini();
 miniPriceCard.setConfig({planner_entity:'sensor.planner'});
 const miniPlannerState = {attributes:{battery_planner_engine:'v2',battery_planner_engine_reason:'feedback_search_timeout'}};
@@ -329,14 +324,16 @@ assert.match(miniPriceCard.innerHTML, /^<ha-card[^>]*><svg\b[\s\S]*<\/svg><\/ha-
   'Mini card should render only the chart, even when diagnostic notices are available');
 const miniBarStyles = () => [...miniPriceCard.innerHTML.matchAll(/data-price-bar="(past|future)"[^>]*fill="([^"]+)"([^>]*?)\/>/g)].map(([,part,fill,style]) => [part,fill,style.trim()]);
 const expectedMiniStyles = fills => fills.flatMap(fill => [['past',fill,''],['future',fill,'style="filter:brightness(0.86)"']]);
-assert.deepEqual(miniBarStyles(), expectedMiniStyles(['#00a84f','#db7481']));
+assert.deepEqual(miniBarStyles(), expectedMiniStyles(['#369858','#ae454c']));
+assert.match(miniPriceCard.innerHTML, /data-price-marker="low"[\s\S]*?▼ Dal/);
 const expensiveStates = {'binary_sensor.high': {state:'off',attributes:{planner_kind:'price_window',price_window_type:'most_expensive',planned_price_peak_windows:[{start:iso(hourBoundary),end:iso(horizonEnd)}]}}};
 card._hass = {states:expensiveStates};
 const expensiveChart = card.renderChart(priceBars,[],[],[],{attributes:{}},horizonStart,horizonEnd,new Date(+horizonStart-1),430);
 assert.match(expensiveChart, /price-marker-high[\s\S]*?▲ Piek €/);
 miniPriceCard._hass.states = {...expensiveStates,'sensor.planner':miniPlannerState};
 miniPriceCard.render();
-assert.deepEqual(miniBarStyles(), expectedMiniStyles(['#55b385','#e93648']));
+assert.deepEqual(miniBarStyles(), expectedMiniStyles(['#369858','#ae454c']));
+assert.match(miniPriceCard.innerHTML, /data-price-marker="high"[\s\S]*?▲ Piek/);
 miniPriceCard._hass.states = {'sensor.planner':miniPlannerState};
 miniPriceCard.render();
 assert.deepEqual(miniBarStyles(), expectedMiniStyles(['#369858','#ae454c']));

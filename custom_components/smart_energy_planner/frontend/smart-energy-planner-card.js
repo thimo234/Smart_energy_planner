@@ -81,6 +81,14 @@ class SmartEnergyPlannerCard extends HTMLElement {
   connectedCallback() {
     this._cardConnected = true;
     this._lastHtml = "";
+    // A detached element loses its scroll offset; that is not a manual scroll.
+    this._openAtNow = true;
+    if (typeof ResizeObserver === 'function') {
+      this._resizeObserver ||= new ResizeObserver(() => {
+        if (this._openAtNow) this.restoreScrollPosition(undefined, this._scrollDefault);
+      });
+      this._resizeObserver.observe(this);
+    }
     clearInterval(this._timer);
     this._timer = setInterval(() => this.refreshHistory(), MINI_REFRESH);
     this._visibilityHandler = () => { if (!document.hidden) this.refreshHistory(); };
@@ -91,6 +99,7 @@ class SmartEnergyPlannerCard extends HTMLElement {
 
   disconnectedCallback() {
     this._cardConnected = false;
+    this._resizeObserver?.disconnect();
     clearInterval(this._timer);
     document.removeEventListener('visibilitychange', this._visibilityHandler);
   }
@@ -602,37 +611,30 @@ class SmartEnergyPlannerCard extends HTMLElement {
     });
   }
 
-  renderPriceMarkers(windows, priceWindows, x, horizonStart, horizonEnd) {
-    // One bracket per dip or peak, above the bars. Colours keep their price meaning.
+  priceMarkers(windows, prices, from, to) {
+    // One entry per cheap or expensive period, with its lowest or highest price.
     const seen = new Set();
-    return windows.map(window => {
-      const start = new Date(Math.max(+window.start, +horizonStart)), end = new Date(Math.min(+window.end, +horizonEnd));
-      const key = `${window.kind}:${+start}:${+end}`;
-      if (start >= end || seen.has(key)) return '';
+    return windows.flatMap(({kind, start:a, end:b}) => {
+      const start = new Date(Math.max(+a, +from)), end = new Date(Math.min(+b, +to));
+      const key = `${kind}:${+start}:${+end}`;
+      if (start >= end || seen.has(key)) return [];
       seen.add(key);
-      const prices = priceWindows.filter(p => p.priceKnown !== false && p.start < end && start < p.end).map(p => p.price);
-      if (!prices.length) return '';
-      const low = window.kind === 'low';
+      const values = prices.filter(p => p.priceKnown !== false && Number.isFinite(p.price) && p.start < end && start < p.end)
+        .map(p => p.price);
+      const low = kind === 'low';
+      return values.length ? [{low, start, end, price:low ? Math.min(...values) : Math.max(...values)}] : [];
+    });
+  }
+
+  renderPriceMarkers(windows, priceWindows, x, horizonStart, horizonEnd) {
+    // One bracket above the bars. Colours keep their price meaning.
+    return this.priceMarkers(windows, priceWindows, horizonStart, horizonEnd).map(({low, start, end, price}) => {
       const left = x(start) + 3, right = Math.max(left + 4, x(end) - 3);
-      const price = this.formatSelectedValue(low ? Math.min(...prices) : Math.max(...prices));
       return `<g class="price-marker price-marker-${low ? 'low' : 'high'}">
         <path d="M ${left.toFixed(2)} 23 V 18 H ${right.toFixed(2)} V 23"></path>
-        <text x="${((left + right) / 2).toFixed(2)}" y="12">${low ? '▼ Dal' : '▲ Piek'} €${price}</text>
+        <text x="${((left + right) / 2).toFixed(2)}" y="12">${low ? '▼ Dal' : '▲ Piek'} €${this.formatSelectedValue(price)}</text>
         <title>${low ? 'Goedkope' : 'Dure'} periode ${this.formatTime(start)} - ${this.formatTime(end)}</title></g>`;
     }).join('');
-  }
-
-  priceWindowTone(bar, windows) {
-    return windows.some(window => bar.start < window.end && window.start < bar.end) ? 'emphasized' : 'muted';
-  }
-
-  priceWindowFill(category, tone) {
-    const colors = {
-      'price-low': ['#00a84f', '#55b385'],
-      'price-mid': ['#f0a000', '#dfb358'],
-      'price-high': ['#e93648', '#db7481'],
-    };
-    return colors[category]?.[tone === 'muted' ? 1 : 0];
   }
 
   chartSeries(points, entity, from, to, now) {
@@ -730,6 +732,7 @@ class SmartEnergyPlannerCard extends HTMLElement {
       return pad.top + (1 - ratio) * plotHeight;
     };
 
+    const lineId = this._lineId ||= `line-${Math.random().toString(36).slice(2)}`;
     const energyPath = series => this.chartEnergyPath(series, x, yDemand, horizonEnd, now);
     const demandPath = energyPath(demand);
     const solarPath = energyPath(solar);
@@ -760,6 +763,7 @@ class SmartEnergyPlannerCard extends HTMLElement {
             data-now-solar="${this.formatSelectedValue(nowValues.solar)}"
             data-now-mode="${this.escape(this.modeLabel(this.currentMode(plannerState, modeBands, now)))}"
           >
+            <defs>${['demand','solar'].map(key => lineGradient(lineId,key,x,now)).join('')}</defs>
             <rect x="0" y="0" width="${width}" height="${height}" class="chart-bg"></rect>
             ${priceTicks.map((tick) => `
               <line x1="${pad.left}" y1="${yPrice(tick)}" x2="${width - pad.right}" y2="${yPrice(tick)}" class="grid"></line>
@@ -792,7 +796,7 @@ class SmartEnergyPlannerCard extends HTMLElement {
                   width="${barWidth.toFixed(2)}"
                   height="${barHeight.toFixed(2)}"
                   rx="7"
-                  class="price-bar ${priceCategory}${isCurrentWindow ? " selected" : ""}"
+                  class="price-bar ${priceCategory}${isCurrentWindow ? " selected" : ""}${window.end <= now ? " price-past" : ""}"
                   data-selection-time="${this.escape(this.hourLabel(values))}"
                   data-selection-ms="${window.start.getTime()}"
                   data-mode-time="${selectTime.getTime()}"
@@ -811,8 +815,8 @@ class SmartEnergyPlannerCard extends HTMLElement {
               `;
             }).join("")}
             ${this.renderPriceMarkers(selectedWindows, priceWindows, x, horizonStart, horizonEnd)}
-            ${demandPath ? `<path d="${demandPath}" class="demand-line"></path>` : ""}
-            ${solarPath ? `<path d="${solarPath}" class="solar-line"></path>` : ""}
+            ${demandPath ? `<path d="${demandPath}" class="demand-line" style="stroke:url(#${lineId}-demand)"></path>` : ""}
+            ${solarPath ? `<path d="${solarPath}" class="solar-line" style="stroke:url(#${lineId}-solar)"></path>` : ""}
             ${nowInRange ? `
               <line x1="${x(now).toFixed(2)}" y1="${pad.top}" x2="${x(now).toFixed(2)}" y2="${height - pad.bottom}" class="now-line"></line>
               <text x="${(x(now) + 8).toFixed(2)}" y="${pad.top + 16}" class="now-label">Nu</text>
@@ -860,7 +864,7 @@ class SmartEnergyPlannerCard extends HTMLElement {
               const suffix = band.historical ? ' (historie)' : band.preview ? ' (vooruitblik)' : '';
               return `
                 <div
-                  class="mode-box mode-${this.modeClass(band.mode)}${band.historical ? ' mode-history' : band.preview ? ' mode-preview' : ''}"
+                  class="mode-box mode-${this.modeClass(band.mode)}${band.historical ? ' mode-history' : band.preview ? ' mode-preview' : ''}${width < 8 ? ' mode-narrow' : ''}"
                   style="left:${Math.max(0, left).toFixed(2)}px;width:${Math.max(1, width).toFixed(2)}px;"
                   title="${this.escape(`${this.formatTime(start)} - ${this.formatTime(end)} ${this.modeLabel(band.mode)}${suffix}`)}"
                   data-selection-time="${this.escape(`${this.formatTime(start)} - ${this.formatTime(end)}`)}"
@@ -1496,7 +1500,8 @@ class SmartEnergyPlannerCard extends HTMLElement {
       return;
     }
     const chart = this.querySelector(".chart-scroll");
-    const followDefault = !chart || chart.scrollLeft === this._defaultScroll;
+    const followDefault = !chart || this._openAtNow || chart.scrollLeft === this._defaultScroll;
+    if (Number.isFinite(defaultStart)) this._scrollDefault = defaultStart;
     const anchor = followDefault ? undefined : this.captureScrollAnchor();
     this._lastHtml = html;
     this.innerHTML = html;
@@ -1532,7 +1537,11 @@ class SmartEnergyPlannerCard extends HTMLElement {
       : (defaultStart - scale.start) * scale.pxPerMs;
     if (!Number.isFinite(wanted)) return;
     chart.scrollLeft = Math.max(0, Math.min(wanted, chart.scrollWidth - chart.clientWidth));
-    if (Number.isFinite(defaultStart)) this._defaultScroll = chart.scrollLeft;
+    if (Number.isFinite(defaultStart)) {
+      this._defaultScroll = chart.scrollLeft;
+      // Before layout there is nothing to scroll yet; retry once it has a width.
+      if (chart.clientWidth > 0) this._openAtNow = false;
+    }
     const mode = this.querySelector(".mode-scroll");
     if (mode) mode.scrollLeft = chart.scrollLeft;
   }
@@ -1861,6 +1870,9 @@ class SmartEnergyPlannerCard extends HTMLElement {
           cursor: pointer;
           opacity: 0.72;
         }
+        .price-bar.price-past {
+          opacity: 0.42;
+        }
         .demand-line {
           fill: none;
           stroke: #ab47bc;
@@ -2030,10 +2042,10 @@ class SmartEnergyPlannerCard extends HTMLElement {
           outline: none;
           z-index: 1;
         }
-        .mode-box.mode-history.selected-mode {
-          /* Side borders would cover a short recorded state entirely. */
+        .mode-box.mode-narrow.selected-mode {
+          /* The ring sits outside a very short block, which stays visible. */
           border-radius: 0;
-          box-shadow: inset 0 3px var(--primary-text-color), inset 0 -3px var(--primary-text-color);
+          box-shadow: 0 0 0 2px var(--primary-text-color), inset 0 2px var(--primary-text-color), inset 0 -2px var(--primary-text-color);
         }
         .legend {
           align-items: center;
@@ -2168,6 +2180,9 @@ const MINI_HOUR = 3600000;
 const MINI_REFRESH = 300000;
 // Visual transition from the last measurement to the forecast.
 const JOIN_EASE = 90 * 60000;
+// Measured and forecast share a hue; the colour changes over half an hour after now.
+const LINE_COLORS = {demand:['#ab47bc','#dc9fe5'], solar:['#fdd835','#ffa94d']};
+const lineGradient = (id, key, x, now) => `<linearGradient id="${id}-${key}" gradientUnits="userSpaceOnUse" x1="${x(now).toFixed(2)}" x2="${x(new Date(+now + 1800000)).toFixed(2)}" y1="0" y2="0"><stop offset="0" stop-color="${LINE_COLORS[key][0]}"/><stop offset="1" stop-color="${LINE_COLORS[key][1]}"/></linearGradient>`;
 
 function miniHistoryHours(value) {
   if (typeof value !== 'number' && (typeof value !== 'string' || !value.trim())) return 6;
@@ -2253,6 +2268,14 @@ class SmartEnergyPlannerMiniCard extends SmartEnergyPlannerCard {
     return {start, end, slots, schedule};
   }
 
+  measuredCurvePower(entity, start, end) {
+    // Same counter reading as the large card. A quiet counter is not a gap, and
+    // the running hour is measured up to the last Recorder request.
+    const until = +end > this._historyUntil && end - this._historyUntil <= MINI_REFRESH ? new Date(this._historyUntil) : end;
+    const energy = this.measuredEnergy(entity, start, until);
+    return energy === undefined ? undefined : energy * MINI_HOUR / (until - start);
+  }
+
   miniHourlyPower(state, now, start, end) {
     const points = [];
     const demand = this.forecastRows(state, 'demand');
@@ -2265,7 +2288,7 @@ class SmartEnergyPlannerMiniCard extends SmartEnergyPlannerCard {
         const a = new Date(boundaries[i]), b = new Date(boundaries[i+1]), future = a>=now;
         const pv = future ? this.forecastPowerStats(solarForecast,a,b,true) : this.recordedPowerStats(solar,a,b);
         const solarCurve = future ? (pv.complete ? pv.value : undefined)
-          : this.solarCurvePower(solar,a,b,solarForecast,pv);
+          : this.measuredCurvePower(solar,a,b) ?? this.solarCurvePower(solar,a,b,solarForecast,pv);
         points.push({start:a,end:b,future,
           demand:future ? this.forecastPower(demand,a,b) : this.recordedPower(consumption,a,b),
           solar:pv.value, solarCurve});
@@ -2311,7 +2334,7 @@ class SmartEnergyPlannerMiniCard extends SmartEnergyPlannerCard {
         if (run.length) { run.push({time:previous.end,value:run.at(-1).value}); runs.push(run); }
         run = []; previous = undefined;
       };
-      hourlyPower.forEach(s => {
+      hourlyPower.forEach((s, i) => {
         if (!Number.isFinite(s[key])) { finish(); return; }
         // One continuous interpolation joins measured and forecast hour points.
         // The underlying averages and missing-data gaps remain unchanged.
@@ -2321,9 +2344,11 @@ class SmartEnergyPlannerMiniCard extends SmartEnergyPlannerCard {
         // starts at now, then the curve approaches its first forecast hour knot.
         if (previous && !previous.future && s.future) run.push({time:s.start,value:previous[key]});
         const midpoint = new Date((+s.start + +s.end)/2);
-        // A nearly finished hour can place its forecast knot seconds after
-        // now. Blend towards the next hour instead of recreating a steep step.
-        if (!(s.future && +midpoint < +now+900000 && run.length)) run.push({time:midpoint,value:s[key]});
+        // Ease from the last measurement to the forecast, like the large card.
+        const following = hourlyPower[i+1];
+        const easing = s.future && +midpoint < +now+JOIN_EASE && run.length
+          && +following?.start === +s.end && Number.isFinite(following[key]);
+        if (!easing) run.push({time:midpoint,value:s[key]});
         previous = s;
       });
       finish();
@@ -2344,8 +2369,7 @@ class SmartEnergyPlannerMiniCard extends SmartEnergyPlannerCard {
     const label = rolling ? 'Energie in een rollend venster van 24 uur' : 'Energie vandaag, 00:00 tot 23:59';
     this.innerHTML = `<ha-card style="display:block;overflow:hidden;background:transparent;border:0;box-shadow:none;color:var(--primary-text-color,#222)"><svg viewBox="0 0 480 150" preserveAspectRatio="none" style="display:block;width:100%;height:${height}px;touch-action:pan-y" role="img" aria-label="${label}${this._historyError ? ' · Meetgeschiedenis niet beschikbaar' : ''}">
       <defs><clipPath id="${clipId}-past"><rect x="${left}" y="0" width="${splitX-left}" height="132"/></clipPath><clipPath id="${clipId}-future"><rect x="${splitX}" y="0" width="${right-splitX}" height="132"/></clipPath>
-      <linearGradient id="${clipId}-fade" gradientUnits="userSpaceOnUse" x1="${splitX}" x2="${x(new Date(+now+1800000))}"><stop offset="0" stop-color="white"/><stop offset="1" stop-color="white" stop-opacity=".6"/></linearGradient>
-      <mask id="${clipId}-blend" maskUnits="userSpaceOnUse" x="0" y="0" width="480" height="150"><rect width="480" height="150" fill="url(#${clipId}-fade)"/></mask></defs>
+      ${['demand','solar'].map(key => lineGradient(clipId,key,x,now)).join('')}</defs>
       ${backgrounds.map(s => `<rect data-mode-band${s.preview ? ' data-preview stroke="currentColor" stroke-dasharray="4 3"' : ''} rx="3" x="${x(s.start)}" y="${top}" width="${x(s.end)-x(s.start)}" height="${bottom-top}" fill="${colors[s.mode] || '#888'}" opacity="${s.preview ? '.18' : colors[s.mode] ? '.28' : '.08'}"/>`).join('')}
       <path d="M${left} ${yp(0)}H${right}" stroke="var(--primary-text-color,#222)" opacity=".3"/>
       ${columns.map(s => {
@@ -2354,12 +2378,14 @@ class SmartEnergyPlannerMiniCard extends SmartEnergyPlannerCard {
         // An opaque dashboard-colored base keeps mode colors behind the bars.
         // Darken the forecast directly so it stays darker on light and dark themes.
         const category = this.priceClass(s.price,lowThreshold,highThreshold);
-        const fill = selectedWindows.length
-          ? this.priceWindowFill(category, this.priceWindowTone(s, selectedWindows))
-          : category === 'price-low' ? '#369858' : category === 'price-high' ? '#ae454c' : '#c5a52b';
+        const fill = category === 'price-low' ? '#369858' : category === 'price-high' ? '#ae454c' : '#c5a52b';
         return `<rect data-price-base ${shape} fill="var(--card-background-color, #fff)"/>` + ['past','future'].map(part => `<rect data-price-bar="${part}" clip-path="url(#${clipId}-${part})" ${shape} fill="${fill}"${part === 'future' ? ' style="filter:brightness(0.86)"' : ''}/>`).join('');
       }).join('')}
-      ${['demand','solar'].map(key => ['past','future'].map(part => `<path d="${curvePaths[key]}" clip-path="url(#${clipId}-${part})" fill="none" stroke="${key === 'solar' ? '#ffda37' : '#c25bc9'}" stroke-width="${key === 'solar' ? 3 : 2.8}" stroke-linecap="round" stroke-linejoin="round" ${key === 'demand' ? 'stroke-dasharray="4 4"' : ''} opacity="1" ${part === 'future' ? `mask="url(#${clipId}-blend)"` : ''}/>`).join('')).join('')}
+      ${['demand','solar'].map(key => `<path data-line="${key}" d="${curvePaths[key]}" fill="none" stroke="url(#${clipId}-${key})" stroke-width="${key === 'solar' ? 3 : 2.8}" stroke-linecap="round" stroke-linejoin="round"${key === 'demand' ? ' stroke-dasharray="4 4"' : ''}/>`).join('')}
+      ${this.priceMarkers(selectedWindows, slots, start, end).map(({low, start:a, end:b, price}) => {
+        const from = x(a) + 1.5, to = Math.max(from + 3, x(b) - 1.5), color = low ? '#2e9e4f' : '#e5483b';
+        return `<g data-price-marker="${low ? 'low' : 'high'}"><path d="M${from} 12V9.5H${to}V12" fill="none" stroke="${color}" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/><text x="${Math.max(left+26,Math.min(right-26,(from+to)/2))}" y="7" font-size="8.5" font-weight="700" text-anchor="middle" fill="${color}">${low ? '▼ Dal' : '▲ Piek'} ${this.formatSelectedValue(price)}</text></g>`;
+      }).join('')}
       <path d="M${x(now)} 12V126" stroke="var(--primary-text-color,#222)" stroke-width="1.5" stroke-linecap="round" stroke-dasharray="2 3"/>
       <g fill="var(--primary-text-color,#222)" font-size="9"><text x="${Math.min(right-18,x(now)+4)}" y="20">Nu</text>
       <text x="${left}" y="145">${this.formatTime(start)}</text><text x="${x(middle)}" y="145" text-anchor="middle">${rolling ? this.formatTime(middle) : '12:00'}</text><text x="${right}" y="145" text-anchor="end">${rolling ? this.formatTime(end) : '23:59'}</text></g>
