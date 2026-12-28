@@ -66,7 +66,7 @@ const {chromium} = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
     }
     const card=document.querySelector('smart-energy-planner-mini-card');
     card.setConfig({planner_entity:'sensor.planner',consumption_entity:'sensor.house',solar_entity:'sensor.sun',soc_entity:'sensor.battery_soc'});
-    card._hass={states:{'sensor.planner':{attributes:{upcoming_energy_price_windows:prices,estimated_hourly_home_demand:demand,estimated_hourly_solar_forecast:solar,planned_battery_mode_schedule:[{at:start.toISOString(),mode:'accu_uit'},{at:new Date(+start+11*3600000).toISOString(),mode:'laden_met_zonne_energie'},{at:new Date(+start+16*3600000).toISOString(),mode:'accu_uit'},{at:new Date(+start+18*3600000).toISOString(),mode:'ontladen'}]}}}};
+    card._hass={states:{'sensor.planner':{attributes:{upcoming_energy_price_windows:prices,estimated_hourly_home_demand:demand,estimated_hourly_solar_forecast:solar,planned_battery_mode_windows:[[11,16,'laden_met_zonne_energie'],[18,24,'ontladen']].map(([a,b,mode])=>{const at=h=>new Date(+start+h*3600000).toISOString();return {start:at(a),end:at(b),execute_until:at(b),mode};})}}}};
     card._history={'sensor.house':house,'sensor.sun':sun,'sensor.planner':modes};
     card._hass.states['sensor.battery_soc'] = {state:'52',attributes:{unit_of_measurement:'%'}};
     card._history['sensor.battery_soc'] = [{last_changed:start.toISOString(),state:'63'},{last_changed:new Date(+start+12*3600000).toISOString(),state:'52'}];

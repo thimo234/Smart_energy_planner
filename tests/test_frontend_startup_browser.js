@@ -41,7 +41,7 @@ async function main() {
       const requestedWhileUnavailable = Boolean(finishHistory);
       const period = (hour, price) => ({start:`2026-11-28T${hour}:00:00+01:00`,end:`2026-11-28T${hour+1}:00:00+01:00`,price});
       const prices = [period(12,.2),period(13,.3),period(14,.5)];
-      const planner = {state:'accu_uit',attributes:{battery_planner_engine:'dispatch_v3',battery_planner_engine_reason:'waiting_for_battery_soc',upcoming_energy_price_windows:prices,planned_battery_mode_schedule:[]}};
+      const planner = {state:'accu_uit',attributes:{battery_planner_engine:'dispatch_v3',battery_planner_engine_reason:'waiting_for_battery_soc',upcoming_energy_price_windows:prices}};
       planner.attributes.planned_battery_mode_windows = [{...prices[1],mode:'ontladen',execute_until:prices[1].start}];
       const windows = {'binary_sensor.cheap':{state:'off',attributes:{planner_kind:'price_window',price_window_type:'cheapest',start:prices[0].start,end:prices[0].end}},
         'binary_sensor.expensive':{state:'off',attributes:{planner_kind:'price_window',price_window_type:'most_expensive',start:prices[2].start,end:prices[2].end}}};
@@ -95,8 +95,8 @@ async function main() {
       const send = price => {
         const attributes = {price_resolution:'quarter_hourly',
           upcoming_energy_price_windows:Array.from({length:96},(_,i)=>({start:at(i),end:at(i+1),price:i>=32 && i<36 ? .17 : i<54?price:.4})),
-          planned_battery_mode_schedule:['laden_van_net','laden_van_net','laden_van_net','laden_van_net',
-            'ontladen','ontladen','accu_uit'].map((mode,i)=>({at:at(52+i),mode}))};
+          planned_battery_mode_windows:['laden_van_net','laden_van_net','laden_van_net','laden_van_net',
+            'ontladen','ontladen'].map((mode,i)=>({start:at(52+i),end:at(53+i),execute_until:at(53+i),mode}))};
         large.hass = mini.hass = {states:{[id]:{state:'accu_uit',attributes}},callApi:async()=>[]};
       };
       large.hass = {states:{}};
@@ -283,7 +283,7 @@ async function main() {
       const entities = {'sensor.renamed_a':{device_id:'a',platform}, 'sensor.renamed_b':{device_id:'b',platform},
         'sensor.b_profit':{device_id:'b',platform}, 'sensor.forecast':{device_id:'demand',platform}};
       const base = document.querySelector('smart-energy-planner-mini-card').readyPlannerState().attributes;
-      const strategy = sources => ({state:'accu_uit',attributes:{...base, battery_strategy:'accu_uit',source_entities:sources}});
+      const strategy = sources => ({state:'accu_uit',attributes:{...base,planned_battery_mode_windows:[],source_entities:sources}});
       const states = {'sensor.renamed_a':strategy({total_energy_sensor:'sensor.a_meter'}),
         'sensor.renamed_b':strategy({demand_forecast_sensor:'sensor.forecast',battery_soc_sensor:'sensor.b_soc',solcast_today_sensor:'sensor.solcast'}),
         'sensor.b_profit':{state:'1',attributes:base}, 'sensor.forecast':{state:'2',attributes:{source_entities:{total_energy_sensor:'sensor.b_meter'}}}};

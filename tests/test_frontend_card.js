@@ -237,7 +237,7 @@ cleanCard.setConfig({planner_entity:'sensor.planner', demand_entity:'sensor.miss
 cleanCard.updateHtml = html => { cleanCard.innerHTML = html; };
 cleanCard.hass = {states:{'sensor.planner':{state:'accu_uit', attributes:{
   battery_planner_engine:'v2', battery_planner_engine_reason:'no_battery_action',
-  estimated_battery_mode_windows:[{price_estimated:true}],
+  planned_battery_mode_windows:[],
 }}}};
 assert.doesNotMatch(cleanCard.innerHTML, /Planner v2|Verbruiksvoorspelling niet beschikbaar|Na twee cycli|class="subtitle"/);
 assert.match(cleanCard.innerHTML, /class="title"/);
@@ -276,7 +276,6 @@ assert.doesNotMatch(missing, /bad|constructor|vermogensgrenzen.*vermogensgrenzen
 // Live fault revocation replaces all engine attributes with a stopped schedule.
 const revokedAttributes = {
   status:'battery_fault_or_unknown', planned_battery_mode_windows:[],
-  planned_battery_mode_schedule:[{at:iso(horizonStart),mode:'accu_uit'}],
 };
 cleanCard.hass = {states:{'sensor.planner':{state:'accu_uit', attributes:revokedAttributes}}};
 assert.match(cleanCard.innerHTML, /class="dispatch-notice" role="status">Accu geblokkeerd: de storingsstatus/);
@@ -291,7 +290,6 @@ const gridStart = {
 const feedbackAttributes = {
   status:'ready', battery_planner_engine:'dispatch_v3', battery_planner_engine_reason:'awaiting_start_feedback',
   planned_battery_mode_windows:[gridStart],
-  planned_battery_mode_schedule:[{at:gridStart.start,mode:gridStart.mode},{at:gridStart.execute_until,mode:'accu_uit'}],
 };
 cleanCard.hass = {states:{'sensor.planner':{state:gridStart.mode, attributes:feedbackAttributes}}};
 assert.match(cleanCard.innerHTML, /Start vrijgegeven\. De planner wacht op een nieuwe accustand/);
@@ -401,15 +399,15 @@ const redraws = (async () => {
     let count = 0;
     view.render = () => { count++; };
     const slot = Math.ceil(Date.now()/900000)*900000, iso = quarters => new Date(slot+quarters*900000).toISOString();
-    const send = (state = 'ontladen', extra = {}, end = 4) => { view.hass = {callApi:async()=>[],states:{'sensor.planner':{state,attributes:{
-      status:'ready',battery_soc_percent:80,upcoming_energy_price_windows:[{start:iso(0),end:iso(8),price:.2}],
+    const send = (state = 'ontladen', extra = {}, end = 4, soc = 80) => { view.hass = {callApi:async()=>[],states:{'sensor.soc':{state:String(soc)},'sensor.planner':{state,attributes:{
+      status:'ready',source_entities:{battery_soc_sensor:'sensor.soc'},upcoming_energy_price_windows:[{start:iso(0),end:iso(8),price:.2}],
       planned_battery_mode_windows:[{start:new Date().toISOString(),end:iso(end),mode:'ontladen'}],...extra}}}}; };
     const drawn = async action => { await new Promise(setImmediate); count = 0; action(); await new Promise(setImmediate); return count; };
     send();
-    assert.equal(await drawn(() => { for (let i = 0; i < 20; i++) send('ontladen',{next_discharge_window_hours:i,battery_soc_percent:80+i/100}); }),0,'counters do not redraw');
+    assert.equal(await drawn(() => { for (let i = 0; i < 20; i++) send('ontladen',{next_discharge_window_start:i},4,80+i/100); }),0,'counters do not redraw');
     assert.equal(await drawn(() => send('accu_uit')),1,'a new mode does');
     assert.equal(await drawn(() => send('accu_uit',{},8)),1,'a longer block does');
-    assert.equal(await drawn(() => send('accu_uit',{battery_soc_percent:79},8)),1,'a new battery level does');
+    assert.equal(await drawn(() => send('accu_uit',{},8,79)),1,'a new battery level does');
     assert.equal(await drawn(() => view.refreshHistory()),1,'the regular refresh draws once');
   }
 })();
@@ -536,12 +534,9 @@ assert.equal(
 const previewState = {
   state: 'accu_uit',
   attributes: {
-    planned_battery_mode_schedule: [
-      {at: '2026-08-07T12:00:00+02:00', mode: 'ontladen'},
-      {at: '2026-08-07T13:00:00+02:00', mode: 'accu_uit'},
-    ],
-    estimated_battery_mode_windows: [
-      {start: '2026-08-07T13:00:00+02:00', end: '2026-08-07T14:00:00+02:00', mode: 'laden_met_zonne_energie'},
+    planned_battery_mode_windows: [
+      {start: '2026-08-07T12:00:00+02:00', end: '2026-08-07T13:00:00+02:00', execute_until: '2026-08-07T13:00:00+02:00', mode: 'ontladen'},
+      {start: '2026-08-07T13:00:00+02:00', end: '2026-08-07T14:00:00+02:00', execute_until: '2026-08-07T13:00:00+02:00', mode: 'laden_met_zonne_energie'},
     ],
   },
 };
@@ -550,8 +545,7 @@ assert.equal(card.isPreviewTime(previewState, new Date('2026-08-07T12:30:00+02:0
 assert.equal(card.isPreviewTime(previewState, new Date('2026-08-07T13:30:00+02:00')), true);
 assert.equal(previewSchedule[0].mode, 'ontladen');
 assert.equal(previewSchedule[1].mode, 'laden_met_zonne_energie');
-assert.equal(previewState.attributes.planned_battery_mode_schedule[1].mode, 'accu_uit', 'preview must not mutate live schedule');
-delete previewState.attributes.estimated_battery_mode_windows;
+previewState.attributes.planned_battery_mode_windows.pop();
 assert.equal(card.extractModeSchedule(previewState, horizonStart, horizonEnd)[1].mode, 'accu_uit');
 console.log("frontend card solar forecast and estimated schedule checks passed");
 // Only adjacent intervals of the same kind and release status form one selectable block.
@@ -559,33 +553,30 @@ console.log("frontend card solar forecast and estimated schedule checks passed")
   const view = new Card();
   view.setConfig({planner_entity:'sensor.strategy'});
   const at = n => new Date(+new Date('2026-11-28T13:00:00+01:00') + n * 900000);
-  const commands = ['laden_van_net','laden_van_net','ontladen','ontladen','accu_uit',
-    'ontladen','accu_uit'].map((mode,i) => ({at:at(i).toISOString(),mode}));
+  const commands = ['laden_van_net','laden_van_net','ontladen','ontladen','accu_uit','ontladen']
+    .map((mode,i) => ({start:at(i),end:at(i+1),execute_until:at(i+1),mode}));
   const previews = [6,7,9].map(i => ({start:at(i),end:at(i+1),mode:'ontladen',execute_until:at(i)}));
-  const state = {state:'accu_uit',attributes:{planned_battery_mode_schedule:commands,planned_battery_mode_windows:previews}};
+  const state = {state:'accu_uit',attributes:{planned_battery_mode_windows:[...commands,...previews]}};
   const bands = view.modeBands(view.extractModeSchedule(state,at(0),at(10)),at(0),at(10));
   assert.deepEqual(Array.from(bands,b => [+b.start,+b.end,b.mode,b.preview]), [
     [0,2,'laden_van_net',false],[2,4,'ontladen',false],[4,5,'accu_uit',false],
     [5,6,'ontladen',false],[6,8,'ontladen',true],[8,9,'accu_uit',false],[9,10,'ontladen',true],
   ].map(([a,b,mode,preview])=>[+at(a),+at(b),mode,preview]));
-  assert.equal(commands.length,7);
 }
 // A real dispatch forecast is not the executable schedule. Keep the two separate.
 for (const view of [card, mini]) {
   const start = '2026-12-18T15:15:00+01:00', end = '2026-12-18T15:30:00+01:00';
   const a = new Date('2026-12-18T12:59:58+01:00'), b = new Date('2026-12-18T16:00:00+01:00');
-  const state = {state:'accu_uit', attributes:{planned_battery_mode_schedule:[{at:a.toISOString(),mode:'accu_uit'}],
-    planned_battery_mode_windows:[{start,end,execute_until:start,mode:'ontladen'}],estimated_battery_mode_windows:[]}};
+  const state = {state:'accu_uit', attributes:{
+    planned_battery_mode_windows:[{start,end,execute_until:start,mode:'ontladen'}]}};
   const bands = () => view.modeBands(view.extractModeSchedule(state,a,b),a,b);
   const at = new Date(start);
   assert.equal(view.modeAtTime(bands(),at),'ontladen');
   assert.equal(view.isPreviewTime(state,at),true);
   assert.equal(view.currentMode(state,bands(),at),'accu_uit');
   assert.equal(view.modeAtTime(bands(),new Date(end)),'accu_uit');
-  assert.equal(state.attributes.planned_battery_mode_schedule.length,1);
   const stop = '2026-12-18T15:21:18+01:00';
   state.attributes.planned_battery_mode_windows[0].execute_until = stop;
-  state.attributes.planned_battery_mode_schedule.push({at:start,mode:'ontladen'},{at:stop,mode:'accu_uit'});
   assert.equal(view.isPreviewTime(state,at),false);
   assert.equal(view.currentMode(state,bands(),at),'ontladen');
   assert.equal(view.isPreviewTime(state,new Date(stop)),true);
@@ -601,7 +592,6 @@ for (const view of [card, mini]) {
   view.setConfig({planner_entity:'sensor.strategy'});
   view.miniRange = () => ({start:new Date(start), end:new Date('2099-12-18T17:00:00+01:00')});
   view._hass = {states:{'sensor.strategy':{state:'accu_uit', attributes:{
-    planned_battery_mode_schedule:[{at:start,mode:'ontladen'},{at:stop,mode:'accu_uit'}],
     planned_battery_mode_windows:[{start,end,execute_until:stop,mode:'ontladen'}]
   }}}};
   view.querySelector = selector => selector === '[data-tooltip]' ? tooltip : {addEventListener(){}};
@@ -625,6 +615,21 @@ for (const Type of [Card, Mini]) {
   const state={attributes:{estimated_hourly_home_demand:[{estimated_kwh:2}],estimated_hourly_solar_forecast:[{estimated_kw:3}]}};
   assert.deepEqual(view.forecastRows(state,'demand'),state.attributes.estimated_hourly_home_demand);
   assert.deepEqual(view.forecastRows(state,'solar'),state.attributes.estimated_hourly_solar_forecast);
+  // With their own sensors the series are read there, once, across all days.
+  const demand=[{start:'2026-12-28T20:00:00+01:00',end:'2026-12-28T21:00:00+01:00',estimated_kwh:.8}];
+  const day=(start,kwh)=>({state:'1',attributes:{quarters:[{start,kwh}]}});
+  view._hass={states:{'sensor.use_forecast':{state:'20',attributes:{estimated_hourly_home_demand:demand}},
+    'sensor.today':day('2026-12-28T23:45:00+01:00',.1),'sensor.tomorrow':day('2026-12-29T00:00:00+01:00',.2)}};
+  const lean={state:'accu_uit',attributes:{source_entities:{demand_forecast_sensor:'sensor.use_forecast',
+    solar_forecast_sensors:['sensor.today','sensor.tomorrow']}}};
+  assert.deepEqual(view.forecastRows(lean,'demand'),demand);
+  assert.deepEqual(view.forecastRows(lean,'solar').map(r=>[+new Date(r.start),+new Date(r.end),r.estimated_kwh]),[
+    [Date.parse('2026-12-28T23:45:00+01:00'),Date.parse('2026-12-29T00:00:00+01:00'),.1],
+    [Date.parse('2026-12-29T00:00:00+01:00'),Date.parse('2026-12-29T00:15:00+01:00'),.2]]);
+  view._hass.states['sensor.tomorrow'].state='unavailable';
+  assert.equal(view.forecastRows(lean,'solar').length,1);
+  view._hass={states:{}};
+  assert.deepEqual(view.forecastRows(lean,'demand'),[]);
 }
 global.CustomEvent=class {constructor(type,options){Object.assign(this,{type},options);}};
 for (const name of ['smart-energy-planner-card-editor','smart-energy-planner-mini-card-editor']) {

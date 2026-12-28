@@ -82,73 +82,60 @@ def _install_homeassistant_stubs() -> None:
 _install_homeassistant_stubs()
 
 from custom_components.smart_energy_planner.sensor import (
-    BatteryPlannerSensor,
     BatteryStrategySensor,
     CheapestPriceWindowStartSensor,
 )
 
 
-class BatteryRecorderAttributesTest(unittest.TestCase):
-    def test_large_forecasts_remain_live_but_fit_recorder_after_exclusions(self):
-        forecast = json.loads(
-            (Path(__file__).parent / "fixtures/battery_2026_09_24_cheap_solar.json")
-            .read_text(encoding="utf-8")
-        )
-        data = types.SimpleNamespace(
-            **forecast,
-            planner_kind="battery", score=70, source_status={}, source_errors=[],
-            current_price=0.30, price_spread=0.20,
-            next_window_start=None, next_window_end=None,
-            battery_min_profit_per_kwh=0.08, price_resolution="quarter_hourly",
-            rationale="Test forecast", battery_strategy="ontladen",
-            battery_energy_available_kwh=4.0, battery_remaining_capacity_kwh=4.0,
-            estimated_total_home_demand_kwh=12.0,
-            upcoming_export_price_windows=forecast["upcoming_energy_price_windows"],
-            estimated_battery_mode_windows=forecast["planned_battery_mode_windows"],
-            planned_battery_mode_schedule=[
-                {"at": window["start"], "mode": window["mode"]}
-                for window in forecast["planned_battery_mode_windows"]
-            ],
-        )
-        data.status='ready'
-        source=types.SimpleNamespace(state='12',attributes={
-            'status':'ready','forecast_generated_at':'2026-09-24T08:00:00+02:00',
-            'source_status':{'sensor.dishwasher':'ok'},'source_errors':[]})
-        coordinator = types.SimpleNamespace(data=data,
-            _config={'demand_forecast_sensor':'sensor.forecast',
-                     'solcast_tomorrow_sensor':{'entity_id':'sensor.sun_tomorrow'}},
-            hass=types.SimpleNamespace(states=types.SimpleNamespace(get=lambda entity:source)))
-        entry = types.SimpleNamespace(entry_id="battery-entry", title="Battery")
-        entities = [
-            BatteryStrategySensor(coordinator, entry),
-        ]
-        for entity in entities:
-            with self.subTest(sensor=type(entity).__name__):
-                live = entity.extra_state_attributes
-                self.assertEqual(live['status'],'ready')
-                self.assertEqual(live['source_entities']['solcast_tomorrow_sensor'],'sensor.sun_tomorrow')
-                self.assertEqual(live['demand_forecast_source']['status'],'ready')
-                for key in ('upcoming_energy_price_windows','estimated_hourly_solar_forecast'):
-                    self.assertEqual(live[key],forecast[key])
-                self.assertAlmostEqual(sum(w['estimated_kwh'] for w in live['estimated_hourly_home_demand']),
-                                       sum(w['estimated_kwh'] for w in forecast['estimated_hourly_home_demand']))
-                source.state='unknown'
-                source.attributes.update(status='waiting_for_demand_sources',source_errors=['dishwasher: insufficient_history'])
-                self.assertEqual(entity.extra_state_attributes['demand_forecast_source']['source_errors'],
-                                 ['dishwasher: insufficient_history'])
-                self.assertGreater(len(json.dumps(live).encode("utf-8")), 16384)
-                # Mirror Recorder's attribute-name exclusion, without changing
-                # the live state consumed by Lovelace and automations.
-                recorded = {
-                    key: value for key, value in live.items()
-                    if key not in entity._unrecorded_attributes
-                }
-                self.assertLess(len(json.dumps(recorded).encode("utf-8")), 16384)
-                self.assertEqual(recorded[entity._value_key], entity.native_value)
-                self.assertEqual(recorded["current_price"], 0.30)
-                for key in entity._unrecorded_attributes:
-                    self.assertIn(key, live)
+class BatteryStrategyAttributesTest(unittest.TestCase):
+    """The planner publishes its plan, not a second copy of the forecasts."""
 
+    def setUp(self):
+        self.forecast = json.loads(
+            (Path(__file__).parent / "fixtures/battery_2026_09_24_cheap_solar.json").read_text(encoding="utf-8"))
+        data = types.SimpleNamespace(
+            **self.forecast, status='ready', planner_kind="battery", source_status={'price_sensor': 'ok'},
+            source_errors=[], current_price=0.30, price_resolution="quarter_hourly", battery_strategy="ontladen")
+        self.states = {}
+        self.config = {'battery_soc_sensor': {'entity_id': 'sensor.soc'}, 'solcast_tomorrow_sensor': 'sensor.sun'}
+        coordinator = types.SimpleNamespace(
+            data=data, _config=self.config, config_entry=types.SimpleNamespace(entry_id='home'),
+            standby_soc=lambda *args: None, revoke_standby_soc=lambda *args: None)
+        self.entity = BatteryStrategySensor(coordinator, types.SimpleNamespace(entry_id="battery", title="Battery"))
+        self.entity.hass = types.SimpleNamespace(states=self.states)
+        self.entity._command_revoked = lambda: False
+        from custom_components.smart_energy_planner import sensor
+        registry = types.SimpleNamespace(
+            async_get_entity_id=lambda platform, domain, unique_id: f'{platform}.{unique_id}')
+        self.enterContext(patch.object(sensor.er, 'async_get', return_value=registry, create=True))
+
+    def test_forecasts_with_their_own_sensor_are_only_referred_to(self):
+        self.config.update(demand_forecast_sensor='sensor.use', solar_subentry_id='pv')
+        days = [f'sensor.home_solar_{day}' for day in ('today', 'tomorrow', 'day_after')]
+        self.states.update({day: object() for day in days})
+        live = self.entity.extra_state_attributes
+        self.assertEqual(live['source_entities'], {
+            'battery_soc_sensor': 'sensor.soc', 'demand_forecast_sensor': 'sensor.use', 'solar_forecast_sensors': days})
+        self.assertEqual(set(live), {
+            'status', 'battery_planner_engine', 'battery_planner_engine_reason', 'battery_plan_rejection_reasons',
+            'source_entities', 'source_status', 'source_errors', 'current_price', 'price_resolution',
+            'next_charge_window_start', 'next_discharge_window_start', 'battery_reserved_energy_kwh',
+            'planned_battery_mode_windows', 'upcoming_energy_price_windows'})
+        for key in ('upcoming_energy_price_windows', 'planned_battery_mode_windows'):
+            self.assertEqual(live[key], self.forecast[key])
+        recorded = {k: v for k, v in live.items() if k not in self.entity._unrecorded_attributes}
+        self.assertLess(len(json.dumps(recorded)), 2048)
+
+    def test_series_without_a_complete_sensor_of_their_own_stay_available(self):
+        self.config['solar_subentry_id'] = 'pv'
+        self.states['sensor.home_solar_today'] = object()
+        live = self.entity.extra_state_attributes
+        self.assertNotIn('solar_forecast_sensors', live['source_entities'])
+        self.assertEqual(live['estimated_hourly_solar_forecast'], self.forecast['estimated_hourly_solar_forecast'])
+        self.assertAlmostEqual(sum(w['estimated_kwh'] for w in live['estimated_hourly_home_demand']),
+                               sum(w['estimated_kwh'] for w in self.forecast['estimated_hourly_home_demand']))
+        del self.config['solar_subentry_id']
+        self.assertEqual(self.entity.extra_state_attributes['source_entities']['solcast_tomorrow_sensor'], 'sensor.sun')
 
 
 class BatteryStrategyBoundaryTest(unittest.IsolatedAsyncioTestCase):
@@ -375,7 +362,8 @@ class BatteryStrategyBoundaryTest(unittest.IsolatedAsyncioTestCase):
         state.state = '20'
         changed(types.SimpleNamespace(data={'new_state': state}))
         self.assertEqual(self.writes, ['accu_uit'])
-        self.assertEqual(self.entity.extra_state_attributes['planned_battery_mode_schedule'][0]['mode'], 'accu_uit')
+        self.assertEqual(self.entity.extra_state_attributes['planned_battery_mode_windows'], [])
+        self.assertEqual(self.entity.native_value, 'accu_uit')
         self.cancellations[0].assert_called_once()
         state.state = '21'
         changed(types.SimpleNamespace(data={'new_state': state}))

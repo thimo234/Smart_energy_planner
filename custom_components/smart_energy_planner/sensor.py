@@ -324,92 +324,6 @@ class CheapestPriceWindowStartSensor(PlannerSensor):
         return value if isinstance(value, dict) else {}
 
 
-class BatteryPlannerSensor(PlannerSensor):
-    """Battery planner sensor with battery-only attributes."""
-
-    # Keep forecast series available to cards and automations, but do not
-    # duplicate the entire changing forecast in Recorder on every update.
-    _unrecorded_attributes = frozenset(
-        {
-            "upcoming_energy_price_windows",
-            "upcoming_export_price_windows",
-            "estimated_battery_mode_windows",
-            "estimated_hourly_home_demand",
-            "estimated_hourly_solar_forecast",
-            "planned_battery_mode_schedule",
-            "planned_battery_mode_windows",
-        }
-    )
-
-    def __init__(self, *args, **kwargs) -> None:
-        super().__init__(*args, **kwargs)
-
-    @property
-    def extra_state_attributes(self) -> dict[str, str | float | int | None]:
-        data: PlannerResult = self.coordinator.data
-        return super().extra_state_attributes | {
-            "current_price": data.current_price,
-            "price_spread": data.price_spread,
-            "next_cheap_window_start": data.next_window_start,
-            "next_cheap_window_end": data.next_window_end,
-            "battery_planner_engine": getattr(data, "battery_planner_engine", None),
-            "battery_planner_engine_reason": getattr(data, "battery_planner_engine_reason", "disabled"),
-            "battery_plan_rejection_reasons": list(getattr(data, "battery_plan_rejection_reasons", ())),
-            "battery_soc_percent": getattr(data, "battery_soc_percent", None),
-            "battery_total_energy_kwh": getattr(data, "battery_total_energy_kwh", 0.0),
-            "battery_energy_available_kwh": getattr(data, "battery_energy_available_kwh", 0.0),
-            "battery_remaining_capacity_kwh": getattr(data, "battery_remaining_capacity_kwh", 0.0),
-            "next_charge_opportunity_start": getattr(data, "next_charge_opportunity_start", None),
-            "next_charge_window_start": getattr(data, "next_charge_window_start", None),
-            "next_charge_window_end": getattr(data, "next_charge_window_end", None),
-            "next_charge_window_hours": getattr(data, "next_charge_window_hours", 0.0),
-            "following_charge_window_start": getattr(data, "following_charge_window_start", None),
-            "following_charge_window_end": getattr(data, "following_charge_window_end", None),
-            "following_charge_window_hours": getattr(data, "following_charge_window_hours", 0.0),
-            "next_discharge_window_start": getattr(data, "next_discharge_window_start", None),
-            "next_discharge_window_end": getattr(data, "next_discharge_window_end", None),
-            "next_discharge_window_hours": getattr(data, "next_discharge_window_hours", 0.0),
-            "next_idle_window_start": getattr(data, "next_idle_window_start", None),
-            "current_relevant_battery_window_start": getattr(
-                data, "current_relevant_battery_window_start", None
-            ),
-            "current_relevant_battery_window_end": getattr(data, "current_relevant_battery_window_end", None),
-            "current_relevant_battery_window_mode": getattr(data, "current_relevant_battery_window_mode", None),
-            "current_relevant_battery_window_expected_demand_kwh": getattr(
-                data, "current_relevant_battery_window_expected_demand_kwh", 0.0
-            ),
-            "current_relevant_battery_window_expected_solar_kwh": getattr(
-                data, "current_relevant_battery_window_expected_solar_kwh", 0.0
-            ),
-            "battery_charge_cycle_active": getattr(data, "battery_charge_cycle_active", False),
-            "battery_discharge_cycle_active": getattr(data, "battery_discharge_cycle_active", False),
-            "home_demand_until_next_charge_kwh": getattr(data, "home_demand_until_next_charge_kwh", 0.0),
-            "battery_reserved_energy_kwh": getattr(data, "battery_reserved_energy_kwh", 0.0),
-            "battery_no_charge_min_soc_percent": getattr(data, "battery_no_charge_min_soc_percent", 20.0),
-            "battery_no_charge_reserve_active": getattr(data, "battery_no_charge_reserve_active", False),
-            "battery_energy_available_for_discharge_kwh": getattr(
-                data, "battery_energy_available_for_discharge_kwh", 0.0
-            ),
-            "battery_exportable_energy_kwh": getattr(data, "battery_exportable_energy_kwh", 0.0),
-            "battery_room_needed_for_solar_kwh": getattr(data, "battery_room_needed_for_solar_kwh", 0.0),
-            "battery_charge_hours_needed_total": getattr(data, "battery_charge_hours_needed_total", 0.0),
-            "battery_full_discharge_hours": getattr(data, "battery_full_discharge_hours", 0.0),
-            "next_high_price_window_start": getattr(data, "next_high_price_window_start", None),
-            "next_high_price_window_price": getattr(data, "next_high_price_window_price", None),
-            "battery_min_profit_per_kwh": data.battery_min_profit_per_kwh,
-            "upcoming_energy_price_windows": getattr(data, "upcoming_energy_price_windows", []),
-            "current_export_price": getattr(data, "current_export_price", None),
-            "upcoming_export_price_windows": getattr(data, "upcoming_export_price_windows", None) or [],
-            "estimated_battery_mode_windows": getattr(data, "estimated_battery_mode_windows", None) or [],
-            "estimated_hourly_home_demand": _hourly_demand(getattr(data, "estimated_hourly_home_demand", [])),
-            "estimated_hourly_solar_forecast": getattr(data, "estimated_hourly_solar_forecast", []),
-            "planned_battery_mode_schedule": getattr(data, "planned_battery_mode_schedule", []),
-            "planned_battery_mode_windows": getattr(data, "planned_battery_mode_windows", []),
-            "price_resolution": data.price_resolution,
-            "rationale": data.rationale,
-        }
-
-
 class DemandForecastSensor(PlannerSensor):
     """Full-horizon, versioned demand input for a separately configured battery."""
 
@@ -458,23 +372,56 @@ def _configured_source_entity(coordinator, key):
     return value.get('entity_id') if isinstance(value, dict) else value
 
 
-class BatteryStrategySensor(BatteryPlannerSensor):
-    """Battery strategy sensor with ENUM device class for automation state picker."""
+class BatteryStrategySensor(PlannerSensor):
+    """Battery command, its plan and the reason; forecasts stay in their own sensors."""
 
     _attr_device_class = "enum"
     _attr_options = _BATTERY_STRATEGY_OPTIONS
+    # Live for the cards, but not copied into Recorder on every update.
+    _unrecorded_attributes = frozenset({
+        "upcoming_energy_price_windows", "planned_battery_mode_windows",
+        "estimated_hourly_home_demand", "estimated_hourly_solar_forecast",
+    })
 
     @property
     def extra_state_attributes(self):
         resumed = self._resumed_command()
         if resumed is not None:
             return {"status": "resuming_after_restart", "resumed_until": resumed.until.isoformat(),
-                    "planned_battery_mode_windows": [], "planned_battery_mode_schedule": []}
+                    "planned_battery_mode_windows": []}
         if not getattr(self.coordinator, "last_update_success", True) or not self.available:
-            return {"status": "refresh_failed", "planned_battery_mode_windows": [], "planned_battery_mode_schedule": []}
+            return {"status": "refresh_failed", "planned_battery_mode_windows": []}
         if self._command_revoked():
-            return {"status": self._stop_status, "planned_battery_mode_windows": [],
-                    "planned_battery_mode_schedule": [dict(at=self._stopped_at, mode="accu_uit")]}
+            return {"status": self._stop_status, "stopped_at": self._stopped_at, "planned_battery_mode_windows": []}
+        data: PlannerResult = self.coordinator.data
+        sources = self._source_entities()
+        attributes = {
+            "status": getattr(data, "status", None),
+            "battery_planner_engine": getattr(data, "battery_planner_engine", None),
+            "battery_planner_engine_reason": getattr(data, "battery_planner_engine_reason", "disabled"),
+            "battery_plan_rejection_reasons": list(getattr(data, "battery_plan_rejection_reasons", ())),
+            "source_entities": sources,
+            "source_status": data.source_status,
+            "source_errors": data.source_errors,
+            "current_price": data.current_price,
+            "price_resolution": data.price_resolution,
+            "next_charge_window_start": getattr(data, "next_charge_window_start", None),
+            "next_discharge_window_start": getattr(data, "next_discharge_window_start", None),
+            "battery_reserved_energy_kwh": getattr(data, "battery_reserved_energy_kwh", 0.0),
+            "planned_battery_mode_windows": getattr(data, "planned_battery_mode_windows", []),
+            # Not a copy of the price sensor: also keeps yesterday's prices and
+            # the horizon beyond the last published price.
+            "upcoming_energy_price_windows": getattr(data, "upcoming_energy_price_windows", []),
+        }
+        # Only without a forecast sensor of its own is this the sole source.
+        if "demand_forecast_sensor" not in sources:
+            attributes["estimated_hourly_home_demand"] = _hourly_demand(
+                getattr(data, "estimated_hourly_home_demand", []))
+        if "solar_forecast_sensors" not in sources:
+            attributes["estimated_hourly_solar_forecast"] = getattr(data, "estimated_hourly_solar_forecast", [])
+        return attributes
+
+    def _source_entities(self) -> dict:
         keys = ('price_sensor', 'export_price_sensor', 'solcast_today_sensor',
                 'solcast_tomorrow_sensor', 'solar_energy_sensor', 'total_energy_sensor', 'demand_forecast_sensor',
                 'battery_soc_sensor')
@@ -483,23 +430,14 @@ class BatteryStrategySensor(BatteryPlannerSensor):
         if getattr(self.coordinator, '_config', {}).get('solar_subentry_id'):
             sources.pop('solcast_today_sensor', None)
             sources.pop('solcast_tomorrow_sensor', None)
-        attributes = super().extra_state_attributes | {
-            'status': getattr(self.coordinator.data, 'status', None),
-            'source_entities': sources,
-        }
-        source = sources.get('demand_forecast_sensor')
-        hass = getattr(self.coordinator, 'hass', None)
-        state = hass.states.get(source) if source and hass else None
-        if source:
-            details = state.attributes if state else {}
-            attributes['demand_forecast_source'] = {
-                'entity_id': source, 'state': state.state if state else 'missing',
-                'status': details.get('status'),
-                'forecast_generated_at': details.get('forecast_generated_at'),
-                'source_status': details.get('source_status', {}),
-                'source_errors': details.get('source_errors', []),
-            }
-        return attributes
+            registry = er.async_get(self.hass)
+            entry_id = self.coordinator.config_entry.entry_id
+            solar = [registry.async_get_entity_id("sensor", DOMAIN, f"{entry_id}_solar_{day}")
+                     for day in ("today", "tomorrow", "day_after")]
+            # A disabled day would leave a gap in the graph; publish the series then.
+            if all(entity_id and self.hass.states.get(entity_id) for entity_id in solar):
+                sources["solar_forecast_sensors"] = solar
+        return sources
 
     def __init__(
         self,

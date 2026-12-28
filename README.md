@@ -235,7 +235,7 @@ duration can shorten blocks as before; increasing it never extends a locked bloc
 - `sensor.smart_energy_planner_recommendation`
 - `sensor.smart_energy_planner_battery_strategy`
 
-The sensors also expose extra attributes such as the next cheap window, the price spread for the current day, and the solar production forecast used by the planner.
+The strategy sensor exposes the plan, its reason and the names of its source sensors. Forecast series stay in the solar and consumption forecast sensors.
 
 For Solcast, the planner works best with the sensor that exposes today's forecast total plus `detailedHourly`.
 Battery strategy values:
@@ -356,10 +356,9 @@ the executable plan: it does not change today's command, cycle state or reserve.
 It is recalculated and replaced when actual prices arrive. A flat estimate cannot
 identify tomorrow's cheapest hour or prove profitable grid arbitrage by itself.
 
-The strategy sensor exposes `current_export_price` and
-`upcoming_export_price_windows` for the effective export tariffs, and
-`estimated_battery_mode_windows` for the provisional schedule. The card marks
-the latter as a forecast; automations should keep using the strategy state.
+In `planned_battery_mode_windows` only the part of a window before
+`execute_until` is a command; the card marks the rest as a forecast.
+Automations should keep using the strategy state.
 
 The integration includes a custom Lovelace card that shows the upcoming energy
 price as a stepped graph, the expected home demand as a dotted line, and the
@@ -377,9 +376,9 @@ Then add the card:
 In either visual card editor, choose your battery planner device under
 **Smart Energy Planner**. You do not need to select the Battery Strategy sensor
 or individual forecast sensors. Configure those sources in the battery planner.
-Battery Strategy exposes the complete price, solar and demand series used by the
-plan, plus `status`, `source_entities` and `demand_forecast_source` diagnostics.
-Copy its full state and attributes when sharing a planning problem.
+Battery Strategy exposes the price series, the plan, `status` and
+`source_entities`. Download the integration diagnostics when sharing a planning
+problem; they contain the inputs and the resulting plan.
 
 ```yaml
 type: custom:smart-energy-planner-card
@@ -390,8 +389,9 @@ planner_device: YOUR_BATTERY_PLANNER_DEVICE_ID
 The cards find the Battery Strategy sensor on `planner_device` using Home
 Assistant's entity registry. Existing cards using `planner_entity` still work
 without changes. Old separate price/forecast selections are ignored. The card reads
-`upcoming_energy_price_windows`, `estimated_hourly_home_demand`, and
-`planned_battery_mode_schedule` from that selected planner entity. By default
+`upcoming_energy_price_windows` and `planned_battery_mode_windows` from that
+planner entity, and both forecasts from the sensors in its `source_entities`.
+Only without such a sensor does the planner publish the series itself. By default
 the graph opens one hour before the current slot and continues to the last
 known energy price. Scroll left for earlier prices from today. The rolling mini
 card retains known prices across midnight while the planner is running.

@@ -10,7 +10,7 @@ const PLANNER_DEVICE_FIELD = '<label>Smart Energy Planner <select data-planner-d
 
 function isBatteryStrategy(state) {
   const attrs = state?.attributes;
-  return typeof attrs?.battery_strategy === 'string' && !!attrs.source_entities;
+  return Array.isArray(attrs?.planned_battery_mode_windows) && !!attrs.source_entities;
 }
 
 function plannerDevices(hass) {
@@ -38,7 +38,7 @@ class SmartEnergyPlannerCard extends HTMLElement {
     const plannerEntity = states.find((entityId) => {
       const attributes = hass.states[entityId]?.attributes || {};
       return (
-        Array.isArray(attributes.planned_battery_mode_schedule)
+        Array.isArray(attributes.planned_battery_mode_windows)
         && Array.isArray(attributes.upcoming_energy_price_windows)
       );
     });
@@ -113,6 +113,7 @@ class SmartEnergyPlannerCard extends HTMLElement {
     this._hass = hass;
     if (!this._cardConnected) { this.render(); return; }
     const current = this.readyPlannerState();
+    const shown = this.displayKey(current);
     if (previousSources !== this.historyEntityIds().join(',')) {
       this._historyKey = undefined;
       this._historyGeneration = (this._historyGeneration || 0) + 1;
@@ -120,13 +121,13 @@ class SmartEnergyPlannerCard extends HTMLElement {
       this._historyUntil = undefined;
       this._historyError = false;
       this._powerCache?.clear();
+      this._displayKey = shown;
       this.render();
       this.refreshHistory();
       return;
     }
     // Rebuild only for something the viewer can see. The planner also updates
     // running counters twice a minute; those wait for the regular refresh.
-    const shown = this.displayKey(current);
     if (shown !== this._displayKey) {
       this._displayKey = shown;
       this.render();
@@ -142,7 +143,9 @@ class SmartEnergyPlannerCard extends HTMLElement {
     return JSON.stringify([
       !!state, state?.state, attributes.status, attributes.battery_planner_engine_reason,
       attributes.battery_planner_engine, attributes.battery_plan_rejection_reasons,
-      Math.round(attributes.battery_soc_percent), Math.floor(Date.now() / 900000),
+      Math.round(this._hass?.states?.[attributes.source_entities?.battery_soc_sensor]?.state),
+      Math.floor(Date.now() / 900000),
+      ...['demand', 'solar'].map(kind => this.forecastStates(state, kind).length),
       list('planned_battery_mode_windows').map(w => [w.mode, quarter(w.end)]),
       list('upcoming_energy_price_windows').length,
       quarter(list('upcoming_energy_price_windows').at(-1)?.end),
@@ -541,7 +544,6 @@ class SmartEnergyPlannerCard extends HTMLElement {
         }
       });
     };
-    collectEnd(plannerState?.attributes?.estimated_hourly_home_demand);
     collectEnd(demandState?.attributes?.estimated_hourly_home_demand);
     collectEnd(this.forecastRows(plannerState, 'solar'));
     collectEnd(this.forecastRows(plannerState, 'demand'));
@@ -1105,30 +1107,43 @@ class SmartEnergyPlannerCard extends HTMLElement {
     return intervals.length ? Math.min(...intervals) : 60 * 60 * 1000;
   }
 
+  // The forecasts live in their own sensors; the planner only names them.
+  forecastStates(plannerState, kind) {
+    const configured = this.config?.[kind === 'demand' ? 'demand_entity' : 'solar_forecast_entity'];
+    const sources = plannerState?.attributes?.source_entities;
+    const ids = configured ? [configured]
+      : kind === 'demand' ? [sources?.demand_forecast_sensor] : sources?.solar_forecast_sensors;
+    return (ids || []).map(id => this._hass?.states?.[id])
+      .filter(state => state && !['unknown', 'unavailable'].includes(state.state));
+  }
+
   forecastRows(plannerState, kind) {
-    const key = kind === 'demand' ? 'demand_entity' : 'solar_forecast_entity';
     const attr = kind === 'demand' ? 'estimated_hourly_home_demand' : 'estimated_hourly_solar_forecast';
-    const state = this.config?.[key] ? this._hass?.states?.[this.config[key]] : plannerState;
-    if (!state || ['unknown', 'unavailable'].includes(state.state)) return [];
-    const attrs = state.attributes || {};
-    if (Array.isArray(attrs[attr])) return attrs[attr];
-    if (kind !== 'solar') return [];
-    const raw = attrs.detailedForecast || attrs.detailedHourly;
-    if (!Array.isArray(raw)) return [];
-    return raw.map(slot => {
-      const start = this.parseDate(slot.period_start || slot.start);
-      const end = this.parseDate(slot.period_end || slot.end)
-        || (start && new Date(+start + (attrs.detailedForecast ? 1800000 : 3600000)));
-      const kw = this.parseNumber(slot.pv_estimate);
-      return start && end && end > start
-        ? {start: start.toISOString(), end: end.toISOString(), estimated_kw: kw} : null;
-    }).filter(Boolean);
+    const states = this.forecastStates(plannerState, kind);
+    // Without a forecast sensor of its own, the planner publishes the series.
+    return (states.length ? states : [plannerState]).flatMap(state => {
+      const attrs = state?.attributes || {};
+      if (Array.isArray(attrs[attr])) return attrs[attr];
+      if (kind !== 'solar') return [];
+      if (Array.isArray(attrs.quarters)) {
+        return attrs.quarters.map(({start, kwh}) => ({start, end:new Date(+new Date(start) + 900000).toISOString(), estimated_kwh:kwh}));
+      }
+      const raw = attrs.detailedForecast || attrs.detailedHourly;
+      if (!Array.isArray(raw)) return [];
+      return raw.map(slot => {
+        const start = this.parseDate(slot.period_start || slot.start);
+        const end = this.parseDate(slot.period_end || slot.end)
+          || (start && new Date(+start + (attrs.detailedForecast ? 1800000 : 3600000)));
+        const kw = this.parseNumber(slot.pv_estimate);
+        return start && end && end > start
+          ? {start: start.toISOString(), end: end.toISOString(), estimated_kw: kw} : null;
+      }).filter(Boolean);
+    });
   }
 
   extractDemandPoints(plannerState, demandState, horizonStart, horizonEnd) {
-    const raw = this.config?.demand_entity ? this.forecastRows(plannerState, 'demand')
-      : (plannerState?.attributes?.estimated_hourly_home_demand?.length
-        ? plannerState.attributes.estimated_hourly_home_demand : demandState?.attributes?.estimated_hourly_home_demand);
+    const own = this.forecastRows(plannerState, 'demand');
+    const raw = own.length ? own : demandState?.attributes?.estimated_hourly_home_demand;
     if (!Array.isArray(raw) || !raw.length) {
       return [];
     }
@@ -1240,18 +1255,22 @@ class SmartEnergyPlannerCard extends HTMLElement {
     return filled.sort((left, right) => left.time - right.time);
   }
 
+  planWindows(plannerState) {
+    const windows = plannerState?.attributes?.planned_battery_mode_windows;
+    return (Array.isArray(windows) ? windows : []).map(row => ({mode:row?.mode,
+      start:this.parseDate(row?.start), end:this.parseDate(row?.end), until:this.parseDate(row?.execute_until)}))
+      .filter(w => w.start && w.end && w.until && w.mode && w.mode !== 'accu_uit');
+  }
+
   previewWindows(plannerState) {
-    const attrs = plannerState?.attributes || {};
-    const previews = [];
-    const add = (row, estimated) => {
-      const start = this.parseDate(row?.start), end = this.parseDate(row?.end);
-      const until = estimated ? start : this.parseDate(row?.execute_until);
-      if (!start || !end || !until || until < start || until >= end || !row.mode) return;
-      if (estimated || row.mode !== 'accu_uit') previews.push({start:until, end, mode:row.mode});
-    };
-    if (Array.isArray(attrs.planned_battery_mode_windows)) attrs.planned_battery_mode_windows.forEach(w => add(w, false));
-    if (Array.isArray(attrs.estimated_battery_mode_windows)) attrs.estimated_battery_mode_windows.forEach(w => add(w, true));
-    return previews;
+    return this.planWindows(plannerState).filter(w => w.until >= w.start && w.until < w.end)
+      .map(w => ({start:w.until, end:w.end, mode:w.mode}));
+  }
+
+  // Only the released part of a window is a command; a following command wins.
+  commandSchedule(plannerState) {
+    return this.planWindows(plannerState).filter(w => w.until > w.start).sort((a,b) => a.start - b.start)
+      .flatMap(w => [{at:w.start, mode:w.mode}, {at:w.until, mode:'accu_uit'}]);
   }
 
   isPreviewTime(plannerState, time, bands) {
@@ -1260,17 +1279,14 @@ class SmartEnergyPlannerCard extends HTMLElement {
   }
 
   extractModeSchedule(plannerState, horizonStart, horizonEnd) {
-    const raw = plannerState?.attributes?.planned_battery_mode_schedule;
-    const commands = (Array.isArray(raw) ? raw : [])
-      .map(item => ({at:this.parseDate(item?.at), mode:String(item?.mode || 'accu_uit')}))
-      .filter(item => item.at).sort((a,b) => a.at - b.at);
+    const commands = this.commandSchedule(plannerState);
     const previews = this.previewWindows(plannerState);
     // Split on exact boundaries, including partial releases. A command always wins.
     const times = new Set([+horizonStart, +horizonEnd]);
     const include = t => { if (t > horizonStart && t < horizonEnd) times.add(+t); };
     commands.forEach(c => include(c.at));
     previews.forEach(w => { include(w.start); include(w.end); });
-    let mode = Array.isArray(raw) ? this.currentMode(plannerState, [], horizonStart) : String(plannerState?.state || 'accu_uit');
+    let mode = 'accu_uit';
     let index = 0;
     return [...times].sort((a,b) => a-b).map(t => {
       while (index < commands.length && commands[index].at <= t) mode = commands[index++].mode;
@@ -1420,12 +1436,7 @@ class SmartEnergyPlannerCard extends HTMLElement {
       return activeMode;
     }
 
-    const attributes = plannerState?.attributes || {};
-    return String(
-      attributes.current_relevant_battery_window_mode
-        || attributes.battery_strategy
-        || "accu_uit",
-    );
+    return String(plannerState?.state || "accu_uit");
   }
 
   modeAtTime(modeBands, time) {

@@ -1,5 +1,11 @@
 # Eisen aan de accuplanner
 
+## Geen dubbele gegevens in de planner-sensor (28 december 2026, 0.2.64)
+
+Eis van de gebruiker: haal zo veel mogelijk dubbele en overbodige gegevens uit de planner-sensor; de kaarten kunnen zon en verbruik bij de prognosesensoren halen.
+
+Geïmplementeerd: van de ruim 55 attributen blijven er veertien over: status en reden, bronnen en hun fouten, huidige prijs, prijsresolutie, volgende laad- en ontlaadstart, gereserveerde energie, het plan en de prijzen. De kaarten lezen zon en verbruik uit de sensoren in `source_entities` en leiden de opdrachten af uit `planned_battery_mode_windows`. Alleen zonder eigen prognosesensor publiceert de planner die reeks nog zelf. De prijzen blijven, want de prijssensor bewaart gisteren niet en kent geen horizon na de laatste prijs. De meeste weggelaten waarden staan nog in de diagnosedownload.
+
 ## Knoppen, winstsensor en dubbele verbruikssensor weg (28 december 2026, 0.2.63)
 
 Eis van de gebruiker: de accuknoppen Planning goedkeuren, Volgend plan en Restlading vrijgeven mogen weg, net als de sensoren Estimated Home Demand Today en Battery Profit Total van de accu.
