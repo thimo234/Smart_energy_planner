@@ -89,6 +89,18 @@ class WeatherHistoryTest(unittest.TestCase):
         self.states['weather.other'] = reading(NOW + HOUR, 20)
         self.assertEqual(self.inputs(NOW + HOUR)[0], {})
 
+    def test_solar_weather_completes_missed_hours_without_entering_the_store(self):
+        self.rows[WEATHER] = [reading(NOW - HOUR, 7), reading(NOW, 9)]
+        past = {NOW - 2*HOUR: 3., NOW - HOUR: 20.}
+        self.c.shared_sources = SimpleNamespace(solar=SimpleNamespace(
+            past_temperatures=AsyncMock(return_value=past)))
+        observed, combined, sources = self.inputs()
+        self.assertEqual(observed, {NOW - 2*HOUR: 3., NOW - HOUR: 7})
+        self.assertEqual(combined[NOW - 2*HOUR], 3.)
+        self.assertEqual(sources['temperature_hours_completed'], 1)
+        data, = self.storage.values()
+        self.assertEqual(json.loads(data), {(NOW - HOUR).isoformat(): 7})
+
     def test_reject_stale_future_misaligned_and_corrupt_temperatures(self):
         self.rows[WEATHER] = [reading(NOW - HOUR, 7), reading(NOW, 9)]
         self.inputs()

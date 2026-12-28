@@ -198,5 +198,23 @@ class ArchiveTest(unittest.IsolatedAsyncioTestCase):
         source._responses.assert_not_awaited()
 
 
+    async def test_past_temperatures_refresh_daily_and_survive_failure(self):
+        source = self.source(solar_energy_sensor='sensor.pv')
+        t = int(START.timestamp())
+        source._request = AsyncMock(return_value={'hourly': {
+            'time': [t-7200, t-3600, t, t+3600], 'temperature_2m': [4., None, 6., 7.]}})
+        two = START - timedelta(hours=2)
+        # Missing values and the current or future hours are never history.
+        self.assertEqual(await source.past_temperatures(START + timedelta(minutes=20)), {two: 4.})
+        self.assertEqual(await source.past_temperatures(START + timedelta(hours=1)), {two: 4., START: 6.})
+        self.assertEqual(source._request.await_count, 1)
+        source._request.side_effect = TimeoutError
+        with self.assertLogs(solar_source._LOGGER, 'WARNING'):
+            kept = await source.past_temperatures(START + timedelta(hours=25))
+        self.assertEqual(kept[START], 6.)
+        await source.past_temperatures(START + timedelta(hours=25, minutes=15))
+        self.assertEqual(source._request.await_count, 2)
+
+
 if __name__ == '__main__':
     unittest.main()

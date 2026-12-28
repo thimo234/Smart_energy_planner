@@ -112,6 +112,13 @@ async def async_weather_inputs(coordinator, now):
         await cache.async_update(hass, now_utc, current_hour, live)
         observed = cache.observed
         sources['history'] = cache.recorder_error or ('ok' if observed else 'insufficient_coverage')
+        # One missed hour would discard a whole day of learning. Own readings
+        # win; the solar weather source only completes them, never the store.
+        solar = getattr(getattr(coordinator, 'shared_sources', None), 'solar', None)
+        if solar:
+            past = await solar.past_temperatures(now)
+            sources['temperature_hours_completed'] = len(past.keys() - observed.keys())
+            observed = {**past, **observed}
         if cache.storage_error:
             sources['history_storage'] = cache.storage_error
         if state is None or state.state in ('unknown', 'unavailable') or not state.attributes:

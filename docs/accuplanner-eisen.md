@@ -1,5 +1,13 @@
 # Eisen aan de accuplanner
 
+## Verbruiksprognose volgt de buitentemperatuur (28 december 2026, 0.2.57)
+
+Eis van de gebruiker: kijk of de verbruiksprognose beter kan.
+
+Oorzaak: de bestaande temperatuurkoppeling werd nooit actief. Eén gemist uur keurt een hele dag af, zodat het minimum van 21 dagen binnen het venster van 28 dagen niet haalbaar was. Geïmplementeerd: het weer van het zonneapparaat vult dagelijks de ontbrekende buitentemperaturen van de laatste 28 dagen aan. Eigen metingen gaan voor en de aanvulling komt niet in de opslag. Zonder zonneapparaat verandert er niets. De controle die bepaalt of temperatuur per meter mag meedoen, blijft gelijk.
+
+Nagerekend over 319 dagen: in november tot en met maart daalt de dagfout van 5,3 naar 3,9 kWh; in de overige maanden blijft die 4,8 kWh. Zelfs met een perfecte warmtepompprognose blijft ongeveer 3,7 kWh over, door wisselend gebruik in huis. Een nieuw model gaf in de winter geen winst en is daarom niet toegevoegd.
+
 ## Stabielere en zelflerende zonneprognose (28 december 2026, 0.2.56)
 
 Eisen van de gebruiker: de zonneprognose moet beter en stabieler, zodat de planning niet steeds verandert. Neem bewolking, zonkracht, helderheid en de hoek van de zon mee, met een zelflerende factor op al die punten.

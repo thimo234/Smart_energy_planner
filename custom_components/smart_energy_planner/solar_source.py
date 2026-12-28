@@ -165,6 +165,8 @@ class SolarSource:
         self.clock = None
         self.history_slot = None
         self.archive_day = None
+        self.temperatures = {}
+        self.temperature_slot = None
 
     def restore(self, saved):
         if saved and saved.get('signature') == self.signature:
@@ -226,20 +228,44 @@ class SolarSource:
     def close(self):
         self.closed = True
 
-    async def _responses(self, url, params, seconds=30):
+    async def _request(self, url, params, seconds):
         from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
-        session = async_get_clientsession(self.hass)
-        responses = []
         async with asyncio.timeout(seconds):
-            for roof in self.roofs:
-                async with session.get(url, params=params(roof), allow_redirects=False) as response:
-                    response.raise_for_status()
-                    responses.append((roof, await response.json()))
-        return responses
+            async with async_get_clientsession(self.hass).get(
+                    url, params=params, allow_redirects=False) as response:
+                response.raise_for_status()
+                return await response.json()
+
+    async def _responses(self, url, params, seconds=30):
+        async with asyncio.timeout(seconds):
+            return [(roof, await self._request(url, params(roof), seconds)) for roof in self.roofs]
 
     async def fetch(self):
         return pv.combine(await self._responses(URL, lambda roof: pv.query(*self.location, roof)), self.location)
+
+    async def past_temperatures(self, now):
+        """Hourly outdoor °C of the last 28 days, to complete missed measurements.
+
+        Refreshed once a day; a failure keeps the previous values and is
+        retried the next hour.
+        """
+        hour = int(now.timestamp()) // pv.HOUR
+        if self.temperature_slot is None or hour >= self.temperature_slot:
+            self.temperature_slot = hour + 1
+            try:
+                query = dict(latitude=self.location[0], longitude=self.location[1], hourly='temperature_2m',
+                             timeformat='unixtime', past_days=28, forecast_days=1)
+                data = (await self._request(URL, query, 10))['hourly']
+                rows = {datetime.fromtimestamp(t, timezone.utc): value
+                        for t, value in zip(data['time'], data['temperature_2m'], strict=True)
+                        if isinstance(value, (int, float)) and -80 <= value <= 60}
+                if rows:
+                    self.temperatures = rows
+                    self.temperature_slot = hour + 24
+            except Exception as exc:
+                _LOGGER.warning('Past temperatures unavailable (%s)', type(exc).__name__)
+        return {t: value for t, value in self.temperatures.items() if t.timestamp() < hour*pv.HOUR}
 
     async def learn_archive(self, now):
         """Learn once from past forecasts and the existing meter history.
