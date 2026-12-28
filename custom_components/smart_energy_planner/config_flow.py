@@ -26,7 +26,7 @@ from .const import (PLANNER_KIND_HOUSEHOLD, SHARED_SOURCE_KEYS,
 from .solar_source import reference as solcast_reference
 from .household import (adoption_conflicts, child_data, is_self_forecast, legacy_available, merged_data,
                         PRICE_WINDOW_MEMBERS, SOLAR_MIGRATED, price_window_members, price_window_source_retired,
-                        CONF_HOME_CONSUMPTION_ENERGY_SENSOR, DEMAND_SETTINGS, household_overview, solar_device)
+                        CONF_HOME_CONSUMPTION_ENERGY_SENSOR, DEMAND_SETTINGS, household_overview, price_device, solar_device)
 
 
 def _build_household_schema(hass, data=None):
@@ -557,8 +557,19 @@ def _prepare_demand_meters(hass, data, *, household=False, previous=()):
     return None
 
 
-class PlannerSubentryFlow(ConfigSubentryFlow):
-    """Add, explicitly adopt, or reconfigure a planner under its household."""
+# A household has at most one of each; Home Assistant then hides the add button.
+SINGLE_DEVICES = {'solar': solar_device, 'prices': price_device}
+
+
+class DeviceForms:
+    """Forms shared by adding a device and editing it from the household options.
+
+    Home Assistant uses one list for the add buttons and the edit icons, so a
+    device without an add button cannot be edited through its own icon.
+    """
+
+    _editing = None
+    _device_step = 'configure'
 
     def _solar_schema(self, data):
         fields = {vol.Required(CONF_PLANNER_NAME, default=data.get(CONF_PLANNER_NAME, 'Zonneprognose')):
@@ -585,10 +596,69 @@ class PlannerSubentryFlow(ConfigSubentryFlow):
         return meters
 
     def _offline_meter(self, key):
-        editing = getattr(self, '_editing', None)
-        meter = _normalize_selector_value(editing.data.get(key)) if editing else None
+        meter = _normalize_selector_value(self._editing.data.get(key)) if self._editing else None
         state = self.hass.states.get(meter) if meter else None
         return meter if state is None or state.state in ('unknown', 'unavailable') else None
+
+    @staticmethod
+    def _price_schema(data):
+        def amount(low):
+            return selector.NumberSelector(selector.NumberSelectorConfig(
+                min=low, max=1, step='any', unit_of_measurement='€/kWh', mode=selector.NumberSelectorMode.BOX))
+        tax = data.get('price_energy_tax')
+        return vol.Schema({
+            vol.Required(CONF_PLANNER_NAME, default=data.get(CONF_PLANNER_NAME, 'Stroomprijzen')):
+                selector.TextSelector(),
+            vol.Required('price_markup', default=data.get('price_markup', 0.02)): amount(0),
+            vol.Required('price_feed_in', default=data.get('price_feed_in', 0)): amount(-1),
+            # A suggestion, not a default: clearing it restores the statutory rate.
+            vol.Optional('price_energy_tax', description={'suggested_value': tax}): amount(0),
+        })
+
+    async def _configure_prices(self, user_input):
+        if user_input is None:
+            current = self._editing.data if self._editing else {}
+            return self.async_show_form(step_id=self._device_step, data_schema=self._price_schema(current))
+        data = {key: value for key, value in user_input.items() if value is not None}
+        return self._finish_device(data.get(CONF_PLANNER_NAME) or 'Stroomprijzen', data)
+
+    async def _configure_solar(self, user_input):
+        errors = {}
+        if user_input is not None:
+            data = _normalize_selector_values(user_input)
+            meter = data.get(CONF_SOLAR_ENERGY_SENSOR)
+            if data.get('pv_count') not in range(1, 9):
+                errors['base'] = 'pv_count_invalid'
+            elif meter not in self._solar_meters():
+                errors['base'] = 'unsupported_energy_meter'
+            else:
+                settings = {k: data[k] for k in (CONF_PLANNER_NAME, 'pv_count', 'pv_limit') if k in data}
+                self._solar_data = {**settings, CONF_SOLAR_ENERGY_SENSOR: meter, 'pv_roofs': []}
+                return await self.async_step_roof()
+        current = user_input or (self._editing.data if self._editing else {})
+        return self.async_show_form(step_id=self._device_step, errors=errors,
+                                    data_schema=self._solar_schema(_normalize_selector_values(current)))
+
+    async def async_step_roof(self, user_input=None):
+        roofs = self._solar_data['pv_roofs']
+        if user_input is not None:
+            roofs.append(dict(user_input))
+            if len(roofs) == self._solar_data['pv_count']:
+                return self._finish_device(self._solar_data.get(CONF_PLANNER_NAME) or 'Zonneprognose',
+                                           self._solar_data)
+        previous = self._editing.data.get('pv_roofs', []) if self._editing else []
+        defaults = previous[len(roofs)] if len(roofs) < len(previous) else {}
+        fields = {}
+        for name, low, high, default in (('panels', 1, 1000, 10), ('wp', 1, 1500, 400),
+                                         ('tilt', 0, 90, 35), ('orientation', 0, 359, 180)):
+            fields[vol.Required(name, default=defaults.get(name, default))] = selector.NumberSelector(
+                selector.NumberSelectorConfig(min=low, max=high, step=1, mode=selector.NumberSelectorMode.BOX))
+        return self.async_show_form(step_id='roof', data_schema=vol.Schema(fields),
+                                    description_placeholders={'index': str(len(roofs) + 1)})
+
+
+class PlannerSubentryFlow(DeviceForms, ConfigSubentryFlow):
+    """Add, explicitly adopt, or reconfigure a planner under its household."""
 
     def _solar_choices(self):
         choices = {}
@@ -609,10 +679,8 @@ class PlannerSubentryFlow(ConfigSubentryFlow):
     def _child_schema(self, data=None):
         if self._subentry_type == PLANNER_KIND_DEMAND:
             data = child_data(data or {})
-        if self._subentry_type in ('solar', PLANNER_KIND_BATTERY):
+        if self._subentry_type == PLANNER_KIND_BATTERY:
             data = _normalize_selector_values(data or {})
-        if self._subentry_type == 'solar':
-            return self._solar_schema(data)
         schema = _schema_for_kind(self.hass, self._subentry_type, data).schema
         fields = {k: v for k, v in schema.items() if k.schema not in SHARED_SOURCE_KEYS}
         if self._subentry_type != PLANNER_KIND_BATTERY:
@@ -635,44 +703,11 @@ class PlannerSubentryFlow(ConfigSubentryFlow):
                 result.update((k, v) for k, v in fields.items() if k.schema == CONF_SOLCAST_TOMORROW_SENSOR)
         return vol.Schema(result)
 
-    async def _configure_solar(self, user_input):
-        if not getattr(self, '_editing', None) and solar_device(self._get_entry()):
+    def _finish_device(self, title, data):
+        # Another flow may have finished in the meantime.
+        if SINGLE_DEVICES[self._subentry_type](self._get_entry()):
             return self.async_abort(reason='already_configured')
-        errors = {}
-        if user_input is not None:
-            data = _normalize_selector_values(user_input)
-            meter = data.get(CONF_SOLAR_ENERGY_SENSOR)
-            if data.get('pv_count') not in range(1, 9):
-                errors['base'] = 'pv_count_invalid'
-            elif meter not in self._solar_meters():
-                errors['base'] = 'unsupported_energy_meter'
-            else:
-                settings = {k: data[k] for k in (CONF_PLANNER_NAME, 'pv_count', 'pv_limit') if k in data}
-                self._solar_data = {**settings, CONF_SOLAR_ENERGY_SENSOR: meter, 'pv_roofs': []}
-                return await self.async_step_roof()
-        return self.async_show_form(step_id='configure', data_schema=self._child_schema(user_input), errors=errors)
-
-    async def async_step_roof(self, user_input=None):
-        editing = getattr(self, '_editing', None)
-        roofs = self._solar_data['pv_roofs']
-        if user_input is not None:
-            roofs.append(dict(user_input))
-            if len(roofs) == self._solar_data['pv_count']:
-                title = self._solar_data.get(CONF_PLANNER_NAME) or 'Zonneprognose'
-                if editing:
-                    return self.async_update_and_abort(self._get_entry(), editing, title=title, data=self._solar_data)
-                if solar_device(self._get_entry()):
-                    return self.async_abort(reason='already_configured')
-                return self.async_create_entry(title=title, data=self._solar_data)
-        previous = editing.data.get('pv_roofs', []) if editing else []
-        defaults = previous[len(roofs)] if len(roofs) < len(previous) else {}
-        fields = {}
-        for name, low, high, default in (('panels', 1, 1000, 10), ('wp', 1, 1500, 400),
-                                         ('tilt', 0, 90, 35), ('orientation', 0, 359, 180)):
-            fields[vol.Required(name, default=defaults.get(name, default))] = selector.NumberSelector(
-                selector.NumberSelectorConfig(min=low, max=high, step=1, mode=selector.NumberSelectorMode.BOX))
-        return self.async_show_form(step_id='roof', data_schema=vol.Schema(fields),
-                                    description_placeholders={'index': str(len(roofs) + 1)})
+        return self.async_create_entry(title=title, data=data)
 
     def _legacy_choices(self):
         result = []
@@ -687,7 +722,7 @@ class PlannerSubentryFlow(ConfigSubentryFlow):
             self._price_group()
         if merged_data(self._get_entry()).get(CONF_PLANNER_KIND) != PLANNER_KIND_HOUSEHOLD:
             return self.async_abort(reason='unsupported_planner_kind')
-        if self._subentry_type == 'solar':
+        if self._subentry_type in SINGLE_DEVICES:
             return await self.async_step_configure(user_input)
         if user_input is not None:
             identity = user_input.get('legacy_entry_id', 'new')
@@ -827,8 +862,11 @@ class PlannerSubentryFlow(ConfigSubentryFlow):
         return await self.async_step_configure(user_input)
 
     async def async_step_configure(self, user_input=None):
-        if self._subentry_type == 'solar':
-            return await self._configure_solar(user_input)
+        if self._subentry_type in SINGLE_DEVICES:
+            if SINGLE_DEVICES[self._subentry_type](self._get_entry()):
+                return self.async_abort(reason='already_configured')
+            configure = self._configure_solar if self._subentry_type == 'solar' else self._configure_prices
+            return await configure(user_input)
         if self._subentry_type == PLANNER_KIND_PRICE_WINDOW:
             self._price_group()
         errors = {}
@@ -906,9 +944,8 @@ class SmartEnergyPlannerConfigFlow(ConfigFlow, domain=DOMAIN):
     def async_get_supported_subentry_types(cls, config_entry):
         if merged_data(config_entry).get(CONF_PLANNER_KIND) != PLANNER_KIND_HOUSEHOLD:
             return {}
-        return {kind: PlannerSubentryFlow for kind in (
-            PLANNER_KIND_BATTERY, PLANNER_KIND_PRICE_WINDOW, 'solar',
-        )}
+        single = [kind for kind, find in SINGLE_DEVICES.items() if not find(config_entry)]
+        return dict.fromkeys((PLANNER_KIND_BATTERY, PLANNER_KIND_PRICE_WINDOW, *single), PlannerSubentryFlow)
 
     async def async_step_configure(self, user_input=None):
         """Abort stale pre-household flows without creating a duplicate planner."""
@@ -920,8 +957,57 @@ class SmartEnergyPlannerConfigFlow(ConfigFlow, domain=DOMAIN):
         return SmartEnergyPlannerOptionsFlow()
 
 
-class SmartEnergyPlannerOptionsFlow(OptionsFlow):
+class SmartEnergyPlannerOptionsFlow(DeviceForms, OptionsFlow):
     """Handle Smart Energy Planner options."""
+
+    def _get_entry(self):
+        return self.config_entry
+
+    def _finish_device(self, title, data):
+        if self._editing.subentry_id not in self.config_entry.subentries:
+            return self.async_abort(reason='device_removed')
+        self.hass.config_entries.async_update_subentry(self.config_entry, self._editing, title=title, data=data)
+        return self.async_create_entry(title='', data=dict(self.config_entry.options))
+
+    async def _edit_device(self, kind, configure, user_input):
+        self._editing = self._editing or SINGLE_DEVICES[kind](self.config_entry)
+        self._device_step = kind
+        if self._editing is None:
+            return self.async_abort(reason='device_removed')
+        return await configure(user_input)
+
+    async def async_step_solar(self, user_input=None):
+        return await self._edit_device('solar', self._configure_solar, user_input)
+
+    async def async_step_prices(self, user_input=None):
+        return await self._edit_device('prices', self._configure_prices, user_input)
+
+    async def async_step_household(self, user_input=None):
+        return await self._configure_household(user_input, 'household')
+
+    async def _configure_household(self, user_input, step_id):
+        merged = {**self.config_entry.data, **self.config_entry.options}
+        current = household_overview(self.config_entry).data
+        merged.update({k: current[k] for k in DEMAND_SETTINGS if k in current and k != CONF_TOTAL_ENERGY_SENSOR})
+        merged[CONF_HOME_CONSUMPTION_ENERGY_SENSOR] = _normalize_selector_value(
+            current.get(CONF_TOTAL_ENERGY_SENSOR) or merged.get(CONF_TOTAL_ENERGY_SENSOR))
+        if user_input is not None:
+            data = {**{key: None for key in SHARED_SOURCE_KEYS},
+                    CONF_DEMAND_ENERGY_SENSORS: [],
+                    CONF_HOME_CONSUMPTION_ENERGY_SENSOR: None,
+                    CONF_EXPORT_PRICE_TAX_DEDUCTION: DEFAULT_EXPORT_PRICE_TAX_DEDUCTION,
+                    **_normalize_selector_values(user_input), CONF_PLANNER_KIND: PLANNER_KIND_HOUSEHOLD}
+            previous = [merged[CONF_HOME_CONSUMPTION_ENERGY_SENSOR],
+                        *current.get(CONF_DEMAND_ENERGY_SENSORS, [])]
+            if error := _prepare_demand_meters(self.hass, data, household=True, previous=previous):
+                return self.async_show_form(step_id=step_id, data_schema=_build_household_schema(self.hass, data),
+                                            errors={'base': error})
+            # Publish one consistent snapshot to the reload listener. The options
+            # manager's subsequent write of identical options is a no-op in HA.
+            self.hass.config_entries.async_update_entry(
+                self.config_entry, title=data[CONF_PLANNER_NAME], options=data)
+            return self.async_create_entry(title='', data=data)
+        return self.async_show_form(step_id=step_id, data_schema=_build_household_schema(self.hass, merged))
 
     async def async_step_init(
         self, user_input: dict[str, Any] | None = None
@@ -932,27 +1018,10 @@ class SmartEnergyPlannerOptionsFlow(OptionsFlow):
         if planner_kind == PLANNER_KIND_DEMAND:
             merged = merged_data(self.config_entry)
         if planner_kind == PLANNER_KIND_HOUSEHOLD:
-            current = household_overview(self.config_entry).data
-            merged.update({k: current[k] for k in DEMAND_SETTINGS if k in current and k != CONF_TOTAL_ENERGY_SENSOR})
-            merged[CONF_HOME_CONSUMPTION_ENERGY_SENSOR] = _normalize_selector_value(
-                current.get(CONF_TOTAL_ENERGY_SENSOR) or merged.get(CONF_TOTAL_ENERGY_SENSOR))
-            if user_input is not None:
-                data = {**{key: None for key in SHARED_SOURCE_KEYS},
-                        CONF_DEMAND_ENERGY_SENSORS: [],
-                        CONF_HOME_CONSUMPTION_ENERGY_SENSOR: None,
-                        CONF_EXPORT_PRICE_TAX_DEDUCTION: DEFAULT_EXPORT_PRICE_TAX_DEDUCTION,
-                        **_normalize_selector_values(user_input), CONF_PLANNER_KIND: PLANNER_KIND_HOUSEHOLD}
-                previous = [merged[CONF_HOME_CONSUMPTION_ENERGY_SENSOR],
-                            *current.get(CONF_DEMAND_ENERGY_SENSORS, [])]
-                if error := _prepare_demand_meters(self.hass, data, household=True, previous=previous):
-                    return self.async_show_form(step_id='init', data_schema=_build_household_schema(self.hass, data),
-                                                errors={'base': error})
-                # Publish one consistent snapshot to the reload listener. The options
-                # manager's subsequent write of identical options is a no-op in HA.
-                self.hass.config_entries.async_update_entry(
-                    self.config_entry, title=data[CONF_PLANNER_NAME], options=data)
-                return self.async_create_entry(title='', data=data)
-            return self.async_show_form(step_id='init', data_schema=_build_household_schema(self.hass, merged))
+            devices = [kind for kind, find in SINGLE_DEVICES.items() if find(self.config_entry)]
+            if user_input is None and devices:
+                return self.async_show_menu(step_id='init', menu_options=['household', *devices])
+            return await self._configure_household(user_input, 'init')
         if planner_kind not in (PLANNER_KIND_BATTERY, PLANNER_KIND_PRICE_WINDOW, PLANNER_KIND_DEMAND):
             return self.async_abort(reason="unsupported_planner_kind")
 

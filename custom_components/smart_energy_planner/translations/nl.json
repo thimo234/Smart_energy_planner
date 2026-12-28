@@ -1,7 +1,11 @@
 {
   "selector": {
     "price_window_action": {
-      "options": {"edit": "Planner wijzigen", "add": "Planner toevoegen", "remove": "Planner verwijderen"}
+      "options": {
+        "edit": "Planner wijzigen",
+        "add": "Planner toevoegen",
+        "remove": "Planner verwijderen"
+      }
     }
   },
   "config": {
@@ -128,17 +132,112 @@
           "demand_forecast_sensor": "Kies een zelfstandige verbruiksvoorspelling. Deze vervangt de interne verbruiksberekening; de veiligheidsmarge wordt daarna één keer toegepast.",
           "demand_energy_sensors": "Kies Wh/kWh-tellers (total of total_increasing), geen vermogenssensoren. De planner leert per apparaat op welke tijden en weekdagen het stroom gebruikt en hoe het reageert op goedkope en dure prijsblokken. De optionele totaalmeter omvat deze apparaten; alleen het restverbruik wordt erbij geteld.",
           "price_peak_min_duration_minutes": "Kortere toekomstige piekblokken worden overgeslagen, niet verlengd. Standaard 60 minuten; 0 schakelt dit filter uit. Een lopend blok blijft behouden. Alleen voor dure prijspieken."
+        },
+        "menu_options": {
+          "household": "Huis en bronnen",
+          "solar": "Zonneprognose",
+          "prices": "Stroomprijzen"
+        }
+      },
+      "household": {
+        "title": "Huis en bronnen",
+        "description": "Bij een huishouden gelden gewijzigde gedeelde bronnen voor alle onderliggende planners. Bij een bestaande losse planner blijven de instellingen lokaal.",
+        "data": {
+          "price_sensor": "Energieprijs sensor",
+          "export_price_sensor": "Terugleverprijs sensor",
+          "solcast_today_sensor": "Solcast zonneverwachting voor vandaag",
+          "battery_soc_sensor": "Accu laadstatus sensor",
+          "battery_solar_export": "APX: boven de reserve terugleveren om ruimte te maken voor zon (vereist netontlading)",
+          "battery_apx_control": "APX 10 kWh aansturen (zelfstandige stop op 20% en 100%; uit = alleen plannen)",
+          "battery_discharge_power_sensor": "Actueel ontlaadvermogen (optioneel, W)",
+          "battery_discharged_energy_sensor": "Totale ontlading accu (optioneel, kWh; stap ≤ 0,1, vertraging ≤ 60 s)",
+          "weather_entity": "Weersverwachting (optioneel, per uur)",
+          "total_energy_sensor": "Totale energieverbruik sensor",
+          "home_consumption_energy_sensor": "Totaal zelf gebruikte energie (Wh of kWh)",
+          "price_resolution": "Prijsinterval energiecontract",
+          "price_window_type": "Type prijsvenster",
+          "price_window_duration_hours": "Duur aaneengesloten prijsvenster (uren)",
+          "price_window_whole_hour_start": "Alleen tijdvakken toestaan die op het hele uur beginnen",
+          "battery_capacity_kwh": "Accucapaciteit (kWh)",
+          "battery_min_soc_percent": "Minimale accu-laadstatus (%)",
+          "battery_no_charge_min_soc_percent": "Extra ontlaadgrens (%; gelijk aan minimum = geen extra reserve)",
+          "battery_min_profit_per_kwh": "Minimale accuwinst per kWh",
+          "battery_reserve_day_premium_percent": "Minimale stijging dagprijs boven vorige week voor reservevrijgave (%)",
+          "battery_max_charge_kw": "Verwacht maximaal laadvermogen (kW)",
+          "battery_max_discharge_kw": "Verwacht maximaal ontlaadvermogen (kW)",
+          "export_price_tax_deduction": "Belastingaftrek terugleverprijs (EUR/kWh)",
+          "price_peak_min_gap_hours": "Minimale pauze tussen prijspiekblokken (uren)",
+          "price_peak_min_prominence_percent": "Minimale piekhoogte (% van prijsverschil)",
+          "demand_forecast_sensor": "Verbruiksvoorspelling (optioneel)",
+          "demand_energy_sensors": "Energiemeters per apparaat",
+          "price_peak_min_duration_minutes": "Minimale piekduur (minuten)",
+          "planner_name": "Naam",
+          "solcast_tomorrow_sensor": "Solcast-zonvoorspelling voor morgen"
+        },
+        "data_description": {
+          "export_price_tax_deduction": "Alleen bij een lege terugleversensor of dezelfde sensor als de importprijs: terugleverprijs = importprijs min dit bedrag. 0,11 betekent 11 cent/kWh; 0 schakelt de aftrek uit. Gebruik een importprijs inclusief belasting. Een aparte terugleversensor wordt niet aangepast.",
+          "price_peak_min_gap_hours": "Alleen voor dure prijspieken. Minimaal 0,25 uur laag tussen blokken. Bestaande blokken blijven vaststaan.",
+          "price_peak_min_prominence_percent": "Filter kleine pieken op hoogte boven omliggende dalen als percentage van het dagverschil. Voor de venstergrens: dit percentage tussen het volgende dal en de top (50% is halverwege). 0 schakelt het hoogtefilter uit. Alleen voor dure pieken.",
+          "price_window_duration_hours": "Maximale duur voor dure pieken. Kort beide flanken in op basis van de top en het volgende dal. Neem latere lagere toppen boven de grens mee in hetzelfde blok. Actieve starts blijven vast. Goedkope blokken behouden hun vaste duur.",
+          "demand_forecast_sensor": "Kies een zelfstandige verbruiksvoorspelling. Deze vervangt de interne verbruiksberekening; de veiligheidsmarge wordt daarna één keer toegepast.",
+          "demand_energy_sensors": "Kies Wh/kWh-tellers (total of total_increasing), geen vermogenssensoren. De planner leert per apparaat op welke tijden en weekdagen het stroom gebruikt en hoe het reageert op goedkope en dure prijsblokken. De optionele totaalmeter omvat deze apparaten; alleen het restverbruik wordt erbij geteld.",
+          "price_peak_min_duration_minutes": "Kortere toekomstige piekblokken worden overgeslagen, niet verlengd. Standaard 60 minuten; 0 schakelt dit filter uit. Een lopend blok blijft behouden. Alleen voor dure prijspieken."
+        }
+      },
+      "solar": {
+        "title": "Zonneprognose",
+        "description": "Kies de doorlopende productieteller van alle panelen. De prognose leert van de toename per uur. De lijst gebruikt de naam en het entiteits-ID om zonneproductie te herkennen (bijvoorbeeld PV of zonneopbrengst).",
+        "data": {
+          "planner_name": "Naam",
+          "solar_energy_sensor": "Totale zonneopbrengst (Wh of kWh)",
+          "pv_count": "Aantal dakvlakken (1–8)",
+          "pv_limit": "Maximaal AC-vermogen omvormer in W (0 = onbeperkt)"
+        },
+        "data_description": {
+          "pv_count": "Kies 1 als alle panelen dezelfde helling en richting hebben. Kies 2 voor bijvoorbeeld oost en west. Het aantal panelen vul je daarna per dakvlak in.",
+          "pv_limit": "Vul 0 in als er geen vermogenslimiet is."
+        }
+      },
+      "roof": {
+        "title": "Dakvlak {index}",
+        "description": "Open-Meteo ontvangt de locatie van Home Assistant afgerond op twee decimalen.",
+        "data": {
+          "panels": "Aantal panelen",
+          "wp": "Wp per paneel",
+          "tilt": "Helling (°)",
+          "orientation": "Oriëntatie (°)"
+        },
+        "data_description": {
+          "tilt": "Hoek vanaf het horizontale vlak: 0° plat, 45° schuin, 90° verticaal (tegen een gevel).",
+          "orientation": "Richting waarin de panelen kijken, met de klok mee: 0° noord, 90° oost, 135° zuidoost, 180° zuid, 225° zuidwest, 270° west."
+        }
+      },
+      "prices": {
+        "title": "Stroomprijzen",
+        "description": "Haalt de Nederlandse kwartierprijzen op bij Nord Pool en maakt er twee prijzen van. Inkoop = marktprijs + 21% btw + energiebelasting + inkoopvergoeding. Teruglevering = marktprijs + verkoopvergoeding, zonder btw en energiebelasting. Kies de twee sensoren daarna als prijsbron: tandwiel naast Smart Energy Planner, Huis en bronnen.",
+        "data": {
+          "planner_name": "Naam",
+          "price_markup": "Inkoopvergoeding leverancier, incl. btw",
+          "price_feed_in": "Verkoopvergoeding bij teruglevering",
+          "price_energy_tax": "Energiebelasting, incl. btw (optioneel)"
+        },
+        "data_description": {
+          "price_markup": "Opslag per ingekochte kWh. 0,02 betekent 2 cent.",
+          "price_feed_in": "Wat de leverancier per teruggeleverde kWh bovenop de marktprijs betaalt. Vul een negatief bedrag in als dit kosten zijn.",
+          "price_energy_tax": "Laat leeg voor het wettelijke tarief: € 0,1108 in 2026 en € 0,1065 in 2027."
         }
       }
     },
     "abort": {
-      "unsupported_planner_kind": "Dit plannertype wordt niet meer ondersteund. Verwijder deze integratieconfiguratie."
+      "unsupported_planner_kind": "Dit plannertype wordt niet meer ondersteund. Verwijder deze integratieconfiguratie.",
+      "device_removed": "Dit apparaat is verwijderd."
     },
     "error": {
       "duplicate_energy_source": "Dezelfde meter is meermaals geselecteerd.",
       "no_energy_sources": "Selecteer een totaalmeter of apparaatmeters.",
       "demand_source_required": "Selecteer een totaalmeter of verbruiksvoorspelling.",
-      "unsupported_energy_meter": "Kies een beschikbare energieteller met eenheid Wh of kWh en state_class total of total_increasing."
+      "unsupported_energy_meter": "Kies een beschikbare energieteller met eenheid Wh of kWh en state_class total of total_increasing.",
+      "pv_count_invalid": "Kies 1 tot 8 dakvlakken."
     }
   },
   "config_subentries": {
@@ -421,6 +520,35 @@
       },
       "abort": {
         "already_configured": "Er is al een zonneprognose. Pas het bestaande apparaat aan."
+      }
+    },
+    "prices": {
+      "entry_type": "Stroomprijzen",
+      "initiate_flow": {
+        "user": "Stroomprijzen toevoegen"
+      },
+      "step": {
+        "user": {
+          "title": "Stroomprijzen toevoegen"
+        },
+        "configure": {
+          "title": "Stroomprijzen",
+          "description": "Haalt de Nederlandse kwartierprijzen op bij Nord Pool en maakt er twee prijzen van. Inkoop = marktprijs + 21% btw + energiebelasting + inkoopvergoeding. Teruglevering = marktprijs + verkoopvergoeding, zonder btw en energiebelasting. Kies de twee sensoren daarna als prijsbron: tandwiel naast Smart Energy Planner, Huis en bronnen.",
+          "data": {
+            "planner_name": "Naam",
+            "price_markup": "Inkoopvergoeding leverancier, incl. btw",
+            "price_feed_in": "Verkoopvergoeding bij teruglevering",
+            "price_energy_tax": "Energiebelasting, incl. btw (optioneel)"
+          },
+          "data_description": {
+            "price_markup": "Opslag per ingekochte kWh. 0,02 betekent 2 cent.",
+            "price_feed_in": "Wat de leverancier per teruggeleverde kWh bovenop de marktprijs betaalt. Vul een negatief bedrag in als dit kosten zijn.",
+            "price_energy_tax": "Laat leeg voor het wettelijke tarief: € 0,1108 in 2026 en € 0,1065 in 2027."
+          }
+        }
+      },
+      "abort": {
+        "already_configured": "Er zijn al stroomprijzen. Pas het bestaande apparaat aan."
       }
     }
   }

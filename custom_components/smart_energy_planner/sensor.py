@@ -22,9 +22,11 @@ from .const import (
     DOMAIN,
     PLANNER_KIND_BATTERY,
     PLANNER_KIND_PRICE_WINDOW,
+    PRICE_RESOLUTION_QUARTER_HOURLY,
 )
 from .coordinator import SmartEnergyPlannerCoordinator
 from .planner_result import PlannerResult
+from .price_helpers import extract_price_windows
 from .const import PLANNER_KIND_DEMAND
 
 _LOGGER = logging.getLogger(__name__)
@@ -88,6 +90,11 @@ async def async_setup_entry(
     """Set up Smart Energy Planner sensors."""
     from .household import async_setup_platform
     await async_setup_platform(hass, entry, async_add_entities, _async_setup_planner_sensors)
+    prices = hass.data.get(f'{DOMAIN}_prices', {}).get(entry.entry_id)
+    if prices:
+        async_add_entities([ElectricityPriceSensor(entry.entry_id, prices, 'buy', 'Inkoopprijs'),
+                            ElectricityPriceSensor(entry.entry_id, prices, 'sell', 'Terugleverprijs')],
+                           config_subentry_id=prices.subentry_id)
     source = hass.data.get(f'{DOMAIN}_solar', {}).get(entry.entry_id)
     if source:
         async_add_entities([LocalSolarSensor(entry.entry_id, source, *description) for description in (
@@ -99,6 +106,46 @@ async def async_setup_entry(
             ('samples', 'Leeruren', 'h'),
             ('mae', 'Gemiddelde absolute uurfout', 'kWh'), ('reliability', 'Kwaliteitsscore', '%'),
         )], config_subentry_id=source.subentry_id)
+
+
+class ElectricityPriceSensor(SensorEntity):
+    """A tariff with its day-ahead series, usable wherever a Nord Pool sensor is."""
+
+    _attr_has_entity_name = True
+    _attr_should_poll = False
+    _attr_attribution = 'Data by Nord Pool'
+    _attr_icon = 'mdi:cash-clock'
+    _attr_native_unit_of_measurement = 'EUR/kWh'
+    _attr_state_class = 'measurement'
+    _attr_suggested_display_precision = 3
+    _unrecorded_attributes = frozenset({'raw_yesterday', 'raw_today', 'raw_tomorrow'})
+
+    def __init__(self, entry_id, source, key, name):
+        self.source = source
+        self.key = key
+        self._attr_name = name
+        self._attr_unique_id = f'{entry_id}_prices_{key}'
+        self._attr_device_info = {
+            'identifiers': {(DOMAIN, entry_id + '_prices')}, 'name': source.title,
+            'manufacturer': 'Smart Energy Planner', 'via_device': (DOMAIN, entry_id),
+        }
+
+    async def async_added_to_hass(self):
+        await super().async_added_to_hass()
+        self.source.listeners.add(self.async_write_ha_state)
+        self.async_on_remove(lambda: self.source.listeners.discard(self.async_write_ha_state))
+
+    @property
+    def available(self):
+        return self.native_value is not None
+
+    @property
+    def native_value(self):
+        return self.source.current(self.key, dt_util.now())
+
+    @property
+    def extra_state_attributes(self):
+        return self.source.attributes(self.key, dt_util.now())
 
 
 class LocalSolarSensor(SensorEntity):
@@ -401,18 +448,14 @@ class BatteryStrategySensor(PlannerSensor):
             "battery_planner_engine_reason": getattr(data, "battery_planner_engine_reason", "disabled"),
             "battery_plan_rejection_reasons": list(getattr(data, "battery_plan_rejection_reasons", ())),
             "source_entities": sources,
-            "source_status": data.source_status,
             "source_errors": data.source_errors,
-            "current_price": data.current_price,
             "price_resolution": data.price_resolution,
-            "next_charge_window_start": getattr(data, "next_charge_window_start", None),
-            "next_discharge_window_start": getattr(data, "next_discharge_window_start", None),
-            "battery_reserved_energy_kwh": getattr(data, "battery_reserved_energy_kwh", 0.0),
-            "planned_battery_mode_windows": getattr(data, "planned_battery_mode_windows", []),
-            # Not a copy of the price sensor: also keeps yesterday's prices and
-            # the horizon beyond the last published price.
-            "upcoming_energy_price_windows": getattr(data, "upcoming_energy_price_windows", []),
+            "planned_battery_mode_windows": [
+                {key: window[key] for key in ("start", "end", "mode", "execute_until") if key in window}
+                for window in getattr(data, "planned_battery_mode_windows", [])],
         }
+        if prices := self._prices_beyond_sensor(getattr(data, "upcoming_energy_price_windows", [])):
+            attributes["upcoming_energy_price_windows"] = prices
         # Only without a forecast sensor of its own is this the sole source.
         if "demand_forecast_sensor" not in sources:
             attributes["estimated_hourly_home_demand"] = _hourly_demand(
@@ -420,6 +463,25 @@ class BatteryStrategySensor(PlannerSensor):
         if "solar_forecast_sensors" not in sources:
             attributes["estimated_hourly_solar_forecast"] = getattr(data, "estimated_hourly_solar_forecast", [])
         return attributes
+
+    def _prices_beyond_sensor(self, rows: list[dict]) -> list[dict]:
+        """Leave out every price the cards can read from the price sensor itself."""
+        source = _configured_source_entity(self.coordinator, 'price_sensor')
+        state = self.hass.states.get(source) if isinstance(source, str) and source else None
+        if state is None or not state.attributes.get("raw_today"):
+            return rows
+        # Unaggregated, as the cards read it; other prices remain published.
+        series = [*(state.attributes.get("raw_yesterday") or ()), *state.attributes["raw_today"]]
+        feed = {window.start.timestamp(): window for window in extract_price_windows(
+            {**state.attributes, "raw_today": series}, None, PRICE_RESOLUTION_QUARTER_HOURLY, include_past=True)}
+
+        def available(row: dict) -> bool:
+            end = datetime.fromisoformat(row["end"]).timestamp()
+            window = feed.get(datetime.fromisoformat(row["start"]).timestamp())
+            return (window is not None and window.end.timestamp() >= end
+                    and round(window.price, 6) == row["price"])
+
+        return [row for row in rows if not available(row)]
 
     def _source_entities(self) -> dict:
         keys = ('price_sensor', 'export_price_sensor', 'solcast_today_sensor',

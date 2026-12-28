@@ -1,5 +1,17 @@
 # Eisen aan de accuplanner
 
+## Apparaat Stroomprijzen (28 december 2026, 0.2.65)
+
+Eisen van de gebruiker: haal de prijzen uit de planner-sensor, maar maak de kaarten niet afhankelijk van de Nordpool-integratie. Maak één apparaat met twee prijzen, voor inkoop en voor teruglevering, volgens de Nederlandse belastingregels.
+
+Geïmplementeerd: `prices.py` haalt de kwartierprijzen zelf op bij Nord Pool en bewaart gisteren, vandaag en morgen op schijf, zodat ze na een herstart meteen terug zijn. Inkoop = marktprijs × 1,21 + energiebelasting + inkoopvergoeding. Teruglevering = marktprijs + verkoopvergoeding, zonder btw en energiebelasting, want de saldering stopt op 1 januari 2027. De energiebelasting volgt de leverdatum: € 0,09161 (2026) en € 0,08802 (2027) exclusief btw, in `ENERGY_TAX`. **Vul deze tabel elk jaar in december aan**; zonder nieuw jaar blijft het laatste tarief gelden. Alleen volledige dagen worden geaccepteerd; ontbrekende dagen worden elke vijf minuten opnieuw geprobeerd en er wordt nooit een oude prijs gebruikt.
+
+Beide sensoren hebben de opbouw van een Nordpool-sensor. De gebruiker kiest ze zelf als prijsbron; tot dan verandert er niets aan de planning. De kaarten lezen de prijssensor. `upcoming_energy_price_windows` bevat alleen nog wat daar ontbreekt of afwijkt, zoals verwachte prijzen na de laatste bekende, en is anders afwezig. Een planvenster heeft alleen nog begin, einde, modus en `execute_until`. Bronstatus, huidige prijs, volgende laad- en ontlaadstart en gereserveerde energie zijn vervallen. Dit vervangt de passage over de prijzen bij 0.2.64.
+
+Eis van de gebruiker: verberg de toevoegknop van een apparaat dat maar één keer kan bestaan. Zonneprognose en Stroomprijzen verdwijnen uit de lijst zodra ze er zijn, en Huishouden via `single_config_entry`. Home Assistant gebruikt dezelfde lijst voor het tandwiel van een apparaat; bewerken gaat daarom via het tandwiel van de integratie, met een keuzemenu.
+
+Niet verwerkt: een leverancier mag vanaf 2027 de energiebelasting corrigeren over netstroom die via de accu wordt teruggeleverd. Dat is geen verplichting en speelt alleen bij ontladen naar het net.
+
 ## Geen dubbele gegevens in de planner-sensor (28 december 2026, 0.2.64)
 
 Eis van de gebruiker: haal zo veel mogelijk dubbele en overbodige gegevens uit de planner-sensor; de kaarten kunnen zon en verbruik bij de prognosesensoren halen.

@@ -37,10 +37,7 @@ class SmartEnergyPlannerCard extends HTMLElement {
     const states = Object.keys(hass?.states || {});
     const plannerEntity = states.find((entityId) => {
       const attributes = hass.states[entityId]?.attributes || {};
-      return (
-        Array.isArray(attributes.planned_battery_mode_windows)
-        && Array.isArray(attributes.upcoming_energy_price_windows)
-      );
+      return Array.isArray(attributes.planned_battery_mode_windows);
     });
 
     return {
@@ -138,7 +135,8 @@ class SmartEnergyPlannerCard extends HTMLElement {
   displayKey(state) {
     const quarter = time => Math.round(+new Date(time) / 900000);
     const attributes = state?.attributes || {};
-    const list = key => Array.isArray(attributes[key]) ? attributes[key] : [];
+    const list = (key, attrs = attributes) => Array.isArray(attrs?.[key]) ? attrs[key] : [];
+    const prices = this.priceSensor(state)?.attributes;
     // A running block restarts at "now" in every plan; only its end is news.
     return JSON.stringify([
       !!state, state?.state, attributes.status, attributes.battery_planner_engine_reason,
@@ -149,6 +147,7 @@ class SmartEnergyPlannerCard extends HTMLElement {
       list('planned_battery_mode_windows').map(w => [w.mode, quarter(w.end)]),
       list('upcoming_energy_price_windows').length,
       quarter(list('upcoming_energy_price_windows').at(-1)?.end),
+      list('raw_today', prices).length, list('raw_today', prices)[0]?.start, list('raw_tomorrow', prices).length,
       this.selectedPriceWindows(),
     ]);
   }
@@ -555,7 +554,7 @@ class SmartEnergyPlannerCard extends HTMLElement {
   }
 
   neutralPriceWindows(plannerState, horizonStart, horizonEnd) {
-    const fallbackPrice = this.parseNumber(plannerState?.attributes?.current_price) ?? 0;
+    const fallbackPrice = this.parseNumber(this.priceSensor(plannerState)?.state) ?? 0;
     const windows = [];
     let cursor = new Date(horizonStart);
     while (cursor < horizonEnd) {
@@ -943,39 +942,42 @@ class SmartEnergyPlannerCard extends HTMLElement {
     `;
   }
 
-  extractAllPriceWindows(plannerState, priceState) {
-    const plannerWindows = plannerState?.attributes?.upcoming_energy_price_windows;
-    if (Array.isArray(plannerWindows)) {
-      return plannerWindows
-        .map((entry) => {
-          const start = this.parseDate(entry.start);
-          const end = this.parseDate(entry.end);
-          const price = this.parseNumber(entry.price);
-          if (!start || !end || price === undefined) {
-            return undefined;
-          }
-          return { start, end, price, priceKnown: entry.price_known !== false };
-        })
-        .filter(Boolean)
-        .sort((a, b) => a.start - b.start);
-    }
+  priceSensor(plannerState) {
+    return this._hass?.states?.[plannerState?.attributes?.source_entities?.price_sensor];
+  }
 
-    const attributes = priceState?.attributes || {};
-    const rawToday = Array.isArray(attributes.raw_today) ? attributes.raw_today : [];
-    const rawTomorrow = Array.isArray(attributes.raw_tomorrow) ? attributes.raw_tomorrow : [];
-    const raw = [...rawToday, ...rawTomorrow];
+  // The planner only adds what the price sensor lacks, such as expected prices
+  // after the last known one, and yesterday for sensors that forget it.
+  extractAllPriceWindows(plannerState, priceState) {
+    const published = this.publishedPriceWindows(plannerState);
+    const feed = this.sensorPriceWindows(this.priceSensor(plannerState) || priceState);
     const windows = [];
+    const add = rows => {
+      const free = rows.filter(row => !windows.some(w => w.start < row.end && w.end > row.start));
+      windows.push(...free);
+    };
+    // A different tariff in the planner, such as an hourly average, replaces the feed.
+    add(published.filter(w => w.priceKnown));
+    add(feed);
+    add(published.filter(w => !w.priceKnown));
+    return windows.sort((a, b) => a.start - b.start);
+  }
+
+  publishedPriceWindows(plannerState) {
+    const rows = plannerState?.attributes?.upcoming_energy_price_windows;
+    return (Array.isArray(rows) ? rows : []).map(entry => ({start:this.parseDate(entry.start), end:this.parseDate(entry.end),
+      price:this.parseNumber(entry.price), priceKnown:entry.price_known !== false}))
+      .filter(w => w.start && w.end && w.price !== undefined);
+  }
+
+  sensorPriceWindows(priceState) {
+    const attributes = priceState?.attributes || {};
     const todayStart = new Date();
     todayStart.setHours(0, 0, 0, 0);
-
-    raw.forEach((entry, index) => {
-      const parsed = this.parsePriceEntry(entry, index, todayStart);
-      if (parsed) {
-        windows.push(parsed);
-      }
-    });
-
-    windows.sort((a, b) => a.start - b.start);
+    const windows = ['raw_yesterday', 'raw_today', 'raw_tomorrow']
+      .flatMap(key => Array.isArray(attributes[key]) ? attributes[key] : [])
+      .map((entry, index) => this.parsePriceEntry(entry, index, todayStart)).filter(Boolean)
+      .sort((a, b) => a.start - b.start);
     return this.normalizePriceWindowEnds(windows);
   }
 

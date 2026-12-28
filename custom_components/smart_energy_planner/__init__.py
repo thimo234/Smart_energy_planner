@@ -303,13 +303,17 @@ async def _async_setup_household(hass, entry):
     """Keep child refreshes, failures and state independent under one HA entry."""
     from homeassistant.helpers import device_registry as dr, entity_registry as er
 
+    # Home Assistant caches this list, while a device can only be added once.
+    if hasattr(entry, '_supported_subentry_types'):
+        entry._supported_subentry_types = None
     migrate_household_price_resolution(hass, entry)
     consolidate_price_windows(hass, entry, er.async_get(hass), dr.async_get(hass))
     cleanup_removed_price_windows(hass, entry, er.async_get(hass), dr.async_get(hass))
     await _async_register_frontend(hass)
     shared = SharedSources()
     children = {}
-    from .household import ensure_forecast_device, link_forecast_entities, migrate_household_solar, solar_device
+    from .household import (ensure_forecast_device, link_forecast_entities, migrate_household_solar,
+                            price_device, solar_device)
     migrate_household_solar(hass, entry, er.async_get(hass), dr.async_get(hass))
     device = solar_device(entry)
     if device:
@@ -331,6 +335,21 @@ async def _async_setup_household(hass, entry):
                 solar_sources.pop(entry.entry_id)
 
         entry.async_on_unload(remove_solar_source)
+    prices = None
+    if device := price_device(entry):
+        from .prices import PriceSource
+        prices = PriceSource(hass, dict(device.data), device.title or 'Stroomprijzen', device.subentry_id)
+        # Before the sensors: known prices are available right after a restart.
+        await prices.load(entry.entry_id)
+        price_sources = hass.data.setdefault(f'{DOMAIN}_prices', {})
+        price_sources[entry.entry_id] = prices
+
+        @callback
+        def remove_price_source() -> None:
+            if price_sources.get(entry.entry_id) is prices:
+                price_sources.pop(entry.entry_id)
+
+        entry.async_on_unload(remove_price_source)
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = children
     root = ensure_forecast_device(hass, entry, dr.async_get(hass))
     overview = None
@@ -383,6 +402,8 @@ async def _async_setup_household(hass, entry):
     if tracked:
         entry.async_on_unload(async_track_state_change_event(hass, list(tracked), source_changed))
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    if prices:
+        prices.start(entry)
     if getattr(shared, 'solar', None):
         await shared.solar.start(entry, children)
     entry.async_on_unload(entry.add_update_listener(_async_update_listener))

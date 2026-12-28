@@ -118,13 +118,44 @@ class BatteryStrategyAttributesTest(unittest.TestCase):
             'battery_soc_sensor': 'sensor.soc', 'demand_forecast_sensor': 'sensor.use', 'solar_forecast_sensors': days})
         self.assertEqual(set(live), {
             'status', 'battery_planner_engine', 'battery_planner_engine_reason', 'battery_plan_rejection_reasons',
-            'source_entities', 'source_status', 'source_errors', 'current_price', 'price_resolution',
-            'next_charge_window_start', 'next_discharge_window_start', 'battery_reserved_energy_kwh',
+            'source_entities', 'source_errors', 'price_resolution',
             'planned_battery_mode_windows', 'upcoming_energy_price_windows'})
-        for key in ('upcoming_energy_price_windows', 'planned_battery_mode_windows'):
-            self.assertEqual(live[key], self.forecast[key])
+        self.assertEqual(live['upcoming_energy_price_windows'], self.forecast['upcoming_energy_price_windows'])
+        self.assertEqual([w['mode'] for w in live['planned_battery_mode_windows']],
+                         [w['mode'] for w in self.forecast['planned_battery_mode_windows']])
+        for window in live['planned_battery_mode_windows']:
+            self.assertLessEqual(set(window), {'start', 'end', 'mode', 'execute_until'})
         recorded = {k: v for k, v in live.items() if k not in self.entity._unrecorded_attributes}
         self.assertLess(len(json.dumps(recorded)), 2048)
+
+    def test_only_prices_missing_from_the_price_sensor_are_published(self):
+        midnight = datetime(2026, 12, 28, tzinfo=timezone.utc)
+
+        def row(quarter, price=.2, known=True):
+            at = midnight + timedelta(minutes=15 * quarter)
+            return dict(start=at.isoformat(), end=(at + timedelta(minutes=15)).isoformat(),
+                        price=price, price_known=known)
+
+        yesterday, today, tail = [row(-1)], [row(i, round(.1 + i / 100, 2)) for i in range(4)], [row(4, .3, False)]
+        self.entity.coordinator.data.upcoming_energy_price_windows = yesterday + today + tail
+        self.config['price_sensor'] = 'sensor.price'
+        shown = lambda: self.entity.extra_state_attributes.get('upcoming_energy_price_windows')
+        self.assertEqual(shown(), yesterday + today + tail)
+        raw = [dict(start=datetime.fromisoformat(w['start']), end=datetime.fromisoformat(w['end']), value=w['price'])
+               for w in today]
+        state = self.states['sensor.price'] = types.SimpleNamespace(state='.1', attributes={'raw_today': raw})
+        self.assertEqual(shown(), yesterday + tail, 'this sensor forgets yesterday')
+        state.attributes['raw_yesterday'] = [dict(raw[0], start=raw[0]['start'] - timedelta(minutes=15),
+                                                  end=raw[0]['start'], value=.2)]
+        self.assertEqual(shown(), tail)
+        # A price that differs from the feed, e.g. an hourly average, stays visible.
+        raw[1]['value'] = .5
+        self.assertEqual(shown(), [today[1], *tail])
+        raw[1]['value'] = today[1]['price']
+        state.attributes['raw_tomorrow'] = [dict(raw[0], start=raw[3]['end'], end=raw[3]['end'] + timedelta(minutes=15), value=.3)]
+        self.assertIsNone(shown())
+        state.attributes = {}
+        self.assertEqual(shown(), yesterday + today + tail)
 
     def test_series_without_a_complete_sensor_of_their_own_stay_available(self):
         self.config['solar_subentry_id'] = 'pv'
@@ -703,7 +734,7 @@ class LocalSolarSensorTest(unittest.TestCase):
             with self.subTest(path=path):
                 labels = json.loads((root / path).read_text(encoding='utf-8'))
                 for section, step in (('config', 'user'), ('options', 'init')):
-                    self.assertNotIn('roof', labels[section]['step'])
+                    self.assertEqual('roof' in labels[section]['step'], section == 'options')
                     self.assertNotIn('pv_count', labels[section]['step'][step]['data'])
                 devices = labels['config_subentries']
                 self.assertIn('solar_forecast', devices['battery']['step']['configure']['data'])

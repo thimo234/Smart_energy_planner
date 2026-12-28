@@ -30,6 +30,10 @@ def solar_device(parent):
     return next((s for s in getattr(parent, 'subentries', {}).values() if s.subentry_type == 'solar'), None)
 
 
+def price_device(parent):
+    return next((s for s in getattr(parent, 'subentries', {}).values() if s.subentry_type == 'prices'), None)
+
+
 _OVERVIEW_SOLAR = '_overview_solar'
 _SOLAR_MIGRATION_ID = '_solar_migration_id'
 SOLAR_MIGRATED = '_solar_migrated'
@@ -533,7 +537,7 @@ def planner_bindings(entry):
         return [entry]
     result = []
     for subentry in entry.subentries.values():
-        if subentry.subentry_type in ('solar', FORECAST_TYPE):
+        if subentry.subentry_type in ('solar', 'prices', FORECAST_TYPE):
             continue
         if price_window_source_retired(entry, subentry.subentry_id):
             continue

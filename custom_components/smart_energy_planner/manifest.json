@@ -8,6 +8,7 @@
   "integration_type": "service",
   "iot_class": "calculated",
   "requirements": [],
-  "version": "0.2.64",
+  "single_config_entry": true,
+  "version": "0.2.65",
   "icon": "mdi:home-lightning-bolt-outline"
 }

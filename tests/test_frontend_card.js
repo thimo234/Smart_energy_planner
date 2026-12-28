@@ -389,6 +389,28 @@ const scrollSetup = () => {
   near(dom.chart.scrollLeft,500*.56,'scrolling back to now follows now again');
 }
 
+// Prices come from the price sensor; the planner only fills what it lacks.
+{
+  const at = q => new Date(+new Date('2026-12-28T00:00:00+01:00') + q*900000).toISOString();
+  const raw = (q,value) => ({start:at(q),end:at(q+1),value});
+  const view = new Mini();
+  view.setConfig({planner_entity:'sensor.planner',rolling_window:true});
+  const planner = {state:'accu_uit',attributes:{source_entities:{price_sensor:'sensor.price'},planned_battery_mode_windows:[]}};
+  const price = {state:'0.1',attributes:{raw_yesterday:[raw(-2,.4),raw(-1,.5)],raw_today:[raw(0,.1),raw(1,.2)],raw_tomorrow:[]}};
+  view._hass = {states:{'sensor.planner':planner,'sensor.price':price}};
+  const list = () => view.extractAllPriceWindows(planner).map(w => [(+w.start - +new Date(at(0)))/900000,(+w.end - +new Date(at(0)))/900000,w.price,w.priceKnown !== false]);
+  const known = [[-2,-1,.4,true],[-1,0,.5,true],[0,1,.1,true],[1,2,.2,true]];
+  assert.deepEqual(list(),known);
+  planner.attributes.upcoming_energy_price_windows = [{start:at(1),end:at(2),price:.9,price_known:false},{start:at(2),end:at(3),price:.3,price_known:false}];
+  assert.deepEqual(list(),[...known,[2,3,.3,false]],'an expected price never replaces a known one');
+  const before = view.displayKey(planner);
+  price.attributes.raw_tomorrow = [raw(2,.35)];
+  assert.notEqual(view.displayKey(planner),before,'new prices are shown');
+  assert.deepEqual(list().at(-1),[2,3,.35,true]);
+  planner.attributes.upcoming_energy_price_windows = [{start:at(0),end:at(2),price:.15,price_known:true}];
+  assert.deepEqual(list().slice(2),[[0,2,.15,true],[2,3,.35,true]],'an hourly average wins');
+}
+
 // The planner writes running counters twice a minute; that is no reason to redraw.
 const redraws = (async () => {
   globalThis.document ||= {};

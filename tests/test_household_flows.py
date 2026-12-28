@@ -154,6 +154,53 @@ class FlowContractTest(unittest.IsolatedAsyncioTestCase):
         count = next(v for k, v in form['data_schema'].schema.items() if k.schema == 'pv_count')
         self.assertEqual(count.config.config['unit_of_measurement'], 'dakvlakken')
 
+    async def test_prices_are_added_once_and_edited_in_place(self):
+        flow = self.flow('prices')
+        form = await flow.async_step_user()
+        self.assertEqual([k.schema for k in form['data_schema'].schema],
+                         ['planner_name', 'price_markup', 'price_feed_in', 'price_energy_tax'])
+        flow.async_create_entry = Mock(return_value='created')
+        given = dict(planner_name='Stroomprijzen', price_markup=.021, price_feed_in=-.01)
+        self.assertEqual(await flow.async_step_configure(given), 'created')
+        flow.async_create_entry.assert_called_once_with(title='Stroomprijzen', data=given)
+        device = NS(subentry_id='prices', subentry_type='prices', title='Stroomprijzen', data=given)
+        self.home.subentries['prices'] = device
+        self.assertEqual((await flow.async_step_user())['reason'], 'already_configured')
+        self.assertEqual((await flow.async_step_configure(given))['reason'], 'already_configured')
+        options = self.options()
+        form = await options.async_step_prices()
+        self.assertEqual(form['step_id'], 'prices')
+        self.assertEqual({k.schema: k.default for k in form['data_schema'].schema}['price_markup'], .021)
+        self.home.options = {'price_sensor': 'sensor.price'}
+        saved = await options.async_step_prices({**given, 'price_feed_in': .02})
+        self.assertEqual((saved['type'], saved['data']), ('create_entry', self.home.options))
+        self.assertEqual(device.data['price_feed_in'], .02)
+        del self.home.subentries['prices']
+        self.assertEqual((await options.async_step_prices(given))['reason'], 'device_removed')
+
+    def options(self):
+        flow = self.module.SmartEnergyPlannerOptionsFlow()
+        flow.hass, flow.config_entry = self.hass, self.home
+        flow.async_show_menu = lambda **kw: {'type': 'menu', **kw}
+        return flow
+
+    async def test_add_button_disappears_with_the_device_and_options_offer_editing(self):
+        import json
+        supported = self.module.SmartEnergyPlannerConfigFlow.async_get_supported_subentry_types
+        self.assertEqual((await self.options().async_step_init())['type'], 'form')
+        for kind in ('solar', 'prices'):
+            self.home.subentries[kind] = sub(kind, kind)
+            self.assertEqual(set(supported(self.home)), {'battery', 'price_window', 'solar', 'prices'} - {kind})
+            menu = await self.options().async_step_init()
+            self.assertEqual(menu['menu_options'], ['household', kind])
+            del self.home.subentries[kind]
+            self.assertIn(kind, supported(self.home))
+        self.assertEqual((await self.options().async_step_household())['step_id'], 'household')
+        for name in ('strings.json', 'translations/en.json', 'translations/nl.json'):
+            steps = json.loads((ROOT / name).read_text())['options']['step']
+            self.assertEqual(set(steps['init']['menu_options']), {'household', 'solar', 'prices'})
+            self.assertLessEqual({'household', 'solar', 'prices', 'roof'}, set(steps))
+
     def add_meter(self, entity, **attributes):
         attrs = dict(self.hass.states.get('sensor.house').attributes, **attributes)
         self.hass.states.async_all('sensor').append(NS(entity_id=entity, state='50', attributes=attrs))
@@ -229,16 +276,16 @@ class FlowContractTest(unittest.IsolatedAsyncioTestCase):
         self.home.subentries['pv'] = sub('pv', 'solar', **data)
         self.hass.states.async_all('sensor').append(NS(entity_id='sensor.pv', state='unavailable',
             attributes=dict(unit_of_measurement='kWh', state_class='total')))
-        flow = self.flow('solar')
-        flow.context = {'subentry_id':'pv'}
-        form = await flow.async_step_reconfigure()
+        flow = self.options()
+        form = await flow.async_step_solar()
         fields = form['data_schema'].schema
         field = next(v for k, v in fields.items() if k.schema == 'solar_energy_sensor')
         self.assertIn('sensor.pv', [v.config['value'] for v in field.config.config['options']])
         for invalid in ('sensor.missing', 'sensor.sun', None):
-            result = await flow.async_step_configure(dict(data, solar_energy_sensor=invalid))
+            result = await flow.async_step_solar(dict(data, solar_energy_sensor=invalid))
             self.assertTrue(result['errors'])
-        self.assertEqual((await flow.async_step_configure(data))['step_id'], 'roof')
+            self.assertEqual(result['step_id'], 'solar')
+        self.assertEqual((await flow.async_step_solar(data))['step_id'], 'roof')
         await flow.async_step_roof(dict(panels=10, wp=400, tilt=90, orientation=180))
         self.assertEqual(self.home.subentries['pv'].data['solar_energy_sensor'], 'sensor.pv')
         self.assertEqual((await self.flow('solar').async_step_user())['type'], 'abort')
@@ -397,7 +444,7 @@ class FlowContractTest(unittest.IsolatedAsyncioTestCase):
                                             'home_consumption_energy_sensor': 'sensor.house'})
         self.assertEqual(result['data']['total_energy_sensor'], 'sensor.house')
         self.assertEqual(result['data']['planner_kind'], 'household')
-        self.assertEqual(set(flow.async_get_supported_subentry_types(self.home)), {'battery','price_window','solar'})
+        self.assertEqual(set(flow.async_get_supported_subentry_types(self.home)), {'battery','price_window','solar','prices'})
         self.assertEqual(flow.async_get_supported_subentry_types(self.old), {})
         options = self.module.SmartEnergyPlannerOptionsFlow()
         options.hass, options.config_entry = self.hass, self.home

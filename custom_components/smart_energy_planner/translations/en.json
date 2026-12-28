@@ -1,7 +1,11 @@
 {
   "selector": {
     "price_window_action": {
-      "options": {"edit": "Edit planner", "add": "Add planner", "remove": "Remove planner"}
+      "options": {
+        "edit": "Edit planner",
+        "add": "Add planner",
+        "remove": "Remove planner"
+      }
     }
   },
   "config": {
@@ -128,17 +132,112 @@
           "demand_forecast_sensor": "Select a standalone consumption forecast. It replaces internal demand estimation; the safety margin is applied once afterwards.",
           "demand_energy_sensors": "Select Wh/kWh counters (total or total_increasing), not power sensors. The planner learns when each appliance uses energy by time and weekday and how it responds to cheap and expensive price windows. The optional household total includes these devices; only residual consumption is added.",
           "price_peak_min_duration_minutes": "Skip shorter future peak blocks instead of extending them. Default 60 minutes; 0 disables this filter. Active blocks are retained. Expensive peaks only."
+        },
+        "menu_options": {
+          "household": "Household",
+          "solar": "Solar forecast",
+          "prices": "Electricity prices"
+        }
+      },
+      "household": {
+        "title": "Household",
+        "description": "Household source changes apply to all its planners. Existing standalone planners retain their local settings.",
+        "data": {
+          "price_sensor": "Energy price sensor",
+          "export_price_sensor": "Export price sensor",
+          "solcast_today_sensor": "Solcast solar forecast for today",
+          "battery_soc_sensor": "Battery state of charge sensor",
+          "battery_solar_export": "APX: export above reserve to make room for solar (requires grid discharge)",
+          "battery_apx_control": "Control APX 10 kWh (independent stops at 20% and 100%; off = preview only)",
+          "battery_discharge_power_sensor": "Discharge power (optional, W)",
+          "battery_discharged_energy_sensor": "Gross discharge meter (optional, kWh; step ≤ 0.1, lag ≤ 60 s)",
+          "weather_entity": "Weather forecast (optional, hourly)",
+          "total_energy_sensor": "Total home energy sensor",
+          "home_consumption_energy_sensor": "Total household consumption (Wh or kWh)",
+          "price_resolution": "Energy contract price interval",
+          "price_window_type": "Price window type",
+          "price_window_duration_hours": "Contiguous price window duration (hours)",
+          "price_window_whole_hour_start": "Only allow windows that start on the whole hour",
+          "battery_capacity_kwh": "Battery capacity (kWh)",
+          "battery_min_soc_percent": "Minimum battery state of charge (%)",
+          "battery_no_charge_min_soc_percent": "Additional discharge floor (%; set to minimum for no extra reserve)",
+          "battery_min_profit_per_kwh": "Minimum battery profit per kWh",
+          "battery_reserve_day_premium_percent": "Minimum day price increase over previous week for reserve release (%)",
+          "battery_max_charge_kw": "Expected peak charging power (kW)",
+          "battery_max_discharge_kw": "Expected peak discharging power (kW)",
+          "export_price_tax_deduction": "Export price tax deduction (EUR/kWh)",
+          "price_peak_min_gap_hours": "Minimum off time between price peak blocks (hours)",
+          "price_peak_min_prominence_percent": "Minimum peak prominence (% of price spread)",
+          "demand_forecast_sensor": "Consumption forecast (optional)",
+          "demand_energy_sensors": "Appliance energy meters",
+          "price_peak_min_duration_minutes": "Minimum peak duration (minutes)",
+          "planner_name": "Name",
+          "solcast_tomorrow_sensor": "Solcast solar forecast for tomorrow"
+        },
+        "data_description": {
+          "export_price_tax_deduction": "When export sensor is empty or equals the import sensor: export price = import price minus this amount. 0.11 means 11 cents/kWh; 0 disables the deduction. Use an import price including tax. A separate export sensor is unchanged.",
+          "price_peak_min_gap_hours": "Only for expensive price peaks. At least 0.25 hours off between blocks. Existing blocks remain locked.",
+          "price_peak_min_prominence_percent": "Filter minor peaks by height above surrounding valleys as a percentage of the daily range. For window boundaries, use this percentage between the following valley and the summit (50% is halfway). 0 disables the height filter. Expensive peaks only.",
+          "price_window_duration_hours": "Maximum duration for expensive peaks. Trim both flanks using the summit and following valley. Include later lower summits above the threshold in the same block. Active starts stay fixed. Cheap blocks keep their fixed duration.",
+          "demand_forecast_sensor": "Select a standalone consumption forecast. It replaces internal demand estimation; the safety margin is applied once afterwards.",
+          "demand_energy_sensors": "Select Wh/kWh counters (total or total_increasing), not power sensors. The planner learns when each appliance uses energy by time and weekday and how it responds to cheap and expensive price windows. The optional household total includes these devices; only residual consumption is added.",
+          "price_peak_min_duration_minutes": "Skip shorter future peak blocks instead of extending them. Default 60 minutes; 0 disables this filter. Active blocks are retained. Expensive peaks only."
+        }
+      },
+      "solar": {
+        "title": "Solar forecast",
+        "description": "Select the lifetime generation meter for all panels. The forecast learns from hourly increases. The list identifies solar generation by name or entity ID (for example PV or solar).",
+        "data": {
+          "planner_name": "Name",
+          "solar_energy_sensor": "Total solar production (Wh or kWh)",
+          "pv_count": "Number of roof planes (1–8)",
+          "pv_limit": "Inverter AC limit in W (0 = unlimited)"
+        },
+        "data_description": {
+          "pv_count": "Choose 1 if all panels have the same tilt and orientation, or 2 for east and west, for example. Enter the panel count for each roof plane in the next steps.",
+          "pv_limit": "Enter 0 for no power limit."
+        }
+      },
+      "roof": {
+        "title": "Roof plane {index}",
+        "description": "Open-Meteo receives your Home Assistant location rounded to two decimal places.",
+        "data": {
+          "panels": "Number of panels",
+          "wp": "Wp per panel",
+          "tilt": "Tilt (°)",
+          "orientation": "Bearing (°)"
+        },
+        "data_description": {
+          "tilt": "Angle from horizontal: 0° flat, 45° sloping, 90° vertical (on a wall).",
+          "orientation": "Direction the panels face, clockwise: 0° north, 90° east, 135° southeast, 180° south, 225° southwest, 270° west."
+        }
+      },
+      "prices": {
+        "title": "Electricity prices",
+        "description": "Fetches the Dutch quarter-hourly prices from Nord Pool and derives two tariffs. Purchase = market price + 21% VAT + energy tax + purchase fee. Feed-in = market price + feed-in bonus, without VAT and energy tax. Then select both sensors as price sources in the household settings.",
+        "data": {
+          "planner_name": "Name",
+          "price_markup": "Supplier purchase fee, incl. VAT",
+          "price_feed_in": "Supplier feed-in bonus",
+          "price_energy_tax": "Energy tax, incl. VAT (optional)"
+        },
+        "data_description": {
+          "price_markup": "Surcharge per purchased kWh. 0.02 means 2 cents.",
+          "price_feed_in": "What the supplier pays per kWh fed in on top of the market price. Use a negative amount for costs.",
+          "price_energy_tax": "Leave empty for the statutory rate: € 0.1108 in 2026 and € 0.1065 in 2027."
         }
       }
     },
     "abort": {
-      "unsupported_planner_kind": "This planner type is no longer supported. Remove this integration entry."
+      "unsupported_planner_kind": "This planner type is no longer supported. Remove this integration entry.",
+      "device_removed": "This device has been removed."
     },
     "error": {
       "duplicate_energy_source": "The same meter is selected more than once.",
       "no_energy_sources": "Select a household total or appliance meters.",
       "demand_source_required": "Select a household total or consumption forecast.",
-      "unsupported_energy_meter": "Choose an available Wh/kWh energy counter with state_class total or total_increasing."
+      "unsupported_energy_meter": "Choose an available Wh/kWh energy counter with state_class total or total_increasing.",
+      "pv_count_invalid": "Choose 1 to 8 roof planes."
     }
   },
   "config_subentries": {
@@ -421,6 +520,35 @@
       },
       "abort": {
         "already_configured": "A solar forecast already exists. Edit the existing device."
+      }
+    },
+    "prices": {
+      "entry_type": "Electricity prices",
+      "initiate_flow": {
+        "user": "Add electricity prices"
+      },
+      "step": {
+        "user": {
+          "title": "Add electricity prices"
+        },
+        "configure": {
+          "title": "Electricity prices",
+          "description": "Fetches the Dutch quarter-hourly prices from Nord Pool and derives two tariffs. Purchase = market price + 21% VAT + energy tax + purchase fee. Feed-in = market price + feed-in bonus, without VAT and energy tax. Then select both sensors as price sources in the household settings.",
+          "data": {
+            "planner_name": "Name",
+            "price_markup": "Supplier purchase fee, incl. VAT",
+            "price_feed_in": "Supplier feed-in bonus",
+            "price_energy_tax": "Energy tax, incl. VAT (optional)"
+          },
+          "data_description": {
+            "price_markup": "Surcharge per purchased kWh. 0.02 means 2 cents.",
+            "price_feed_in": "What the supplier pays per kWh fed in on top of the market price. Use a negative amount for costs.",
+            "price_energy_tax": "Leave empty for the statutory rate: € 0.1108 in 2026 and € 0.1065 in 2027."
+          }
+        }
+      },
+      "abort": {
+        "already_configured": "Electricity prices already exist. Edit the existing device."
       }
     }
   }

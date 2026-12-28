@@ -14,7 +14,7 @@ Home Assistant-integratie die per kwartier bepaalt of de thuisaccu laadt, ontlaa
 - `docs/opruimplan.md`: dode code en volgorde van opruimen
 
 ## Testen
-- `scripts/run_tests.sh . 6`: hele suite parallel (ongeveer 30 s, 551 tests bij 0.2.64). Alleen de Python-standaardbibliotheek is nodig.
+- `scripts/run_tests.sh . 6`: hele suite parallel (ongeveer 30 s, 560 tests bij 0.2.65). Alleen de Python-standaardbibliotheek is nodig.
 - Eén bestand: `PYTHONPATH=tests:. python3 -m unittest test_battery_dispatch`
 - `python3 scripts/dode_code.py .`: onbereikbare functies. Met `--verwijder` past het bestanden aan.
 - De tests bootsen Home Assistant na. `scripts/controleer_in_ha.sh .` laadt alle modules in een wegwerpcontainer met de echte versie en zoekt ontbrekende namen. Draai dit vóór elke installatie.

@@ -389,12 +389,13 @@ planner_device: YOUR_BATTERY_PLANNER_DEVICE_ID
 The cards find the Battery Strategy sensor on `planner_device` using Home
 Assistant's entity registry. Existing cards using `planner_entity` still work
 without changes. Old separate price/forecast selections are ignored. The card reads
-`upcoming_energy_price_windows` and `planned_battery_mode_windows` from that
-planner entity, and both forecasts from the sensors in its `source_entities`.
-Only without such a sensor does the planner publish the series itself. By default
+`planned_battery_mode_windows` from that
+planner entity, and prices and both forecasts from the sensors in its
+`source_entities`. The planner only publishes what those sensors lack, such as
+expected prices after the last known one. By default
 the graph opens one hour before the current slot and continues to the last
 known energy price. Scroll left for earlier prices from today. The rolling mini
-card retains known prices across midnight while the planner is running.
+card also shows yesterday's prices.
 `max_hours_to_show` caps the horizon from the default starting point, not the
 scrollback. Adjacent slots with the same battery mode form one selectable block;
 previews remain separate from confirmed actions. The integration registers the Lovelace resource automatically in
