@@ -756,6 +756,10 @@ class LocalSolarSensorTest(unittest.TestCase):
         self.assertEqual(entity._attr_device_info['name'], 'Dak garage')
         self.assertAlmostEqual(entity.native_value, 2.1)
         self.assertEqual(len(entity.extra_state_attributes['quarters']), 1)
+        source.log = {'archive': {'1': []}}
+        source.current = lambda at: dict(factor=.8, samples=5, factors={'algemeen': .9, 'zonrichting': .88888})
+        attrs = sensor.LocalSolarSensor('house', source, 'factor', 'Leerfactor', None).extra_state_attributes
+        self.assertEqual((attrs['algemeen'], attrs['zonrichting'], attrs['archive_hours']), (.9, .889, 1))
         source.current = lambda at: None
         self.assertFalse(entity.available)
         self.assertIsNone(entity.native_value)

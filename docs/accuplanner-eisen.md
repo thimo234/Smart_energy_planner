@@ -1,5 +1,11 @@
 # Eisen aan de accuplanner
 
+## Stabielere en zelflerende zonneprognose (28 december 2026, 0.2.56)
+
+Eisen van de gebruiker: de zonneprognose moet beter en stabieler, zodat de planning niet steeds verandert. Neem bewolking, zonkracht, helderheid en de hoek van de zon mee, met een zelflerende factor op al die punten.
+
+Geïmplementeerd: de prognose is de mediaan van acht weermodellen in plaats van één wisselend model; er zijn minstens drie nodig. Elke uurverversing schuift 40% op naar de nieuwe verwachting. Naast een algemene factor leert de prognose een factor voor zonkracht, bewolking, helderheid, zonhoogte en zonrichting; de sensor Leerfactor toont ze als attributen. De laatste twee gemeten uren sturen de rest van de dag bij, afnemend over zes uur. Met een totaalteller leert hij eenmalig van maximaal 240 dagen tellerhistorie en gearchiveerde verwachtingen; mislukt dat, dan blijft de prognose werken en volgt de volgende dag een nieuwe poging. Naar buiten gaan dezelfde gegevens als voorheen, plus de opgevraagde periode.
+
 ## Beide kaarten gelijk (28 december 2026, 0.2.55)
 
 Eisen van de gebruiker: de grote kaart begint bij ‘Nu’ als de pagina opent; meting en voorspelling hebben op beide kaarten een klein kleurverschil; de zonnelijn van de minikaart sluit aan; piek en dal krijgen ook daar een nieuwe markering; een geselecteerd blok uit de historie ziet er hetzelfde uit als een komend blok.

@@ -12,6 +12,7 @@ from .battery_models import SolarWindow
 
 _LOGGER = logging.getLogger(__name__)
 URL = 'https://api.open-meteo.com/v1/forecast'
+ARCHIVE_URL = 'https://previous-runs-api.open-meteo.com/v1/forecast'
 
 
 def reference(state):
@@ -125,6 +126,20 @@ async def async_recorded_hours(hass, meter, starts, capacity_kw, now, protected)
     return await get_instance(hass).async_add_executor_job(load)
 
 
+async def async_hourly_production(hass, meter, start, end):
+    """Hourly production in kWh from long-term statistics, off the event loop."""
+    from homeassistant.components.recorder import get_instance
+    from homeassistant.components.recorder.statistics import statistics_during_period
+
+    def load():
+        rows = statistics_during_period(
+            hass, start.astimezone(timezone.utc), end.astimezone(timezone.utc), {meter}, 'hour',
+            {'energy': 'kWh'}, {'change'}).get(meter, [])
+        return {int(row['start']): row['change'] for row in rows if row.get('change') is not None}
+
+    return await get_instance(hass).async_add_executor_job(load)
+
+
 class SolarSource:
     def __init__(self, hass, config):
         self.hass = hass
@@ -149,6 +164,7 @@ class SolarSource:
         self.closed = False
         self.clock = None
         self.history_slot = None
+        self.archive_day = None
 
     def restore(self, saved):
         if saved and saved.get('signature') == self.signature:
@@ -160,10 +176,11 @@ class SolarSource:
             if self.clock:
                 pv.prune(self.log, self.clock())
             if saved.get('reference_ids') != self.reference_ids:
-                # The last field is Solcast's estimate; local learning is independent.
-                for key in ('hour', 'day'):
+                # Only drop Solcast's estimate; local learning is independent.
+                for key, place in (('hour', 3), ('day', 2)):
                     if key in self.log:
-                        self.log[key] = {t: [*row[:-1], None] for t, row in self.log[key].items()}
+                        self.log[key] = {t: [*row[:place], None, *row[place+1:]]
+                                         for t, row in self.log[key].items()}
 
     async def start(self, entry, children):
         from homeassistant.core import callback
@@ -193,6 +210,10 @@ class SolarSource:
                     return
                 for listener in tuple(self.listeners):
                     listener()
+            await self.learn_archive(dt_util.now())
+            async with self.lock:
+                if self.closed:
+                    return
                 await asyncio.gather(*(c.async_request_refresh() for c in children.values()
                                        if c._config.get('planner_kind') == 'demand'
                                        or (self.subentry_id and c._config.get('solar_subentry_id') == self.subentry_id)))
@@ -205,18 +226,58 @@ class SolarSource:
     def close(self):
         self.closed = True
 
-    async def fetch(self):
+    async def _responses(self, url, params, seconds=30):
         from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
         session = async_get_clientsession(self.hass)
         responses = []
-        async with asyncio.timeout(30):
+        async with asyncio.timeout(seconds):
             for roof in self.roofs:
-                async with session.get(URL, params=pv.query(*self.location, roof),
-                                       allow_redirects=False) as response:
+                async with session.get(url, params=params(roof), allow_redirects=False) as response:
                     response.raise_for_status()
                     responses.append((roof, await response.json()))
-        return pv.combine(responses)
+        return responses
+
+    async def fetch(self):
+        return pv.combine(await self._responses(URL, lambda roof: pv.query(*self.location, roof)), self.location)
+
+    async def learn_archive(self, now):
+        """Learn once from past forecasts and the existing meter history.
+
+        Failure only postpones learning to the next day, never the forecast.
+        """
+        if self.daily or self.closed or self.log.get('archive') or self.archive_day == now.date():
+            return False
+        self.archive_day = now.date()
+        try:
+            begin = pv.bounds(now)[0] - pv.ARCHIVE_DAYS * 86400
+            produced = await async_hourly_production(
+                self.hass, self.meter, datetime.fromtimestamp(begin, timezone.utc), now)
+            if not produced:
+                return False
+            responses = await self._responses(
+                ARCHIVE_URL, lambda roof: pv.archive_query(*self.location, roof, now), 90)
+            weather = await self.hass.async_add_executor_job(
+                lambda: pv.combine(responses, self.location, pv.HOUR, 'hourly'))
+        except Exception as exc:
+            _LOGGER.warning('Solar learning archive unavailable (%s)', type(exc).__name__)
+            return False
+        archive = {}
+        for t, (kw, cover, clear) in weather.items():
+            energy = produced.get(t)
+            raw = min(kw, self.limit/1000) if self.limit else kw
+            if energy is not None and raw >= .05 and 0 <= energy <= self.capacity*1.35:
+                archive[str(t)] = [round(raw, 4), round(cover, 1), None if clear is None else round(clear, 3),
+                                   round(energy, 4)]
+        async with self.lock:
+            if self.closed or not archive:
+                return False
+            self.log['archive'] = archive
+            if self.result:
+                self.result = pv.predict(self.base, self.log, now, self.limit, self.location)
+            await self.store.async_save({'signature': self.signature, 'reference_ids': self.reference_ids,
+                                         'history': self.log})
+        return True
 
     async def recover(self, now):
         """Allow the last five-minute bin to settle. Retry older gaps once a day."""
@@ -257,9 +318,9 @@ class SolarSource:
         if self.fetched is None or stamp - self.fetched >= 3600:
             try:
                 base = await self.fetch()
-                if pv.predict(base, self.log, self.clock() if self.clock else now, self.limit) is None:
+                if pv.predict(base, self.log, self.clock() if self.clock else now, self.limit, self.location) is None:
                     raise ValueError('incomplete irradiance forecast')
-                self.base, self.fetched = base, stamp
+                self.base, self.fetched = pv.settle(self.base, base, now), stamp
             except Exception as exc:
                 # Avoid logging URLs with coordinates. A partial set never replaces all roofs.
                 _LOGGER.warning('Open-Meteo forecast unavailable (%s)', type(exc).__name__)
@@ -269,7 +330,7 @@ class SolarSource:
             stamp = now.timestamp()
         self.result = None
         if self.fetched is not None and 0 <= stamp - self.fetched < 10800:
-            self.result = pv.predict(self.base, self.log, now, self.limit)
+            self.result = pv.predict(self.base, self.log, now, self.limit, self.location)
         else:
             pv.prune(self.log, now)
         if self.result and now.minute >= 45:
@@ -292,7 +353,7 @@ class SolarSource:
         if start < today:
             # A planner event can precede the midnight tick. Roll the horizon
             # forward without refreshing the cache or issuing comparisons.
-            self.result = pv.predict(self.base, self.log, now, self.limit)
+            self.result = pv.predict(self.base, self.log, now, self.limit, self.location)
         return self.result
 
     def windows(self, now):

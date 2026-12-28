@@ -67,8 +67,12 @@ window planners. Set a daily or lifetime generation meter (Wh or kWh, not grid
 export), optional inverter limit and 1–8 roof planes. For each plane enter the
 panel count, Wp per panel, tilt (0° flat, 90° vertical) and compass direction
 (0° north, 90° east, 180° south, 270° west). Open-Meteo receives the Home
-Assistant location rounded to two decimals. The forecast learns from measured
-production. An explicit card-level `solar_entity` overrides the meter.
+Assistant location rounded to two decimals. The forecast is the median of up to
+eight weather models and moves gradually with every hourly update. It learns one
+overall factor and one each for sun strength, cloud cover, clarity, sun height
+and sun direction from measured production; **Leerfactor** shows them as
+attributes. A lifetime meter is learned once from up to 240 days of long-term
+statistics and archived forecasts. An explicit card-level `solar_entity` overrides the meter.
 
 In each battery, choose **Solar production forecast** next to the demand
 forecast: the named device or today's Solcast sensor (tomorrow optional).
@@ -85,8 +89,8 @@ Only completed hours with a forecast saved before the hour began are eligible.
 Existing measurements are not replaced. Keep both history and statistics enabled
 for the gross production meter.
 
-**Leeruren** counts training hours (raw forecast at least 0.05 kWh) within the
-rolling 120-day history. Mean absolute error uses hours where the raw forecast
+**Leeruren** counts training hours (raw forecast at least 0.05 kWh): the rolling
+120-day live history plus the 240-day archive. Mean absolute error uses hours where the raw forecast
 or production exceeds 0.02 kWh. With no such hours the error is unknown. The
 quality score reflects both error and sample count and can still be zero even
 when learning has started.

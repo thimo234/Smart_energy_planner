@@ -137,6 +137,10 @@ class LocalSolarSensor(SensorEntity):
             return {}
         attrs = dict(samples=data['samples'], used_for_planning=self.source.primary,
                      weather_updated=datetime.fromtimestamp(self.source.fetched, now.tzinfo).isoformat())
+        if self.key == 'factor':
+            # What was learned per variable, for the weather and sun right now.
+            attrs.update({name: round(value, 3) for name, value in data['factors'].items()})
+            attrs['archive_hours'] = len(self.source.log.get('archive', {}))
         days = ('today', 'tomorrow', 'day_after')
         if self.key in days:
             day = now.date() + timedelta(days=days.index(self.key))

@@ -281,6 +281,7 @@ class SourceTest(unittest.IsolatedAsyncioTestCase):
                       solcast_today_sensor='sensor.today', solcast_tomorrow_sensor='sensor.tomorrow')
         source = SolarSource(hass, config)
         source.log = scored_day(START - timedelta(days=1))
+        source.log['hour'] = {t: [*row, .7] for t, row in source.log['hour'].items()}
         source.store = AsyncMock()
         source.fetch = AsyncMock(return_value=pv.combine([(ROOF, weather())]))
         await source.update(START)
@@ -289,9 +290,10 @@ class SourceTest(unittest.IsolatedAsyncioTestCase):
             with self.subTest(changed=key):
                 restored = SolarSource(hass, {**config, key: 'sensor.other'} if key else config)
                 restored.restore(json.loads(saved))
-                out = pv.predict(source.base, restored.log, START, 0)
+                out = pv.predict(source.base, restored.log, START, 0, source.location)
                 self.assertEqual(out['samples'], 1)
                 self.assertEqual(out['factor'], source.result['factor'])
+                self.assertEqual([row[4] for row in restored.log['hour'].values()], [.7])
                 scores = out['comparison']
                 self.assertEqual((scores['hours'], scores['days']), (0, 0) if key else (1, 1))
 
