@@ -7,48 +7,6 @@ from datetime import datetime
 from math import isfinite
 
 
-# Quantized SOC may lag execution. Keep only recent attribution evidence, never
-# forecast debt: expiry affects attribution, not purchased lots or realized credit.
-_PROVENANCE_VERSION = 1
-
-
-def _unattributed(state, index):
-    # Legacy prices can be fallback estimates. Only a source-aware snapshot
-    # can establish that an unmarked lot is a measured purchase.
-    return (state.get('provenance_version') != _PROVENANCE_VERSION or
-            index in state.get('unattributed_lots', ()) or
-            (index == len(state['lots']) - 1 and bool(state.get('unattributed_tail'))))
-
-
-def home_remainder(state, now, energy, reserve):
-    """Return only explicitly confirmed, still unspent household inventory.
-
-    This is not an inference from SOC, age, or an unknown meter resolution.
-    An elapsed draw spends the permission even if the SOC reading lags.
-    A later purchase must never inherit it.
-    """
-    grant = (state or {}).get('home_remainder')
-    if not isinstance(grant, dict):
-        return None
-    amount, cost = grant.get('quantity'), grant.get('cost')
-    if (not all(type(v) in (float, int) and isfinite(v) for v in (amount, cost, grant.get('reserve')))
-            or amount <= 0 or abs(grant['reserve'] - reserve) > 1e-9
-            or min(energy, state['energy']) < reserve + amount - 1e-9
-            or energy < state['energy'] - 1e-9 or now < datetime.fromisoformat(state['at'])
-            or any(a['mode'].startswith('ontladen') and datetime.fromisoformat(a['start']) < now
-                   for a in state['actions'] + state.get('pending_actions', []))):
-        return None
-    # The authorized lot must be the first lot immediately above the reserve.
-    offset = state['reserve']
-    for index, (quantity, basis) in enumerate(state['lots']):
-        if abs(offset - reserve) < 1e-9:
-            if not _unattributed(state, index) and basis == cost and abs(quantity - amount) < 1e-9:
-                return grant
-            break
-        offset += quantity
-    return None
-
-
 class MarginStock:
     def __init__(self, energy, reserve, lots=None, credit=0.):
         self.reserve = reserve

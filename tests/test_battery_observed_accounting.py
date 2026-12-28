@@ -29,7 +29,7 @@ class ObservedPersistenceTest(unittest.IsolatedAsyncioTestCase):
         c.config_entry.entry_id = 'observed'
         c._store_battery_cycle_state_snapshot(now)
         namespace = c._async_persist_runtime_state.__globals__
-        stored = {}
+        stored = {'observed': {'battery_profit_total_eur': 5.9}}
 
         class JsonStore:
             def __init__(self, *args):
@@ -43,6 +43,7 @@ class ObservedPersistenceTest(unittest.IsolatedAsyncioTestCase):
 
         with patch.dict(namespace, Store=JsonStore):
             await c._async_persist_runtime_state(c.hass.data[namespace['RUNTIME_STATE']]['observed'])
+        self.assertNotIn('battery_profit_total_eur', stored['observed'])
         restarted = coordinator()
         restarted.config_entry = c.config_entry
         restarted.hass = SimpleNamespace(data={namespace['RUNTIME_STATE']: stored})

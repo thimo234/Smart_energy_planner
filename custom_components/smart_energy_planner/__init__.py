@@ -50,7 +50,6 @@ from .const import (
 )
 from .coordinator import SmartEnergyPlannerCoordinator
 from .command_resume import LastCommand
-from .plan_feedback import PlanFeedback
 from .const import PLANNER_KIND_HOUSEHOLD
 from .household import (SharedSources, async_adopt_legacy, planner_bindings,
                         consolidate_price_windows, cleanup_removed_price_windows,
@@ -62,7 +61,7 @@ from .frontend_resource import (
     lovelace_uses_storage_resources,
 )
 
-PLATFORMS: list[Platform] = [Platform.SENSOR, Platform.BINARY_SENSOR, Platform.BUTTON]
+PLATFORMS: list[Platform] = [Platform.SENSOR, Platform.BINARY_SENSOR]
 _CARD_STATIC_URL = "/smart_energy_planner"
 _CARD_STATIC_PATH = Path(__file__).parent / "frontend"
 _CARD_FILENAME = "smart-energy-planner-card.js"
@@ -112,17 +111,12 @@ async def _async_setup_planner(hass, entry, shared=None):
     merged = {**entry.data, **entry.options}
 
     # Load persisted runtime state BEFORE the first coordinator refresh so
-    # that battery profit tracking reads the correct stored values instead of
+    # that the planner reads the correct stored values instead of
     # starting from an empty dict and overwriting them with 0.
     runtime_state = hass.data.setdefault(RUNTIME_STATE, {})
     persisted_state = await _async_load_runtime_state(hass, entry.entry_id)
     runtime_state[entry.entry_id] = {
         "price_peak_state": persisted_state.get("price_peak_state", {}),
-        "battery_profit_total_eur": persisted_state.get("battery_profit_total_eur", 0.0),
-        "battery_profit_cost_basis_eur": persisted_state.get("battery_profit_cost_basis_eur", 0.0),
-        "battery_profit_tracked_energy_kwh": persisted_state.get("battery_profit_tracked_energy_kwh", 0.0),
-        "battery_profit_last_energy_kwh": persisted_state.get("battery_profit_last_energy_kwh"),
-        "battery_profit_last_updated": persisted_state.get("battery_profit_last_updated"),
         "battery_cycle_state": persisted_state.get("battery_cycle_state", {}),
         "battery_grid_charge_price": persisted_state.get("battery_grid_charge_price"),
         "expected_hourly_demand_stats": persisted_state.get("expected_hourly_demand_stats", {}),
@@ -143,8 +137,6 @@ async def _async_setup_planner(hass, entry, shared=None):
     planner_kind = merged.get(CONF_PLANNER_KIND, PLANNER_KIND_BATTERY)
     try:
         if planner_kind == PLANNER_KIND_BATTERY:
-            coordinator._plan_feedback = PlanFeedback(hass, entry.entry_id, coordinator)
-            await coordinator._plan_feedback.async_load()
             # Read before the sensors exist: an entity that waits for the disk
             # while being added makes Home Assistant reject the ones after it.
             coordinator.last_command = LastCommand(

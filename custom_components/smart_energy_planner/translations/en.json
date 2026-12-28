@@ -1,14 +1,4 @@
 {
-  "entity": {
-    "button": {
-      "release_remainder": {"name": "Release remaining charge for household use"},
-      "release_remainder_standalone": {"name": "{planner}: Release remaining charge for household use"},
-      "approve_plan": {"name": "Approve plan"},
-      "reject_plan": {"name": "Next plan"},
-      "approve_plan_standalone": {"name": "{planner}: approve plan"},
-      "reject_plan_standalone": {"name": "{planner}: next plan"}
-    }
-  },
   "selector": {
     "price_window_action": {
       "options": {"edit": "Edit planner", "add": "Add planner", "remove": "Remove planner"}

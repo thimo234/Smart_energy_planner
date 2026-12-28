@@ -85,7 +85,6 @@ from custom_components.smart_energy_planner.sensor import (
     BatteryPlannerSensor,
     BatteryStrategySensor,
     CheapestPriceWindowStartSensor,
-    HomeDemandSensor,
 )
 
 
@@ -707,27 +706,6 @@ class CheapestPriceWindowStartSensorTest(unittest.TestCase):
         self.assertEqual(entity._attr_unique_id, "entry-1_cheapest_price_window_start")
 
 
-class HomeDemandDetailsTest(unittest.TestCase):
-    def test_only_today_demand_and_its_source_are_exposed(self):
-        from custom_components.smart_energy_planner import sensor
-        now=datetime.fromisoformat('2026-10-18T12:00:00+02:00')
-        today=dict(start='2026-10-18T14:00:00+02:00',end='2026-10-18T15:00:00+02:00',estimated_kwh=1.2)
-        tomorrow=dict(start='2026-10-19T14:00:00+02:00',end='2026-10-19T15:00:00+02:00',estimated_kwh=1.5)
-        data=types.SimpleNamespace(estimated_total_home_demand_kwh=12,
-            estimated_hourly_home_demand=[today,tomorrow],battery_soc_percent=80,
-            source_status={'total_energy_sensor':'ok','battery_soc_sensor':'ok'},
-            source_errors=['price_sensor: missing','total_energy_sensor: warning'])
-        entity=HomeDemandSensor(types.SimpleNamespace(data=data),types.SimpleNamespace(entry_id='a',title='Accu'))
-        with patch.object(sensor.dt_util,'now',return_value=now,create=True):
-            attrs=entity.extra_state_attributes
-        self.assertEqual(entity.native_value,12)
-        self.assertEqual(set(attrs),{'estimated_total_home_demand_kwh','forecast_date','estimated_hourly_home_demand','source_status','source_errors'})
-        self.assertEqual(attrs['estimated_hourly_home_demand'],[today])
-        self.assertEqual(attrs['source_status'],{'total_energy_sensor':'ok'})
-        self.assertEqual(attrs['source_errors'],['total_energy_sensor: warning'])
-        self.assertIn('estimated_hourly_home_demand',entity._unrecorded_attributes)
-
-
 class LocalSolarSensorTest(unittest.TestCase):
     def test_solar_device_translations_and_angle_help(self):
         import json
@@ -818,18 +796,14 @@ class IndependentDemandSensorTest(unittest.TestCase):
         self.assertFalse(entity.available)
         self.assertIsNone(entity.native_value)
 
-    def test_missing_external_demand_is_unavailable_in_battery_diagnostic(self):
-        from custom_components.smart_energy_planner.sensor import HomeDemandSensor
-        entity=HomeDemandSensor(types.SimpleNamespace(data=types.SimpleNamespace(status='waiting_for_demand_forecast')),
-                                types.SimpleNamespace(entry_id='a',title='Accu'))
-        self.assertFalse(entity.available)
 
 
-class ScoreRemovalTest(unittest.IsolatedAsyncioTestCase):
-    async def test_setup_removes_only_this_entries_score_and_does_not_recreate_it(self):
+class RetiredEntitiesTest(unittest.IsolatedAsyncioTestCase):
+    async def test_setup_removes_only_this_entries_retired_entities_and_does_not_recreate_them(self):
         from custom_components.smart_energy_planner import sensor
         registry=Mock()
-        registry.async_get_entity_id.return_value='sensor.accu_planner_score'
+        registry.async_get_entity_id.side_effect=lambda platform,domain,uid: (
+            None if uid=='a_reject_plan' else f'{platform}.{uid}')
         entry=types.SimpleNamespace(entry_id='a',title='Accu',data={'planner_kind':'battery'},options={})
         coordinator=types.SimpleNamespace(_config={'planner_kind':'battery'},
                                           data=types.SimpleNamespace(planner_kind='battery'))
@@ -837,10 +811,11 @@ class ScoreRemovalTest(unittest.IsolatedAsyncioTestCase):
         add=Mock()
         with patch.object(sensor.er,'async_get',return_value=registry,create=True):
             await sensor.async_setup_entry(hass,entry,add)
-        registry.async_get_entity_id.assert_called_once_with('sensor',sensor.DOMAIN,'a_score')
-        registry.async_remove.assert_called_once_with('sensor.accu_planner_score')
+        self.assertEqual([c.args[0] for c in registry.async_remove.call_args_list],
+                         ['sensor.a_score','sensor.a_estimated_home_demand_today','sensor.a_battery_profit_total_eur',
+                          'button.a_approve_plan','button.a_release_remainder'])
         self.assertEqual([type(x).__name__ for x in add.call_args.args[0]],
-                         ['BatteryStrategySensor','BatteryProfitSensor','HomeDemandSensor'])
+                         ['BatteryStrategySensor'])
 
 
 if __name__ == "__main__":

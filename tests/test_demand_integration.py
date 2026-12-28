@@ -269,7 +269,6 @@ class DemandIntegrationTest(unittest.TestCase):
         c._schedule_source_error_retry=Mock()
         c._cancel_source_error_retry=Mock()
         c._async_persist_runtime_state=AsyncMock()
-        c._async_update_battery_profit_tracking=AsyncMock()
         c._async_get_average_daily_usage=AsyncMock(side_effect=AssertionError('internal learning called'))
         return now, c, states
 

@@ -48,7 +48,7 @@ from .const import PLANNER_KIND_DEMAND, CONF_DEMAND_FORECAST_SENSOR
 from .demand_forecast import read_forecast
 from .battery_models import SolarWindow
 from . import battery_window_receipts as window_receipts
-from .battery_margin import observed_partial_pv, home_remainder
+from .battery_margin import observed_partial_pv
 from .battery_planner import normalize_full_battery_charge_mode, summarize_battery_cycles
 from .const import (
     CONF_BATTERY_APX_CONTROL,
@@ -114,11 +114,6 @@ from .battery_optimizer import battery_direction, instant
 
 _LOGGER = logging.getLogger(__name__)
 _HISTORY_LOOKBACK_DAYS = 7
-# Minimum absolute change (kWh) in the tracked battery energy before the profit
-# tracker updates the cost basis. Changes below this are treated as sensor
-# noise, but the baseline is still persisted so we don't lose precision across
-# Home Assistant restarts.
-_BATTERY_PROFIT_NOISE_FLOOR_KWH = 0.01
 _DEMAND_PROFILE_ALPHA = 0.35
 _DEMAND_PROFILE_MAX_KWH_PER_HOUR = 10.0
 _DEMAND_TODAY_ADJUSTMENT_UP_WEIGHT = 0.35
@@ -135,7 +130,12 @@ _EXPECTED_DEMAND_LAST_TS_KEY = "expected_hourly_demand_last_ts"
 _EXPECTED_DEMAND_TODAY_KEY = "expected_hourly_demand_today"
 _BATTERY_CYCLE_STATE_KEY = "battery_cycle_state"
 _BATTERY_CYCLE_STATE_MAX_RESTORE_AGE = timedelta(minutes=30)
-_LEGACY_DEMAND_KEYS = (
+_RETIRED_STATE_KEYS = (
+    "battery_profit_total_eur",
+    "battery_profit_cost_basis_eur",
+    "battery_profit_tracked_energy_kwh",
+    "battery_profit_last_energy_kwh",
+    "battery_profit_last_updated",
     "hourly_demand_table",
     "hourly_demand_observed_slots",
     "hourly_demand_adjustment_factor",
@@ -335,31 +335,6 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
             _LOGGER.info("Smart Energy Planner: cancelling source error retry")
             self._source_error_retry_unsub()
             self._source_error_retry_unsub = None
-
-    def confirm_home_remainder(self, now=None) -> bool:
-        """Authorize one idle, unlinked lot; never change a price or a command."""
-        now = now or dt_util.now()
-        state = getattr(self, '_battery_margin_state', None)
-        floor = getattr(self, '_battery_cycle_discharge_floor_kwh', None)
-        receipts = getattr(self, '_window_receipts', None) or {}
-        if (not state or not state.get('lots') or state.get('home_remainder')
-                or state.get('unattributed_tail') or state.get('pending_actions') or not floor or floor <= 0.
-                or not getattr(self, '_discharge_session_started', False)
-                or getattr(self, '_charge_session_started', False)
-                or any(receipts.get(key) for key in ('lots', 'charges', 'redemptions'))
-                or getattr(self, '_partial_pv_stock', None)
-                or any(a['mode'] != 'accu_uit' for a in state['actions'])
-                or not timedelta(0) <= now - datetime.fromisoformat(state['at']) <= timedelta(minutes=15)):
-            return False
-        quantity, cost = state['lots'][-1]
-        grant = dict(reserve=floor, quantity=quantity, cost=cost)
-        candidate = {**state, 'home_remainder': grant}
-        if (abs(state['energy'] - floor - quantity) > 1e-9
-                or not home_remainder(candidate, now, state['energy'], floor)):
-            return False
-        self._battery_margin_state = candidate
-        self._store_battery_cycle_state_snapshot(now)
-        return True
 
     def _store_battery_cycle_state_snapshot(self, now: datetime) -> None:
         if not hasattr(self, "hass"):
@@ -1243,16 +1218,6 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                    if planner_kind == PLANNER_KIND_BATTERY else {}),
             )
             if planner_kind == PLANNER_KIND_BATTERY and battery_soc_percent is not None:
-                configured_battery_capacity = float(
-                    self._config.get(CONF_BATTERY_CAPACITY_KWH, DEFAULT_BATTERY_CAPACITY_KWH)
-                )
-                battery_total_energy_kwh = round(configured_battery_capacity * (battery_soc_percent / 100), 3)
-                await self._async_update_battery_profit_tracking(
-                    current_battery_energy_kwh=battery_total_energy_kwh,
-                    current_mode=result.battery_strategy,
-                    import_price=current_price,
-                    export_price=export_current_price,
-                )
                 runtime_state = self.hass.data.setdefault(RUNTIME_STATE, {}).setdefault(
                     self.planner_entry.entry_id,
                     {},
@@ -1453,61 +1418,6 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
             "price_sensor": "unknown",
         }
 
-    async def _async_update_battery_profit_tracking(
-        self,
-        *,
-        current_battery_energy_kwh: float,
-        current_mode: str,
-        import_price: float | None,
-        export_price: float | None,
-    ) -> None:
-        runtime_state = self.hass.data.setdefault(RUNTIME_STATE, {}).setdefault(self.planner_entry.entry_id, {})
-        last_energy = _coerce_float(runtime_state.get("battery_profit_last_energy_kwh"))
-        total_profit = _coerce_float(runtime_state.get("battery_profit_total_eur"), default=0.0) or 0.0
-        tracked_energy = _coerce_float(runtime_state.get("battery_profit_tracked_energy_kwh"), default=0.0) or 0.0
-        cost_basis = _coerce_float(runtime_state.get("battery_profit_cost_basis_eur"), default=0.0) or 0.0
-        now = dt_util.now().isoformat()
-
-        if last_energy is None:
-            runtime_state["battery_profit_last_energy_kwh"] = round(current_battery_energy_kwh, 3)
-            runtime_state["battery_profit_last_updated"] = now
-            await self._async_persist_runtime_state(runtime_state)
-            return
-
-        delta_kwh = round(current_battery_energy_kwh - last_energy, 3)
-        if abs(delta_kwh) < _BATTERY_PROFIT_NOISE_FLOOR_KWH:
-            runtime_state["battery_profit_last_energy_kwh"] = round(current_battery_energy_kwh, 3)
-            runtime_state["battery_profit_last_updated"] = now
-            # Persist the updated baseline so a restart cannot lose precision
-            # by comparing a fresh SoC reading against a stale disk baseline.
-            await self._async_persist_runtime_state(runtime_state)
-            return
-
-        if delta_kwh > 0 and current_mode == "laden_van_net" and import_price is not None:
-            tracked_energy += delta_kwh
-            cost_basis += delta_kwh * import_price
-        elif delta_kwh > 0 and current_mode == "laden_met_zonne_energie" and export_price is not None:
-            tracked_energy += delta_kwh
-            cost_basis += delta_kwh * export_price
-        elif delta_kwh < 0 and current_mode in ("ontladen", "ontladen_naar_net"):
-            discharged_kwh = min(-delta_kwh, tracked_energy)
-            if discharged_kwh > 0:
-                average_cost = cost_basis / tracked_energy if tracked_energy > 0 else 0.0
-                realized_price = (
-                    import_price if current_mode == "ontladen" else export_price
-                )
-                if realized_price is not None:
-                    total_profit += discharged_kwh * (realized_price - average_cost)
-                tracked_energy = max(0.0, tracked_energy - discharged_kwh)
-                cost_basis = max(0.0, cost_basis - (average_cost * discharged_kwh))
-
-        runtime_state["battery_profit_total_eur"] = round(total_profit, 4)
-        runtime_state["battery_profit_tracked_energy_kwh"] = round(max(0.0, tracked_energy), 4)
-        runtime_state["battery_profit_cost_basis_eur"] = round(max(0.0, cost_basis), 4)
-        runtime_state["battery_profit_last_energy_kwh"] = round(current_battery_energy_kwh, 3)
-        runtime_state["battery_profit_last_updated"] = now
-        await self._async_persist_runtime_state(runtime_state)
-
     async def _async_update_expected_hourly_demand_table(
         self,
         *,
@@ -1701,11 +1611,6 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                 **(data.get(self.planner_entry.entry_id, {}) or {}),
                 **{key: runtime_state[key] for key in ('overview_daily_prices',) if key in runtime_state},
                 PRICE_PEAK_STATE_KEY: runtime_state.get(PRICE_PEAK_STATE_KEY, {}),
-                "battery_profit_total_eur": runtime_state.get("battery_profit_total_eur", 0.0),
-                "battery_profit_cost_basis_eur": runtime_state.get("battery_profit_cost_basis_eur", 0.0),
-                "battery_profit_tracked_energy_kwh": runtime_state.get("battery_profit_tracked_energy_kwh", 0.0),
-                "battery_profit_last_energy_kwh": runtime_state.get("battery_profit_last_energy_kwh"),
-                "battery_profit_last_updated": runtime_state.get("battery_profit_last_updated"),
                 "battery_grid_charge_price": runtime_state.get("battery_grid_charge_price"),
                 "battery_margin_state": runtime_state.get("battery_margin_state"),
                 _BATTERY_CYCLE_STATE_KEY: runtime_state.get(_BATTERY_CYCLE_STATE_KEY, {}),
@@ -1717,7 +1622,7 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
                 _EXPECTED_DEMAND_LAST_TS_KEY: runtime_state.get(_EXPECTED_DEMAND_LAST_TS_KEY),
                 _EXPECTED_DEMAND_TODAY_KEY: runtime_state.get(_EXPECTED_DEMAND_TODAY_KEY, {}),
             }
-            for legacy_key in _LEGACY_DEMAND_KEYS:
+            for legacy_key in _RETIRED_STATE_KEYS:
                 entry_state.pop(legacy_key, None)
             data[self.planner_entry.entry_id] = entry_state
             await store.async_save(data)
@@ -1842,7 +1747,6 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
             return result
 
         self._invalidate_battery_replan()
-        self._manual_battery_refresh_pending = False
         self._battery_plan_for_revalidation = ((), None)
         result = self._build_plan_for_horizon(**inputs)
         if live:

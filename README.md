@@ -192,9 +192,9 @@ The UI filters entity choices for compatible price, Solcast and energy sensors. 
 
 Price Window Start includes `next_price_window_start` and `next_price_window_end`
 for the block after the selected block; these are empty when no following block
-is known. Estimated Home Demand Today exposes only today's total and hourly
-consumption forecast and its source diagnostics. Battery Strategy retains the
-battery and planning details. The former Planner Score entity is removed on setup.
+is known. Battery Strategy contains the battery and planning details, including
+the hourly consumption forecast. The former Planner Score, Battery Profit
+Total and Estimated Home Demand Today sensors and the plan buttons are removed on setup.
 
 The price window planner's expensive-price mode finds successive local price
 peaks. For each peak it locks the most expensive contiguous block of the configured
@@ -234,10 +234,8 @@ duration can shorten blocks as before; increasing it never extends a locked bloc
 
 - `sensor.smart_energy_planner_recommendation`
 - `sensor.smart_energy_planner_battery_strategy`
-- `sensor.smart_energy_planner_estimated_home_demand_today`
 
 The sensors also expose extra attributes such as the next cheap window, the price spread for the current day, and the solar production forecast used by the planner.
-The estimated home demand sensor includes `estimated_hourly_home_demand` with a per-hour forecast for today.
 
 For Solcast, the planner works best with the sensor that exposes today's forecast total plus `detailedHourly`.
 Battery strategy values:

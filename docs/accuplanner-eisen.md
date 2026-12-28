@@ -1,5 +1,11 @@
 # Eisen aan de accuplanner
 
+## Knoppen, winstsensor en dubbele verbruikssensor weg (28 december 2026, 0.2.63)
+
+Eis van de gebruiker: de accuknoppen Planning goedkeuren, Volgend plan en Restlading vrijgeven mogen weg, net als de sensoren Estimated Home Demand Today en Battery Profit Total van de accu.
+
+Geïmplementeerd: de entiteiten en de code erachter zijn verwijderd en verdwijnen bij het opstarten uit Home Assistant. De planning verandert niet; een goedkeuring had daar geen invloed op. De verbruiksprognose zelf, met de sensoren van het huis, blijft bestaan. De winst was onbetrouwbaar: over 21 tot en met 28 december telde de sensor €0,69, tegen ongeveer €2,10 volgens de tellers van de omvormer. De planner is niet de plek voor een winstsensor. Oudere eisen over deze onderdelen zijn vervallen.
+
 ## Grote kaart blijft bij ‘Nu’ (28 december 2026, 0.2.62)
 
 Eis van de gebruiker: de grote kaart mag niet uit zichzelf terugspringen naar het begin van de dag.
