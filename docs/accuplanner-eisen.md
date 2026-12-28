@@ -1,12 +1,20 @@
 # Eisen aan de accuplanner
 
+## APX-instellingen weg en altijd eigen prijzen (28 december 2026, 0.2.67)
+
+Eisen van de gebruiker: haal de APX-instellingen bij de accu weg, gebruik altijd de eigen inkoop- en terugleverprijs, en laat de aansturing van de accu altijd buiten de planner, in een automatisering.
+
+Geïmplementeerd: de planner geeft alleen een strategie door via `sensor.battery_strategy`. De keuze "alleen plannen" is weg: het formulier slaat `battery_apx_control: true` op. Zonder die waarde krijgt een installatie nooit een uitvoerbare strategie. De voorwaarde van 10 kWh en minimum 20% blijft, want alleen daarvoor is de zelfstandige stop van de accu bevestigd. De optie om boven de reserve naar het net te ontladen (0.2.49) is vervallen, inclusief de rekencode; de gebruiker had hem uit staan.
+
+Met een apparaat Stroomprijzen zet `use_own_prices` beide prijssensoren bij elke start en na hernoemen goed. Huis en bronnen toont geen prijsvelden meer; zonder dat apparaat blijft een eerder gekozen prijssensor werken. `via_device` is vervangen door `via_device_id`, omdat Home Assistant een hernoemde sensor anders weigert.
+
 ## Apparaat Stroomprijzen (28 december 2026, 0.2.65)
 
 Eisen van de gebruiker: haal de prijzen uit de planner-sensor, maar maak de kaarten niet afhankelijk van de Nordpool-integratie. Maak één apparaat met twee prijzen, voor inkoop en voor teruglevering, volgens de Nederlandse belastingregels.
 
 Geïmplementeerd: `prices.py` haalt de kwartierprijzen zelf op bij Nord Pool en bewaart gisteren, vandaag en morgen op schijf, zodat ze na een herstart meteen terug zijn. Inkoop = marktprijs × 1,21 + energiebelasting + inkoopvergoeding. Teruglevering = marktprijs + verkoopvergoeding, zonder btw en energiebelasting, want de saldering stopt op 1 januari 2027. De energiebelasting volgt de leverdatum: € 0,09161 (2026) en € 0,08802 (2027) exclusief btw, in `ENERGY_TAX`. **Vul deze tabel elk jaar in december aan**; zonder nieuw jaar blijft het laatste tarief gelden. Alleen volledige dagen worden geaccepteerd; ontbrekende dagen worden elke vijf minuten opnieuw geprobeerd en er wordt nooit een oude prijs gebruikt.
 
-Beide sensoren hebben de opbouw van een Nordpool-sensor. De gebruiker kiest ze zelf als prijsbron; tot dan verandert er niets aan de planning. De kaarten lezen de prijssensor. `upcoming_energy_price_windows` bevat alleen nog wat daar ontbreekt of afwijkt, zoals verwachte prijzen na de laatste bekende, en is anders afwezig. Een planvenster heeft alleen nog begin, einde, modus en `execute_until`. De bronstatus is vervallen. Huidige prijs, volgende laad- en ontlaadstart en gereserveerde energie blijven, want een dashboard toont ze (in 0.2.65 ontbraken ze, hersteld in 0.2.66). Dit vervangt de passage over de prijzen bij 0.2.64.
+Beide sensoren hebben de opbouw van een Nordpool-sensor. Vanaf 0.2.67 zijn ze automatisch de prijsbron. De kaarten lezen de prijssensor. `upcoming_energy_price_windows` bevat alleen nog wat daar ontbreekt of afwijkt, zoals verwachte prijzen na de laatste bekende, en is anders afwezig. Een planvenster heeft alleen nog begin, einde, modus en `execute_until`. De bronstatus is vervallen. Huidige prijs, volgende laad- en ontlaadstart en gereserveerde energie blijven, want een dashboard toont ze (in 0.2.65 ontbraken ze, hersteld in 0.2.66). Dit vervangt de passage over de prijzen bij 0.2.64.
 
 Eis van de gebruiker: verberg de toevoegknop van een apparaat dat maar één keer kan bestaan. Accuplanner (0.2.66), Zonneprognose en Stroomprijzen verdwijnen uit de lijst zodra ze er zijn, en Huishouden via `single_config_entry`. Home Assistant gebruikt dezelfde lijst voor het tandwiel van een apparaat; bewerken gaat daarom via het tandwiel van de integratie, met een keuzemenu.
 
@@ -95,7 +103,7 @@ Recorder-gegevens. Alleen een vooruitblik houdt de stippelrand. De blokken
 geven de strategie weer, niet het gemeten accuvermogen. De aansturing en
 reservevrijgave veranderen niet.
 
-## Ruimte maken voor zonnestroom (0.2.49)
+## Ruimte maken voor zonnestroom (0.2.49, vervallen in 0.2.67)
 
 Extra netontlading is een aparte keuze, standaard uit. Vereist APX-aansturing, een geconfigureerde terugleverprijs en een installatie die `ontladen_naar_net` daadwerkelijk ondersteunt. De planner kan die fysieke werking niet bevestigen. Test de keten en de onafhankelijke stop vóór ingebruikname.
 

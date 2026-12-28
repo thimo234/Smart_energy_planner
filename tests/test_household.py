@@ -30,6 +30,38 @@ def interrupt_solar_cleanup(parent, *, data, options=None):
     parent.data = data
 
 
+class OwnPricesTest(unittest.TestCase):
+    def test_price_device_always_supplies_both_prices(self):
+        from custom_components.smart_energy_planner.household import merged_data, use_own_prices
+        home = entry(price_sensor='sensor.nordpool', export_price_tax_deduction=.12)
+        home.options = {'price_sensor': 'sensor.other', 'weather_entity': 'weather.home'}
+        update = Mock(side_effect=lambda p, **kw: vars(p).update(kw))
+        hass = NS(config_entries=NS(async_update_entry=update))
+        ids = {}
+
+        def create(domain, platform, identity, *, suggested_object_id, **kw):
+            ids[identity] = domain + '.' + suggested_object_id.lower().replace(' ', '_')
+            return NS(entity_id=ids[identity])
+        registry = NS(async_get_entity_id=lambda d, p, identity: ids.get(identity), async_get_or_create=create)
+        use_own_prices(hass, home, registry)
+        update.assert_not_called()
+        home.subentries['p'] = sub('p', 'prices')
+        home.subentries['p'].title = 'Stroomprijzen'
+        home.subentries['b'] = sub('b')
+        use_own_prices(hass, home, registry)
+        data = PlannerBinding(home, home.subentries['b']).data
+        self.assertEqual(data['price_sensor'], 'sensor.stroomprijzen_inkoopprijs')
+        self.assertEqual(data['export_price_sensor'], 'sensor.stroomprijzen_terugleverprijs')
+        self.assertEqual(merged_data(home)['weather_entity'], 'weather.home')
+        use_own_prices(hass, home, registry)
+        update.assert_called_once()
+        ids['home_prices_buy'] = 'sensor.renamed'
+        use_own_prices(hass, home, registry)
+        self.assertEqual(merged_data(home)['price_sensor'], 'sensor.renamed')
+        old = entry('legacy', 'battery', price_sensor='sensor.nordpool', export_price_tax_deduction=0)
+        self.assertEqual(adoption_conflicts(home, old), {})
+
+
 class SolarMigrationTest(unittest.TestCase):
     def setUp(self):
         from unittest.mock import patch

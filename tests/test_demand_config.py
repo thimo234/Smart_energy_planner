@@ -60,7 +60,7 @@ class DemandConfigTest(unittest.TestCase):
         selector=SimpleNamespace(EntitySelector=lambda config:config,EntitySelectorConfig=lambda **kwargs:kwargs,
             NumberSelector=lambda config:config, NumberSelectorConfig=lambda **kwargs:kwargs,
             NumberSelectorMode=SimpleNamespace(BOX='box'), BooleanSelector=lambda: 'boolean')
-        build=load_function('config_flow.py','_build_household_schema',vol=vol,selector=selector,
+        build=load_function('config_flow.py','_build_household_schema',PRICE_SOURCE_KEYS=frozenset({'price_sensor','export_price_sensor','export_price_tax_deduction'}),vol=vol,selector=selector,
             _build_battery_schema=lambda hass,data:SimpleNamespace(schema={Marker('price_resolution', default='hourly'): 'contract'}),
             _optional_sensor=lambda key, current: Marker(key),
             CONF_TOTAL_ENERGY_SENSOR='total_energy_sensor',

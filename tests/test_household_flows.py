@@ -435,9 +435,9 @@ class FlowContractTest(unittest.IsolatedAsyncioTestCase):
         flow.hass = self.hass
         form = await flow.async_step_user()
         keys = {key.schema for key in form['data_schema'].schema}
-        self.assertEqual(keys, (set(SHARED_SOURCE_KEYS) - {'total_energy_sensor'}) | {'planner_name', 'demand_energy_sensors', 'home_consumption_energy_sensor',
+        self.assertEqual(keys, {'weather_entity', 'price_resolution'} | {'planner_name', 'demand_energy_sensors', 'home_consumption_energy_sensor',
             'price_window_duration_hours', 'price_window_whole_hour_start'})
-        result = await flow.async_step_user({'planner_name': 'House', 'price_sensor': 'sensor.price',
+        result = await flow.async_step_user({'planner_name': 'House',
                                             'home_consumption_energy_sensor': 'sensor.house'})
         self.assertEqual(result['data']['total_energy_sensor'], 'sensor.house')
         self.assertEqual(result['data']['planner_kind'], 'household')
@@ -447,12 +447,12 @@ class FlowContractTest(unittest.IsolatedAsyncioTestCase):
         options.hass, options.config_entry = self.hass, self.home
         form = await options.async_step_init()
         self.assertEqual(keys, {key.schema for key in form['data_schema'].schema})
-        saved = await options.async_step_init({'planner_name': 'Renamed', 'price_sensor': 'sensor.other',
+        saved = await options.async_step_init({'planner_name': 'Renamed',
                                                 'home_consumption_energy_sensor': 'sensor.house'})
         self.hass.config_entries.async_update_entry.assert_called_once_with(
             self.home, title='Renamed', options=saved['data'])
         self.assertEqual(saved['data']['total_energy_sensor'], 'sensor.house')
-        self.assertEqual(saved['data']['price_sensor'], 'sensor.other')
+        self.assertEqual(saved['data']['price_sensor'], 'sensor.price')
 
     async def test_household_options_can_clear_optional_sources_from_initial_data(self):
         self.home.data['export_price_sensor'] = 'sensor.export'
@@ -462,12 +462,13 @@ class FlowContractTest(unittest.IsolatedAsyncioTestCase):
         form = await options.async_step_init()
         meter = next(k for k in form['data_schema'].schema if k.schema == 'home_consumption_energy_sensor')
         self.assertEqual(meter.description['suggested_value'], 'sensor.house')
-        result = await options.async_step_init({'planner_name': 'House', 'price_sensor': 'sensor.price'})
+        result = await options.async_step_init({'planner_name': 'House'})
         self.assertIsNone(result['data']['total_energy_sensor'])
         self.assertIsNone(result['data']['home_consumption_energy_sensor'])
         self.home.options = result['data']
         from custom_components.smart_energy_planner.household import merged_data
-        self.assertIsNone(merged_data(self.home)['export_price_sensor'])
+        # The form no longer shows the prices, so saving must keep them.
+        self.assertEqual(merged_data(self.home)['export_price_sensor'], 'sensor.export')
 
     async def test_battery_forms_do_not_require_inverter_feedback_or_dc_settings(self):
         retired = {'battery_grid_cutoff_mode', 'battery_home_cutoff_mode',
@@ -483,7 +484,24 @@ class FlowContractTest(unittest.IsolatedAsyncioTestCase):
             fields = {m.schema for m in form['data_schema'].schema}
             self.assertFalse(fields & retired, fields & retired)
             self.assertIn('battery_soc_sensor', fields)
-            self.assertIn('battery_apx_control', fields)
+            self.assertFalse(fields & {'battery_apx_control', 'battery_solar_export'})
+
+    async def test_saving_the_battery_form_keeps_publishing_an_executable_strategy(self):
+        from custom_components.smart_energy_planner.const import battery_control_limits
+        for before in ({'battery_apx_control': True, 'battery_solar_export': True}, {'battery_apx_control': False}, {}):
+            self.home.subentries['b'] = sub('b', battery_soc_sensor='sensor.soc', battery_capacity_kwh=10,
+                                            battery_min_soc_percent=20, solcast_today_sensor='sensor.sun', **before)
+            options = self.options()
+            await options.async_step_battery()
+            saved = await options.async_step_battery({
+                'planner_name': 'Accu', 'battery_soc_sensor': 'sensor.soc', 'battery_capacity_kwh': 10,
+                'battery_min_soc_percent': 20, 'solar_forecast': 'sensor.sun'})
+            self.assertEqual(saved['type'], 'create_entry', saved)
+            data = self.home.subentries['b'].data
+            self.assertEqual(battery_control_limits(data), (6., 6.))
+            self.assertNotIn('battery_solar_export', data)
+            # Other batteries still get a plan only: their own stop is unconfirmed.
+            self.assertIsNone(battery_control_limits({**data, 'battery_min_soc_percent': 25}))
 
     def test_household_retains_control_choice_until_form_save(self):
         from custom_components.smart_energy_planner.household import child_data

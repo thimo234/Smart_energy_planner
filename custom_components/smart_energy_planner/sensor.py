@@ -123,17 +123,28 @@ class ElectricityPriceSensor(SensorEntity):
     def __init__(self, entry_id, source, key, name):
         self.source = source
         self.key = key
+        self.entry_id = entry_id
         self._attr_name = name
         self._attr_unique_id = f'{entry_id}_prices_{key}'
         self._attr_device_info = {
             'identifiers': {(DOMAIN, entry_id + '_prices')}, 'name': source.title,
-            'manufacturer': 'Smart Energy Planner', 'via_device': (DOMAIN, entry_id),
+            'manufacturer': 'Smart Energy Planner', 'via_device_id': source.household_device_id,
         }
 
     async def async_added_to_hass(self):
         await super().async_added_to_hass()
         self.source.listeners.add(self.async_write_ha_state)
         self.async_on_remove(lambda: self.source.listeners.discard(self.async_write_ha_state))
+        # Home Assistant adds a renamed entity again: let the planners follow,
+        # but only reload once this addition has finished.
+        from homeassistant.helpers.event import async_call_later
+        self.async_on_remove(async_call_later(self.hass, 2, self._follow_rename))
+
+    @callback
+    def _follow_rename(self, _now):
+        from .household import use_own_prices
+        if entry := self.hass.config_entries.async_get_entry(self.entry_id):
+            use_own_prices(self.hass, entry, er.async_get(self.hass))
 
     @property
     def available(self):
@@ -161,7 +172,7 @@ class LocalSolarSensor(SensorEntity):
         self._attr_unique_id = f'{entry_id}_solar_{key}'
         self._attr_device_info = {
             'identifiers': {(DOMAIN, entry_id + '_solar')}, 'name': source.title,
-            'manufacturer': 'Smart Energy Planner', 'via_device': (DOMAIN, entry_id),
+            'manufacturer': 'Smart Energy Planner', 'via_device_id': source.household_device_id,
         }
 
     async def async_added_to_hass(self):
@@ -258,7 +269,7 @@ class PlannerSensor(CoordinatorEntity[SmartEnergyPlannerCoordinator], SensorEnti
             self._attr_device_info = {
                 'identifiers': {(DOMAIN, entry.entry_id)}, 'name': entry.title,
                 'manufacturer': 'Smart Energy Planner', 'model': coordinator._config['planner_kind'],
-                'via_device': (DOMAIN, entry.parent.entry_id),
+                'via_device_id': coordinator.shared_sources.household_device_id,
             }
 
     @property

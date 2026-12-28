@@ -57,7 +57,7 @@ class HouseholdBinarySensorTest(unittest.IsolatedAsyncioTestCase):
             spec.loader.exec_module(sensor_module)
         home = entry()
         home.subentries = {'price': sub('price', 'price_window')}
-        coordinator = NS(data=None, last_update_success=False, _config={'planner_kind': 'price_window'})
+        coordinator = NS(data=None, last_update_success=False, shared_sources=NS(household_device_id='root'), _config={'planner_kind': 'price_window'})
         hass = NS(data={DOMAIN: {'home': {'price': coordinator}, 'price': coordinator}})
         add = Mock()
         await async_setup_platform(hass, home, add, sensor_module._async_setup_planner_binary_sensors)

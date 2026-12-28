@@ -31,7 +31,6 @@ from custom_components.smart_energy_planner.battery_dispatch import (
     ETA,
 )
 
-EXPORT = 'ontladen_naar_net'
 
 
 class StandbyTest(unittest.TestCase):
@@ -203,88 +202,11 @@ class WakeTest(unittest.TestCase):
 
 
 
-class SolarSaleTest(unittest.TestCase):
-    start = datetime(2026, 6, 20, tzinfo=timezone.utc)
-
-    def plan(self, *, stock=10, load=.5, pv=4, sell=.34, later=.01, missing=False,
-             age=0, exposure=0, margin=.02, peak=0, limits=(6., 6.4), enabled=True, quarters=16):
-        rows = []
-        for i in range(quarters):
-            export = (sell if i == peak else .03) if i < 4 else later
-            rows.append(dict(start=self.start + timedelta(minutes=15*i),
-                             end=self.start + timedelta(minutes=15*(i+1)),
-                             price_known=True, demand_known=True, net_kw=-load if i < 4 else pv,
-                             import_price=.42 if i < 4 else .12, export_price=export,
-                             export_price_floor=None if missing else export))
-        return dispatch(rows, self.start, stock, 10, 6, 3, 3, margin, minimum=2, reserve={},
-                        dc_limits=limits, sample_at=self.start-timedelta(seconds=age),
-                        exposure=(0, exposure), soc_step=1., solar_export=enabled)[0]
-
-    def test_only_sell_increment_above_house_at_best_price(self):
-        for load in (0, .5):
-            plan = self.plan(load=load, peak=1)
-            self.assertEqual(plan[0]['mode'], HOME if load else OFF)
-            self.assertEqual(plan[1]['mode'], EXPORT)
-            self.assertEqual(plan[1]['execute_until'], plan[1]['start'])
-            solar = sum(w.get('charge_kwh', 0) for w in plan if w['mode'] == SUN)
-            self.assertAlmostEqual(solar * .90, .75 + .75 * load, places=5)
-
-    def test_refill_only_counts_sun_after_last_home_stop_guard(self):
-        short = self.plan(load=.5, pv=2.6, quarters=6)
-        self.assertNotIn(EXPORT, [w['mode'] for w in short])
-
-    def test_refill_preview_starts_after_last_home_stop_guard(self):
-        for quarters, pv in ((16, 2.6), (6, 3.)):
-            with self.subTest(quarters=quarters, pv=pv):
-                plan = self.plan(load=.5, pv=pv, quarters=quarters)
-                self.assertEqual(plan[0]['mode'], EXPORT)
-                stop = max(w['end'] for w in plan if w['mode'] == HOME)
-                earliest = datetime.fromisoformat(stop) + timedelta(seconds=300)
-                sun = [w for w in plan if w['mode'] == SUN]
-                self.assertGreaterEqual(datetime.fromisoformat(sun[0]['start']), earliest)
-                if quarters == 6:  # All 25 remaining minutes are needed at 3 kW.
-                    self.assertEqual(sun[0]['start'], earliest.isoformat())
-                self.assertAlmostEqual(sum(w['charge_kwh'] for w in sun), 1.25, places=5)
-
-    def test_no_sale_on_reserve_grid_or_insufficient_solar_or_profit(self):
-        for kw in [dict(stock=6), dict(stock=6.5), dict(pv=0), dict(stock=8, pv=.5),
-                   dict(load=3), dict(missing=True), dict(age=1800), dict(limits=None),
-                   dict(enabled=False), dict(sell=.04), dict(sell=-.1), dict(later=.34),
-                   dict(margin=.35), dict(exposure=3.9)]:
-            with self.subTest(kw=kw):
-                self.assertNotIn(EXPORT, [w['mode'] for w in self.plan(**kw)])
-
-    def test_sale_protects_later_home_demand_with_uncertain_stock(self):
-        # The current sale fits the release budget in every case. The sale
-        # and three HOME quarters together require 2.625 AC kWh above reserve.
-        for stock, exposure, age, allowed in ((8.85, 0, 0, False), (9., .15, 0, False),
-                                              (9., 0, 90, False), (9., .1, 50, True)):
-            with self.subTest(stock=stock, exposure=exposure, age=age):
-                plan = self.plan(stock=stock, load=2.5, exposure=exposure, age=age)
-                self.assertEqual(plan[0]['mode'], EXPORT if allowed else HOME)
-                if not allowed:
-                    self.assertNotIn(EXPORT, [w['mode'] for w in plan])
-
-    def test_sale_requires_new_decision_before_following_home_demand(self):
-        plan = self.plan(load=.5)
-        self.assertEqual(plan[0]['mode'], EXPORT)
-        self.assertEqual(plan[1]['mode'], HOME)
-        self.assertEqual(plan[1]['execute_until'], plan[1]['start'])
-        changed = self.plan(stock=7, load=.5)
-        self.assertNotIn(EXPORT, [w['mode'] for w in changed])
-
-    def test_current_sale_does_not_borrow_charge_budget(self):
-        plan = self.plan(load=0)
-        self.assertEqual(plan[0]['mode'], EXPORT)
-        self.assertEqual(plan[0]['execute_until'], plan[0]['end'])
-        self.assertTrue(all(w['execute_until'] == w['start'] for w in plan[1:]))
-
-
 class PurchaseMarginTest(unittest.TestCase):
     start = datetime(2026, 12, 18, 19, tzinfo=timezone.utc)
 
     def replay(self, tariffs, *, soc=94, margin=.10, demand=2., instance=None,
-               solar=None, minutes=0, age=0, solar_export=False):
+               solar=None, minutes=0, age=0):
         data = dict(upcoming_energy_price_windows=[], estimated_hourly_home_demand=[],
                     estimated_hourly_solar_forecast=[])
         for i, price in enumerate(tariffs):
@@ -307,26 +229,7 @@ class PurchaseMarginTest(unittest.TestCase):
                                 sample_at=now - timedelta(seconds=age),
                                 isolated_cycles=True, live_battery_replan=True,
                                 legacy_options={'battery_apx_control': True,
-                                                'battery_solar_export': solar_export,
                                                 'export_price_sensor': 'sensor.prices'})[2]
-
-    def test_solar_export_is_opt_in_and_expiring(self):
-        c = coordinator()
-        opts = dict(soc=100, demand=.5, margin=.02, solar=[0, 5, 5, 5])
-        for enabled, age, expected in [(False, 0, HOME), (True, 1800, OFF), (True, 0, EXPORT)]:
-            plan = self.replay([.42, .12, .12, .12], instance=c, age=age,
-                               solar_export=enabled, **opts)
-            if age:
-                self.assertNotEqual(plan.battery_strategy, EXPORT)
-            else:
-                self.assertEqual(plan.battery_strategy, expected)
-        first = plan.planned_battery_mode_windows[0]
-        self.assertGreater(first['execute_until'], first['start'])
-        self.assertLessEqual(first['execute_until'], first['end'])
-        self.assertTrue(any(w['mode'] == SUN for w in plan.planned_battery_mode_windows))
-        c._settle_dispatch(self.start.timestamp() + 60, EXPORT)
-        self.assertGreater(c._dispatch_energy[2], 0)
-        self.assertEqual(c._dispatch_energy[1], 0)
 
     def test_partial_refill_survives_reload_without_duplicate_purchase(self):
         import json

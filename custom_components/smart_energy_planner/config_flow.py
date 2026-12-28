@@ -21,7 +21,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers import selector
 from .const import (PLANNER_KIND_DEMAND, CONF_DEMAND_DEVICES, CONF_DEMAND_ENERGY_SENSORS,
                     CONF_DEMAND_FORECAST_SENSOR)
-from .const import (PLANNER_KIND_HOUSEHOLD, SHARED_SOURCE_KEYS,
+from .const import (PLANNER_KIND_HOUSEHOLD, PRICE_SOURCE_KEYS, SHARED_SOURCE_KEYS,
                     CONF_SOLAR_ENERGY_SENSOR, CONF_WEATHER_ENTITY, LEGACY_DC_KEYS, RETIRED_CONFIG_KEYS)
 from .solar_source import reference as solcast_reference
 from .household import (adoption_conflicts, child_data, is_self_forecast, legacy_available, merged_data,
@@ -33,9 +33,10 @@ def _build_household_schema(hass, data=None):
     fields = {}
     for marker, value in _build_battery_schema(hass, data).schema.items():
         key = marker.schema
-        if key == CONF_TOTAL_ENERGY_SENSOR or (key not in SHARED_SOURCE_KEYS and key != CONF_PLANNER_NAME):
+        # Prices always come from the household's own price device.
+        if key in PRICE_SOURCE_KEYS or key == CONF_TOTAL_ENERGY_SENSOR or (key not in SHARED_SOURCE_KEYS and key != CONF_PLANNER_NAME):
             continue
-        if key in SHARED_SOURCE_KEYS - {CONF_PRICE_SENSOR, CONF_EXPORT_PRICE_TAX_DEDUCTION, CONF_PRICE_RESOLUTION}:
+        if key in SHARED_SOURCE_KEYS - {CONF_PRICE_RESOLUTION}:
             current = (data or {}).get(key)
             marker = vol.Optional(key, **({'default': current} if current else {}))
         fields[marker] = value
@@ -74,8 +75,6 @@ from .const import (
     DEFAULT_BATTERY_RESERVE_DAY_PREMIUM_PERCENT,
     CONF_BATTERY_SOC_SENSOR,
     CONF_BATTERY_APX_CONTROL,
-    CONF_BATTERY_SOLAR_EXPORT,
-    battery_control_limits,
     CONF_BATTERY_DISCHARGE_POWER_SENSOR,
     CONF_BATTERY_DISCHARGED_ENERGY_SENSOR,
     CONF_EXPORT_PRICE_SENSOR,
@@ -288,12 +287,6 @@ def _build_battery_schema(hass: HomeAssistant, user_input: dict[str, Any] | None
                 CONF_BATTERY_DISCHARGED_ENERGY_SENSOR,
                 **({'default': user_input[CONF_BATTERY_DISCHARGED_ENERGY_SENSOR]} if user_input.get(CONF_BATTERY_DISCHARGED_ENERGY_SENSOR) else {}),
             ): selector.EntitySelector(selector.EntitySelectorConfig(domain='sensor')),
-            vol.Required(
-                CONF_BATTERY_APX_CONTROL, default=bool(battery_control_limits(user_input)),
-            ): selector.BooleanSelector(),
-            vol.Required(
-                CONF_BATTERY_SOLAR_EXPORT, default=user_input.get(CONF_BATTERY_SOLAR_EXPORT, False),
-            ): selector.BooleanSelector(),
             vol.Required(
                 CONF_PRICE_RESOLUTION,
                 default=user_input.get(CONF_PRICE_RESOLUTION, DEFAULT_PRICE_RESOLUTION),
@@ -623,6 +616,8 @@ class DeviceForms:
         # A pending parent cleanup must not overwrite an explicit edit.
         data[SOLAR_MIGRATED] = True
         data[CONF_PLANNER_KIND] = PLANNER_KIND_BATTERY
+        # Always publish an executable strategy; the user's own automation controls the battery.
+        data[CONF_BATTERY_APX_CONTROL] = True
         choice = data.pop('solar_forecast', None)
         data.pop(CONF_SOLAR_ENERGY_SENSOR, None)
         data.pop('solar_subentry_id', None)
@@ -1020,7 +1015,7 @@ class SmartEnergyPlannerOptionsFlow(DeviceForms, OptionsFlow):
             data = {**{key: None for key in SHARED_SOURCE_KEYS},
                     CONF_DEMAND_ENERGY_SENSORS: [],
                     CONF_HOME_CONSUMPTION_ENERGY_SENSOR: None,
-                    CONF_EXPORT_PRICE_TAX_DEDUCTION: DEFAULT_EXPORT_PRICE_TAX_DEDUCTION,
+                    **{k: _normalize_selector_value(merged[k]) for k in PRICE_SOURCE_KEYS if k in merged},
                     **_normalize_selector_values(user_input), CONF_PLANNER_KIND: PLANNER_KIND_HOUSEHOLD}
             previous = [merged[CONF_HOME_CONSUMPTION_ENERGY_SENSOR],
                         *current.get(CONF_DEMAND_ENERGY_SENSORS, [])]
@@ -1053,6 +1048,7 @@ class SmartEnergyPlannerOptionsFlow(DeviceForms, OptionsFlow):
         if user_input is not None:
             user_input = _normalize_selector_values(user_input)
             if planner_kind == PLANNER_KIND_BATTERY:
+                user_input[CONF_BATTERY_APX_CONTROL] = True
                 user_input[CONF_SOLCAST_TOMORROW_SENSOR] = user_input.get(CONF_SOLCAST_TOMORROW_SENSOR) or None
             options_data = _merge_options_data(
                 merged,

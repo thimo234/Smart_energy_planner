@@ -52,7 +52,6 @@ from .battery_margin import observed_partial_pv
 from .battery_planner import normalize_full_battery_charge_mode, summarize_battery_cycles
 from .const import (
     CONF_BATTERY_APX_CONTROL,
-    CONF_BATTERY_SOLAR_EXPORT,
     CONF_BATTERY_NO_CHARGE_MIN_SOC_PERCENT,
     CONF_BATTERY_CAPACITY_KWH,
     CONF_BATTERY_MAX_CHARGE_KW,
@@ -2105,10 +2104,6 @@ class SmartEnergyPlannerCoordinator(DataUpdateCoordinator[PlannerResult]):
             exposure=self._dispatch_energy[1:3], last_direction=self._last_direction,
             minimum=battery_capacity * battery_min_soc_percent / 100,
             receipt=getattr(self, '_reserve_refill', None), reserve=reserve,
-            solar_export=(self._config.get(CONF_BATTERY_SOLAR_EXPORT) is True
-                          and self._config.get(CONF_BATTERY_APX_CONTROL) is True
-                          and bool(self._config_entity_id(CONF_EXPORT_PRICE_SENSOR))
-                          and not getattr(self, '_invalid_energy', False)),
         ) if battery_enabled else ([], 'not_applicable')
         if reserve:
             battery_no_charge_min_soc_percent = max(

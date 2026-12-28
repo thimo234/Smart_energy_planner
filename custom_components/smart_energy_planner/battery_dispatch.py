@@ -292,121 +292,9 @@ def _preview_reserve(rows, steps, stock, floor, minimum, continuing):
         _join_charges(rows, steps, continuing, delay=False)
 
 
-def _solar_sale(rows, steps, slots, tables, stock, capacity, floor, discharge, continuing,
-                seconds_left, stock_buffer):
-    """Try one export window before the next solar surplus. Replan on each report.
-
-    Compare against serving the same household demand. The ordinary optimizer
-    must refill the extra draw naturally from solar, reaching the same full
-    battery before leaving the surplus block. Never rely on a grid purchase.
-    """
-    first = next((i for i in range(len(rows)) if slots[i]['net_kw'] > 0), None)
-    if not first or rows[first][0] - rows[0][0] > 18 * 3600:
-        return
-    energy = stock
-    solar_ready = rows[first][0]
-    candidates = []
-    for i, (start, end, _, _) in enumerate(rows[:first]):
-        mode, delta = steps[i]
-        # Do not displace home use or count energy bought before sunrise.
-        needed = -slots[i]['net_kw'] * (end - start) / 3600 / ETA
-        if mode not in (OFF, HOME) or abs(needed + delta) > 1e-8:
-            return
-        energy += delta
-        if mode == HOME:
-            solar_ready = max(solar_ready, end + STOP_GUARD)
-        price = slots[i].get('export_price_floor')
-        if (type(price) not in (int, float) or not isfinite(price) or price <= 0
-                or slots[i].get('export_price') is None or not isfinite(slots[i]['export_price'])
-                or price > slots[i]['export_price'] + 1e-9
-                or end + STOP_GUARD > rows[first][0] or end - start > 960
-                or (i == 0 and end - start > seconds_left)):
-            continue
-        draw = discharge * (end - start) / 3600 / ETA
-        if draw > needed + 1e-8:
-            candidates.append((i, draw, draw - needed, price))
-    if not candidates:
-        return
-    # EXPORT already stops in time, but the following HOME may run until
-    # sunrise. Clip only the sale trial, leaving the ordinary plan intact.
-    sale_rows = rows.copy()
-    pause = None
-    block = []
-    for i in range(first, len(rows)):
-        if slots[i]['net_kw'] <= 0:
-            break
-        sun = next((o for o in rows[i][3] if o[0] == SUN), None)
-        # A blended tariff does not price a partial solar refill reliably.
-        if (not sun or not isfinite(slots[i]['export_price_floor'])
-                or abs(slots[i]['export_price_floor'] - slots[i]['export_price']) > 1e-9):
-            return
-        start, end, price, _ = rows[i]
-        if end <= solar_ready:
-            sale_rows[i] = start, end, price, []
-        elif start < solar_ready:
-            pause = i, (start, solar_ready, price, [])
-            usable = sun[1] * (end - solar_ready) / (end - start)
-            sale_rows[i] = solar_ready, end, price, [(SUN, usable, sun[2])]
-        block.append((i, sun[2]))
-    if abs(energy + sum(steps[i][1] for i, _ in block) - capacity) > 1e-8:
-        return
-    base_starts = _starts(rows, steps, continuing)
-    best_gain, best = 0., None
-    for index, draw, extra, price in candidates:
-        level = energy - extra
-        # All pre-solar HOME demand must fit even at the lowest plausible stock.
-        if level < floor + stock_buffer - 1e-8:
-            continue
-        trial = steps.copy()
-        trial[index] = (EXPORT, -draw)
-        previous = OFF
-        cost = 0.
-        added = []
-        for i, rate in block:
-            _, mode, target, fraction = _choice(level, capacity, floor, sale_rows[i][3],
-                                                 tables[-1-i], previous)
-            delta = target - level
-            # The solar rate includes foregone export, losses and the user's
-            # minimum margin. Never count the existing charge as replacement.
-            change = delta - steps[i][1]
-            cost += change * rate
-            if change > 0:
-                added.append((rate, change))
-            trial[i] = mode, delta
-            previous = mode if fraction >= 1.-1e-9 else OFF
-            level = target
-        if abs(level - capacity) > 1e-8:
-            continue
-        # A shifted baseline charge must not subsidize an unprofitable sale.
-        # Also price just the extra energy at the most expensive added rates.
-        remaining, marginal = extra, 0.
-        for rate, amount in sorted(added, reverse=True):
-            used = min(remaining, amount)
-            marginal += used * rate
-            remaining -= used
-        gain = extra * ETA * price - max(cost, marginal)
-        option = (EXPORT, -draw, price * ETA)
-        sale_rows[index][3].append(option)
-        starts = _starts(sale_rows, trial, continuing)
-        sale_rows[index][3].pop()
-        gain -= max(0, starts - base_starts) * START_COST
-        if gain > best_gain + 1e-9:
-            best_gain, best = gain, (index, option, trial)
-    if best:
-        index, option, trial = best
-        rows[:] = sale_rows
-        steps[:] = trial
-        rows[index][3].append(option)
-        if pause:
-            i, idle = pause
-            rows.insert(i, idle)
-            steps.insert(i, (OFF, 0.))
-
-
 def dispatch(slots, now, stock, capacity, floor, charge, discharge, margin, *,
              continuing=OFF, reference=None, sample_at=None, soc_step=None, dc_limits=None,
-             exposure=(0., 0.), last_direction=(OFF, 0.), minimum=None, receipt=None, reserve=None,
-             solar_export=False):
+             exposure=(0., 0.), last_direction=(OFF, 0.), minimum=None, receipt=None, reserve=None):
     """Minimize incremental energy cost plus acquisition margin and switch cost.
 
     Terminal energy retains replacement value at the cheapest known tariff.
@@ -424,8 +312,6 @@ def dispatch(slots, now, stock, capacity, floor, charge, discharge, margin, *,
                 type(v) in (float, int) and isfinite(v) and v > 0 for v in dc_limits)):
             return [], 'invalid_battery_inputs'
         fill_kw, draw_kw = max(fill_kw, dc_limits[0]), max(draw_kw, dc_limits[1])
-    if solar_export:
-        slots = [s for s in slots if s['end'].timestamp() > now.timestamp()]
     rows = list(_intervals(slots, now, charge, discharge, max(0., margin)))
     if not rows:
         return [], 'missing_price_or_demand'
@@ -500,14 +386,6 @@ def dispatch(slots, now, stock, capacity, floor, charge, discharge, margin, *,
     # An outstanding reserve refill may move forward, never past its deadline.
     _join_charges(rows, steps, continuing, delay=not (receipt or reserve))
     uncertainty = capacity * abs(1.0 if soc_step is None else soc_step) / 100
-    if (solar_export and not stale and dc_limits and not reserve and not receipt
-            and discharge > 0 and measured > floor and isfinite(uncertainty)):
-        unconfirmed = max(age, exposure[1] * 3600 / draw_kw)
-        seconds_left = min(1800 - age, (measured - floor - uncertainty) * 3600 / draw_kw
-                           - unconfirmed - STOP_GUARD)
-        if seconds_left > 1:
-            _solar_sale(rows, steps, slots, tables, measured, capacity, floor, discharge,
-                        continuing, seconds_left, uncertainty + unconfirmed * draw_kw / 3600)
     # An idle battery reports no new level, so an old reading still gets a preview.
     if flexible and not receipt and not reserve and measured >= floor:
         _preview_reserve(rows, steps, measured, floor, minimum, continuing)

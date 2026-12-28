@@ -748,11 +748,13 @@ class LocalSolarSensorTest(unittest.TestCase):
         from custom_components.smart_energy_planner import sensor
         now = sensor.dt_util.now()
         current = int(now.timestamp()) // 900 * 900
-        source = types.SimpleNamespace(title='Dak garage', subentry_id='pv', primary=False, listeners=set(), fetched=current,
+        source = types.SimpleNamespace(household_device_id='root', title='Dak garage', subentry_id='pv', primary=False, listeners=set(), fetched=current,
             current=lambda at: dict(today=2.1, samples=5, quarters={current: .12, current+86400*2: .4}))
         entity = sensor.LocalSolarSensor('house', source, 'today', 'Today', 'kWh')
         self.assertIn((sensor.DOMAIN, 'house_solar'), entity._attr_device_info['identifiers'])
         self.assertEqual(entity._attr_device_info['name'], 'Dak garage')
+        # via_device is refused as soon as Home Assistant adds a renamed entity again.
+        self.assertEqual(entity._attr_device_info['via_device_id'], 'root')
         self.assertAlmostEqual(entity.native_value, 2.1)
         self.assertEqual(len(entity.extra_state_attributes['quarters']), 1)
         source.log = {'archive': {'1': []}}

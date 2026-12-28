@@ -313,7 +313,7 @@ async def _async_setup_household(hass, entry):
     shared = SharedSources()
     children = {}
     from .household import (ensure_forecast_device, link_forecast_entities, migrate_household_solar,
-                            price_device, solar_device)
+                            price_device, solar_device, use_own_prices)
     migrate_household_solar(hass, entry, er.async_get(hass), dr.async_get(hass))
     device = solar_device(entry)
     if device:
@@ -338,6 +338,7 @@ async def _async_setup_household(hass, entry):
     prices = None
     if device := price_device(entry):
         from .prices import PriceSource
+        use_own_prices(hass, entry, er.async_get(hass))
         prices = PriceSource(hass, dict(device.data), device.title or 'Stroomprijzen', device.subentry_id)
         # Before the sensors: known prices are available right after a restart.
         await prices.load(entry.entry_id)
@@ -352,6 +353,8 @@ async def _async_setup_household(hass, entry):
         entry.async_on_unload(remove_price_source)
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = children
     root = ensure_forecast_device(hass, entry, dr.async_get(hass))
+    for source in filter(None, (shared, prices, getattr(shared, 'solar', None))):
+        source.household_device_id = root.id
     overview = None
     try:
         await async_migrate_home_consumption(hass, entry, er.async_get(hass), root)

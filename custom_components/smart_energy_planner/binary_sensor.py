@@ -86,7 +86,7 @@ class PriceWindowBinarySensor(CoordinatorEntity[SmartEnergyPlannerCoordinator], 
             self._attr_device_info = {
                 'identifiers': {(DOMAIN, entry.entry_id)}, 'name': entry.title,
                 'manufacturer': 'Smart Energy Planner', 'model': PLANNER_KIND_PRICE_WINDOW,
-                'via_device': (DOMAIN, entry.parent.entry_id),
+                'via_device_id': coordinator.shared_sources.household_device_id,
             }
         self._boundary_unsub = None
 

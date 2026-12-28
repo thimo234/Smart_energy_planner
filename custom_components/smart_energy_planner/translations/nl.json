@@ -17,19 +17,15 @@
         "title": "Huishouden",
         "description": "Stel de gedeelde bronnen en de ingebouwde verbruiksprognose in. Voeg de zonneprognose, accu’s en prijsvensterplanners apart toe onder Smart Energy Planner.",
         "data": {
-          "price_sensor": "Energieprijs sensor",
-          "export_price_sensor": "Terugleverprijs sensor",
           "weather_entity": "Weersverwachting (optioneel, per uur)",
           "price_resolution": "Prijsinterval energiecontract",
           "home_consumption_energy_sensor": "Totaal zelf gebruikte energie (Wh of kWh)",
           "demand_energy_sensors": "Energiemeters van apparaten",
           "price_window_duration_hours": "Duur goedkoop blok voor verbruiksprognose (uur)",
           "price_window_whole_hour_start": "Start goedkoop blok voor verbruiksprognose op het hele uur",
-          "planner_name": "Naam",
-          "export_price_tax_deduction": "Belastingaftrek terugleverprijs (EUR/kWh)"
+          "planner_name": "Naam"
         },
         "data_description": {
-          "export_price_tax_deduction": "Alleen bij een lege terugleversensor of dezelfde sensor als de importprijs: terugleverprijs = importprijs min dit bedrag. 0,11 betekent 11 cent/kWh; 0 schakelt de aftrek uit. Gebruik een importprijs inclusief belasting. Een aparte terugleversensor wordt niet aangepast.",
           "demand_energy_sensors": "Kies Wh/kWh-tellers (total of total_increasing), geen vermogenssensoren. De planner leert per apparaat op welke tijden en weekdagen het stroom gebruikt en hoe het reageert op goedkope en dure prijsblokken. De optionele totaalmeter omvat deze apparaten; alleen het restverbruik wordt erbij geteld."
         }
       },
@@ -41,8 +37,6 @@
           "export_price_sensor": "Terugleverprijs sensor",
           "solcast_today_sensor": "Solcast zonneverwachting voor vandaag",
           "battery_soc_sensor": "Accu laadstatus sensor",
-          "battery_solar_export": "APX: boven de reserve terugleveren om ruimte te maken voor zon (vereist netontlading)",
-          "battery_apx_control": "APX 10 kWh aansturen (zelfstandige stop op 20% en 100%; uit = alleen plannen)",
           "battery_discharge_power_sensor": "Actueel ontlaadvermogen (optioneel, W)",
           "battery_discharged_energy_sensor": "Totale ontlading accu (optioneel, kWh; stap ≤ 0,1, vertraging ≤ 60 s)",
           "weather_entity": "Weersverwachting (optioneel, per uur)",
@@ -97,8 +91,6 @@
           "export_price_sensor": "Terugleverprijs sensor",
           "solcast_today_sensor": "Solcast zonneverwachting voor vandaag",
           "battery_soc_sensor": "Accu laadstatus sensor",
-          "battery_solar_export": "APX: boven de reserve terugleveren om ruimte te maken voor zon (vereist netontlading)",
-          "battery_apx_control": "APX 10 kWh aansturen (zelfstandige stop op 20% en 100%; uit = alleen plannen)",
           "battery_discharge_power_sensor": "Actueel ontlaadvermogen (optioneel, W)",
           "battery_discharged_energy_sensor": "Totale ontlading accu (optioneel, kWh; stap ≤ 0,1, vertraging ≤ 60 s)",
           "weather_entity": "Weersverwachting (optioneel, per uur)",
@@ -144,12 +136,8 @@
         "title": "Huis en bronnen",
         "description": "Bij een huishouden gelden gewijzigde gedeelde bronnen voor alle onderliggende planners. Bij een bestaande losse planner blijven de instellingen lokaal.",
         "data": {
-          "price_sensor": "Energieprijs sensor",
-          "export_price_sensor": "Terugleverprijs sensor",
           "solcast_today_sensor": "Solcast zonneverwachting voor vandaag",
           "battery_soc_sensor": "Accu laadstatus sensor",
-          "battery_solar_export": "APX: boven de reserve terugleveren om ruimte te maken voor zon (vereist netontlading)",
-          "battery_apx_control": "APX 10 kWh aansturen (zelfstandige stop op 20% en 100%; uit = alleen plannen)",
           "battery_discharge_power_sensor": "Actueel ontlaadvermogen (optioneel, W)",
           "battery_discharged_energy_sensor": "Totale ontlading accu (optioneel, kWh; stap ≤ 0,1, vertraging ≤ 60 s)",
           "weather_entity": "Weersverwachting (optioneel, per uur)",
@@ -166,7 +154,6 @@
           "battery_reserve_day_premium_percent": "Minimale stijging dagprijs boven vorige week voor reservevrijgave (%)",
           "battery_max_charge_kw": "Verwacht maximaal laadvermogen (kW)",
           "battery_max_discharge_kw": "Verwacht maximaal ontlaadvermogen (kW)",
-          "export_price_tax_deduction": "Belastingaftrek terugleverprijs (EUR/kWh)",
           "price_peak_min_gap_hours": "Minimale pauze tussen prijspiekblokken (uren)",
           "price_peak_min_prominence_percent": "Minimale piekhoogte (% van prijsverschil)",
           "demand_forecast_sensor": "Verbruiksvoorspelling (optioneel)",
@@ -176,7 +163,6 @@
           "solcast_tomorrow_sensor": "Solcast-zonvoorspelling voor morgen"
         },
         "data_description": {
-          "export_price_tax_deduction": "Alleen bij een lege terugleversensor of dezelfde sensor als de importprijs: terugleverprijs = importprijs min dit bedrag. 0,11 betekent 11 cent/kWh; 0 schakelt de aftrek uit. Gebruik een importprijs inclusief belasting. Een aparte terugleversensor wordt niet aangepast.",
           "price_peak_min_gap_hours": "Alleen voor dure prijspieken. Minimaal 0,25 uur laag tussen blokken. Bestaande blokken blijven vaststaan.",
           "price_peak_min_prominence_percent": "Filter kleine pieken op hoogte boven omliggende dalen als percentage van het dagverschil. Voor de venstergrens: dit percentage tussen het volgende dal en de top (50% is halverwege). 0 schakelt het hoogtefilter uit. Alleen voor dure pieken.",
           "price_window_duration_hours": "Maximale duur voor dure pieken. Kort beide flanken in op basis van de top en het volgende dal. Neem latere lagere toppen boven de grens mee in hetzelfde blok. Actieve starts blijven vast. Goedkope blokken behouden hun vaste duur.",
@@ -215,7 +201,7 @@
       },
       "prices": {
         "title": "Stroomprijzen",
-        "description": "Haalt de Nederlandse kwartierprijzen op bij Nord Pool en maakt er twee prijzen van. Inkoop = marktprijs + 21% btw + energiebelasting + inkoopvergoeding. Teruglevering = marktprijs + verkoopvergoeding, zonder btw en energiebelasting. Kies de twee sensoren daarna als prijsbron: tandwiel naast Smart Energy Planner, Huis en bronnen.",
+        "description": "Haalt de Nederlandse kwartierprijzen op bij Nord Pool en maakt er twee prijzen van. Inkoop = marktprijs + 21% btw + energiebelasting + inkoopvergoeding. Teruglevering = marktprijs + verkoopvergoeding, zonder btw en energiebelasting. De planner gebruikt deze twee prijzen automatisch.",
         "data": {
           "planner_name": "Naam",
           "price_markup": "Inkoopvergoeding leverancier, incl. btw",
@@ -230,11 +216,9 @@
       },
       "battery": {
         "title": "Accuplanner",
-        "description": "Prijzen en hoofdverbruik komen uit het huishouden.",
+        "description": "Prijzen en hoofdverbruik komen uit het huishouden. De planner geeft alleen een strategie door; een eigen automatisering stuurt de accu aan. Een uitvoerbare strategie is er bij 10 kWh en een minimum van 20%, anders alleen een plan.",
         "data": {
           "battery_soc_sensor": "Accu laadstatus sensor",
-          "battery_solar_export": "APX: boven de reserve terugleveren om ruimte te maken voor zon (vereist netontlading)",
-          "battery_apx_control": "APX 10 kWh aansturen (zelfstandige stop op 20% en 100%; uit = alleen plannen)",
           "battery_discharge_power_sensor": "Actueel ontlaadvermogen (optioneel, W)",
           "battery_discharged_energy_sensor": "Totale ontlading accu (optioneel, kWh; stap ≤ 0,1, vertraging ≤ 60 s)",
           "price_resolution": "Prijsinterval energiecontract",
@@ -305,11 +289,9 @@
         },
         "configure": {
           "title": "Accuplanner",
-          "description": "Prijzen en hoofdverbruik komen uit het huishouden.",
+          "description": "Prijzen en hoofdverbruik komen uit het huishouden. De planner geeft alleen een strategie door; een eigen automatisering stuurt de accu aan. Een uitvoerbare strategie is er bij 10 kWh en een minimum van 20%, anders alleen een plan.",
           "data": {
             "battery_soc_sensor": "Accu laadstatus sensor",
-            "battery_solar_export": "APX: boven de reserve terugleveren om ruimte te maken voor zon (vereist netontlading)",
-            "battery_apx_control": "APX 10 kWh aansturen (zelfstandige stop op 20% en 100%; uit = alleen plannen)",
             "battery_discharge_power_sensor": "Actueel ontlaadvermogen (optioneel, W)",
             "battery_discharged_energy_sensor": "Totale ontlading accu (optioneel, kWh; stap ≤ 0,1, vertraging ≤ 60 s)",
             "price_resolution": "Prijsinterval energiecontract",
@@ -399,8 +381,6 @@
           "description": "Prijzen en hoofdverbruik komen uit het huishouden.",
           "data": {
             "battery_soc_sensor": "Accu laadstatus sensor",
-            "battery_solar_export": "APX: boven de reserve terugleveren om ruimte te maken voor zon (vereist netontlading)",
-            "battery_apx_control": "APX 10 kWh aansturen (zelfstandige stop op 20% en 100%; uit = alleen plannen)",
             "battery_discharge_power_sensor": "Actueel ontlaadvermogen (optioneel, W)",
             "battery_discharged_energy_sensor": "Totale ontlading accu (optioneel, kWh; stap ≤ 0,1, vertraging ≤ 60 s)",
             "price_resolution": "Prijsinterval energiecontract",
@@ -470,8 +450,6 @@
           "description": "Prijzen en hoofdverbruik komen uit het huishouden.",
           "data": {
             "battery_soc_sensor": "Accu laadstatus sensor",
-            "battery_solar_export": "APX: boven de reserve terugleveren om ruimte te maken voor zon (vereist netontlading)",
-            "battery_apx_control": "APX 10 kWh aansturen (zelfstandige stop op 20% en 100%; uit = alleen plannen)",
             "battery_discharge_power_sensor": "Actueel ontlaadvermogen (optioneel, W)",
             "battery_discharged_energy_sensor": "Totale ontlading accu (optioneel, kWh; stap ≤ 0,1, vertraging ≤ 60 s)",
             "price_resolution": "Prijsinterval energiecontract",
@@ -576,7 +554,7 @@
         },
         "configure": {
           "title": "Stroomprijzen",
-          "description": "Haalt de Nederlandse kwartierprijzen op bij Nord Pool en maakt er twee prijzen van. Inkoop = marktprijs + 21% btw + energiebelasting + inkoopvergoeding. Teruglevering = marktprijs + verkoopvergoeding, zonder btw en energiebelasting. Kies de twee sensoren daarna als prijsbron: tandwiel naast Smart Energy Planner, Huis en bronnen.",
+          "description": "Haalt de Nederlandse kwartierprijzen op bij Nord Pool en maakt er twee prijzen van. Inkoop = marktprijs + 21% btw + energiebelasting + inkoopvergoeding. Teruglevering = marktprijs + verkoopvergoeding, zonder btw en energiebelasting. De planner gebruikt deze twee prijzen automatisch.",
           "data": {
             "planner_name": "Naam",
             "price_markup": "Inkoopvergoeding leverancier, incl. btw",

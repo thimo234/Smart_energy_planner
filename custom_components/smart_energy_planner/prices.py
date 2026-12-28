@@ -62,6 +62,8 @@ def day_bounds(day, tzinfo):
 
 
 class PriceSource:
+    household_device_id = None
+
     def __init__(self, hass, config, title, subentry_id):
         self.hass = hass
         self.config = config

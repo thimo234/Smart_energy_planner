@@ -10,6 +10,7 @@ STORAGE_VERSION = 1
 STORAGE_KEY = f"{DOMAIN}_runtime_store"
 
 PLANNER_KIND_HOUSEHOLD = "household"
+PRICE_SOURCE_KEYS = frozenset({"price_sensor", "export_price_sensor", "export_price_tax_deduction"})
 # Only the household owns these keys; planner policy remains child-local.
 SHARED_SOURCE_KEYS = frozenset({
     "price_sensor", "export_price_sensor", "export_price_tax_deduction",
@@ -32,7 +33,7 @@ RETIRED_CONFIG_KEYS = frozenset({
     CONF_TEMPERATURE_HISTORY_SENSOR, "outdoor_temperature_sensor", "battery_enabled", "battery_charge_safety_margin",
     "battery_demand_safety_margin", "battery_solar_transition_buffer_minutes",
     'battery_running_status_sensor', 'battery_home_cutoff_mode', 'battery_grid_cutoff_mode',
-    'battery_fault_sensor',
+    'battery_fault_sensor', 'battery_solar_export',
 })
 CONF_PRICE_RESOLUTION = "price_resolution"
 CONF_PRICE_WINDOW_TYPE = "price_window_type"
@@ -47,7 +48,6 @@ DEFAULT_PRICE_PEAK_MIN_PROMINENCE_PERCENT = 10.0
 CONF_BATTERY_ENABLED = "battery_enabled"
 CONF_BATTERY_SOC_SENSOR = "battery_soc_sensor"
 CONF_BATTERY_APX_CONTROL = "battery_apx_control"
-CONF_BATTERY_SOLAR_EXPORT = "battery_solar_export"
 CONF_BATTERY_DISCHARGE_POWER_SENSOR = "battery_discharge_power_sensor"
 CONF_BATTERY_DISCHARGED_ENERGY_SENSOR = "battery_discharged_energy_sensor"
 CONF_BATTERY_CAPACITY_KWH = "battery_capacity_kwh"

@@ -141,6 +141,8 @@ async def async_hourly_production(hass, meter, start, end):
 
 
 class SolarSource:
+    household_device_id = None
+
     def __init__(self, hass, config):
         self.hass = hass
         self.reference_ids = [config.get('solcast_today_sensor'), config.get('solcast_tomorrow_sensor')]

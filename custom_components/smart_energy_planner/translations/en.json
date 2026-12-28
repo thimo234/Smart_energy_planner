@@ -17,19 +17,15 @@
         "title": "Household",
         "description": "Configure shared sources and the built-in home consumption forecast. Add the solar forecast, batteries and price-window planners separately under Smart Energy Planner.",
         "data": {
-          "price_sensor": "Energy price sensor",
-          "export_price_sensor": "Export price sensor",
           "weather_entity": "Weather forecast (optional, hourly)",
           "price_resolution": "Energy contract price interval",
           "home_consumption_energy_sensor": "Total household consumption (Wh or kWh)",
           "demand_energy_sensors": "Appliance energy meters",
           "price_window_duration_hours": "Cheap block duration for the consumption forecast (hours)",
           "price_window_whole_hour_start": "Start the consumption forecast cheap block on the whole hour",
-          "planner_name": "Name",
-          "export_price_tax_deduction": "Export price tax deduction (EUR/kWh)"
+          "planner_name": "Name"
         },
         "data_description": {
-          "export_price_tax_deduction": "When export sensor is empty or equals the import sensor: export price = import price minus this amount. 0.11 means 11 cents/kWh; 0 disables the deduction. Use an import price including tax. A separate export sensor is unchanged.",
           "demand_energy_sensors": "Select Wh/kWh counters (total or total_increasing), not power sensors. The planner learns when each appliance uses energy by time and weekday and how it responds to cheap and expensive price windows. The optional household total includes these devices; only residual consumption is added."
         }
       },
@@ -41,8 +37,6 @@
           "export_price_sensor": "Export price sensor",
           "solcast_today_sensor": "Solcast solar forecast for today",
           "battery_soc_sensor": "Battery state of charge sensor",
-          "battery_solar_export": "APX: export above reserve to make room for solar (requires grid discharge)",
-          "battery_apx_control": "Control APX 10 kWh (independent stops at 20% and 100%; off = preview only)",
           "battery_discharge_power_sensor": "Discharge power (optional, W)",
           "battery_discharged_energy_sensor": "Gross discharge meter (optional, kWh; step ≤ 0.1, lag ≤ 60 s)",
           "weather_entity": "Weather forecast (optional, hourly)",
@@ -97,8 +91,6 @@
           "export_price_sensor": "Export price sensor",
           "solcast_today_sensor": "Solcast solar forecast for today",
           "battery_soc_sensor": "Battery state of charge sensor",
-          "battery_solar_export": "APX: export above reserve to make room for solar (requires grid discharge)",
-          "battery_apx_control": "Control APX 10 kWh (independent stops at 20% and 100%; off = preview only)",
           "battery_discharge_power_sensor": "Discharge power (optional, W)",
           "battery_discharged_energy_sensor": "Gross discharge meter (optional, kWh; step ≤ 0.1, lag ≤ 60 s)",
           "weather_entity": "Weather forecast (optional, hourly)",
@@ -144,12 +136,8 @@
         "title": "Household",
         "description": "Household source changes apply to all its planners. Existing standalone planners retain their local settings.",
         "data": {
-          "price_sensor": "Energy price sensor",
-          "export_price_sensor": "Export price sensor",
           "solcast_today_sensor": "Solcast solar forecast for today",
           "battery_soc_sensor": "Battery state of charge sensor",
-          "battery_solar_export": "APX: export above reserve to make room for solar (requires grid discharge)",
-          "battery_apx_control": "Control APX 10 kWh (independent stops at 20% and 100%; off = preview only)",
           "battery_discharge_power_sensor": "Discharge power (optional, W)",
           "battery_discharged_energy_sensor": "Gross discharge meter (optional, kWh; step ≤ 0.1, lag ≤ 60 s)",
           "weather_entity": "Weather forecast (optional, hourly)",
@@ -166,7 +154,6 @@
           "battery_reserve_day_premium_percent": "Minimum day price increase over previous week for reserve release (%)",
           "battery_max_charge_kw": "Expected peak charging power (kW)",
           "battery_max_discharge_kw": "Expected peak discharging power (kW)",
-          "export_price_tax_deduction": "Export price tax deduction (EUR/kWh)",
           "price_peak_min_gap_hours": "Minimum off time between price peak blocks (hours)",
           "price_peak_min_prominence_percent": "Minimum peak prominence (% of price spread)",
           "demand_forecast_sensor": "Consumption forecast (optional)",
@@ -176,7 +163,6 @@
           "solcast_tomorrow_sensor": "Solcast solar forecast for tomorrow"
         },
         "data_description": {
-          "export_price_tax_deduction": "When export sensor is empty or equals the import sensor: export price = import price minus this amount. 0.11 means 11 cents/kWh; 0 disables the deduction. Use an import price including tax. A separate export sensor is unchanged.",
           "price_peak_min_gap_hours": "Only for expensive price peaks. At least 0.25 hours off between blocks. Existing blocks remain locked.",
           "price_peak_min_prominence_percent": "Filter minor peaks by height above surrounding valleys as a percentage of the daily range. For window boundaries, use this percentage between the following valley and the summit (50% is halfway). 0 disables the height filter. Expensive peaks only.",
           "price_window_duration_hours": "Maximum duration for expensive peaks. Trim both flanks using the summit and following valley. Include later lower summits above the threshold in the same block. Active starts stay fixed. Cheap blocks keep their fixed duration.",
@@ -215,7 +201,7 @@
       },
       "prices": {
         "title": "Electricity prices",
-        "description": "Fetches the Dutch quarter-hourly prices from Nord Pool and derives two tariffs. Purchase = market price + 21% VAT + energy tax + purchase fee. Feed-in = market price + feed-in bonus, without VAT and energy tax. Then select both sensors as price sources in the household settings.",
+        "description": "Fetches the Dutch quarter-hourly prices from Nord Pool and derives two tariffs. Purchase = market price + 21% VAT + energy tax + purchase fee. Feed-in = market price + feed-in bonus, without VAT and energy tax. The planner uses both prices automatically.",
         "data": {
           "planner_name": "Name",
           "price_markup": "Supplier purchase fee, incl. VAT",
@@ -230,11 +216,9 @@
       },
       "battery": {
         "title": "Battery planner",
-        "description": "Prices and total consumption come from the household.",
+        "description": "Prices and total consumption come from the household. The planner only publishes a strategy; your own automation controls the battery. An executable strategy needs 10 kWh and a 20% minimum, otherwise there is only a plan.",
         "data": {
           "battery_soc_sensor": "Battery state of charge sensor",
-          "battery_solar_export": "APX: export above reserve to make room for solar (requires grid discharge)",
-          "battery_apx_control": "Control APX 10 kWh (independent stops at 20% and 100%; off = preview only)",
           "battery_discharge_power_sensor": "Discharge power (optional, W)",
           "battery_discharged_energy_sensor": "Gross discharge meter (optional, kWh; step ≤ 0.1, lag ≤ 60 s)",
           "price_resolution": "Energy contract price interval",
@@ -305,11 +289,9 @@
         },
         "configure": {
           "title": "Battery planner",
-          "description": "Prices and total consumption come from the household.",
+          "description": "Prices and total consumption come from the household. The planner only publishes a strategy; your own automation controls the battery. An executable strategy needs 10 kWh and a 20% minimum, otherwise there is only a plan.",
           "data": {
             "battery_soc_sensor": "Battery state of charge sensor",
-            "battery_solar_export": "APX: export above reserve to make room for solar (requires grid discharge)",
-            "battery_apx_control": "Control APX 10 kWh (independent stops at 20% and 100%; off = preview only)",
             "battery_discharge_power_sensor": "Discharge power (optional, W)",
             "battery_discharged_energy_sensor": "Gross discharge meter (optional, kWh; step ≤ 0.1, lag ≤ 60 s)",
             "price_resolution": "Energy contract price interval",
@@ -399,8 +381,6 @@
           "description": "Prices and total consumption come from the household.",
           "data": {
             "battery_soc_sensor": "Battery state of charge sensor",
-            "battery_solar_export": "APX: export above reserve to make room for solar (requires grid discharge)",
-            "battery_apx_control": "Control APX 10 kWh (independent stops at 20% and 100%; off = preview only)",
             "battery_discharge_power_sensor": "Discharge power (optional, W)",
             "battery_discharged_energy_sensor": "Gross discharge meter (optional, kWh; step ≤ 0.1, lag ≤ 60 s)",
             "price_resolution": "Energy contract price interval",
@@ -470,8 +450,6 @@
           "description": "Prices and total consumption come from the household.",
           "data": {
             "battery_soc_sensor": "Battery state of charge sensor",
-            "battery_solar_export": "APX: export above reserve to make room for solar (requires grid discharge)",
-            "battery_apx_control": "Control APX 10 kWh (independent stops at 20% and 100%; off = preview only)",
             "battery_discharge_power_sensor": "Discharge power (optional, W)",
             "battery_discharged_energy_sensor": "Gross discharge meter (optional, kWh; step ≤ 0.1, lag ≤ 60 s)",
             "price_resolution": "Energy contract price interval",
@@ -576,7 +554,7 @@
         },
         "configure": {
           "title": "Electricity prices",
-          "description": "Fetches the Dutch quarter-hourly prices from Nord Pool and derives two tariffs. Purchase = market price + 21% VAT + energy tax + purchase fee. Feed-in = market price + feed-in bonus, without VAT and energy tax. Then select both sensors as price sources in the household settings.",
+          "description": "Fetches the Dutch quarter-hourly prices from Nord Pool and derives two tariffs. Purchase = market price + 21% VAT + energy tax + purchase fee. Feed-in = market price + feed-in bonus, without VAT and energy tax. The planner uses both prices automatically.",
           "data": {
             "planner_name": "Name",
             "price_markup": "Supplier purchase fee, incl. VAT",

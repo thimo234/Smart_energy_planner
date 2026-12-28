@@ -14,7 +14,7 @@ from types import SimpleNamespace
 from .const import (
     CONF_EXPORT_PRICE_TAX_DEDUCTION, CONF_PLANNER_KIND, CONF_PLANNER_NAME, CONF_PRICE_RESOLUTION,
     DEFAULT_PRICE_RESOLUTION, PRICE_RESOLUTION_HOURLY, PRICE_RESOLUTION_QUARTER_HOURLY, RETIRED_CONFIG_KEYS,
-    DEFAULT_EXPORT_PRICE_TAX_DEDUCTION, DOMAIN, PLANNER_KIND_DEMAND, PLANNER_KIND_HOUSEHOLD, SHARED_SOURCE_KEYS,
+    DEFAULT_EXPORT_PRICE_TAX_DEDUCTION, DOMAIN, PLANNER_KIND_DEMAND, PLANNER_KIND_HOUSEHOLD, PRICE_SOURCE_KEYS, SHARED_SOURCE_KEYS,
     CONF_TOTAL_ENERGY_SENSOR, CONF_DEMAND_DEVICES, CONF_DEMAND_ENERGY_SENSORS, CONF_TEMPERATURE_HISTORY_SENSOR,
     CONF_PRICE_WINDOW_DURATION_HOURS, CONF_PRICE_WINDOW_WHOLE_HOUR_START,
 )
@@ -36,6 +36,24 @@ def solar_device(parent):
 
 def price_device(parent):
     return next((s for s in getattr(parent, 'subentries', {}).values() if s.subentry_type == 'prices'), None)
+
+
+def use_own_prices(hass, parent, registry):
+    """Point every planner at the household's own price sensors, also after a rename."""
+    device = price_device(parent)
+    if device is None:
+        return
+    own = {}
+    for key, kind, name in (('price_sensor', 'buy', 'Inkoopprijs'),
+                            ('export_price_sensor', 'sell', 'Terugleverprijs')):
+        identity = f'{parent.entry_id}_prices_{kind}'
+        # Planners start before the sensors do, so reserve the entity IDs first.
+        own[key] = registry.async_get_entity_id('sensor', DOMAIN, identity) or registry.async_get_or_create(
+            'sensor', DOMAIN, identity, suggested_object_id=f"{device.title or 'Stroomprijzen'} {name}",
+            config_entry=parent, config_subentry_id=device.subentry_id).entity_id
+    current = merged_data(parent)
+    if any(_source_value(current, key) != value for key, value in own.items()):
+        hass.config_entries.async_update_entry(parent, options={**parent.options, **own})
 
 
 _OVERVIEW_SOLAR = '_overview_solar'
@@ -357,7 +375,7 @@ def forecast_subentry(parent):
 
 
 def ensure_forecast_device(hass, parent, devices):
-    """Keep the existing household device and via_device links under one managed child."""
+    """Keep the existing household device and the links to it under one managed child."""
     from types import MappingProxyType
     from homeassistant.config_entries import ConfigSubentry
 
@@ -596,7 +614,10 @@ def adoption_conflicts(parent, legacy):
     """
     shared, old = merged_data(parent), merged_data(legacy)
     conflicts = {}
+    own_prices = price_device(parent) is not None
     for key in SHARED_SOURCE_KEYS:
+        if own_prices and key in PRICE_SOURCE_KEYS:
+            continue
         if key == CONF_EXPORT_PRICE_TAX_DEDUCTION and old.get(CONF_PLANNER_KIND, 'battery') != 'battery':
             continue
         before, after = _source_value(old, key), _source_value(shared, key)
@@ -701,6 +722,8 @@ async def async_adopt_legacy(hass, parent, subentry, registry, devices):
 
 class SharedSources:
     """Coalesce identical expensive source reads, not planner results or policy."""
+
+    household_device_id = None
 
     def __init__(self):
         self._cache = {}
