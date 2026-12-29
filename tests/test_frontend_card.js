@@ -244,7 +244,7 @@ assert.match(cleanCard.innerHTML, /class="title"/);
 assert.match(cleanCard.innerHTML, /class="legend"/);
 assert.match(cleanCard.innerHTML, /data-selected-time/);
 for (const [reason, expected] of [
-  ['scheduled_standby', /uit volgens plan/],
+  ['scheduled_standby', null],
   ['waiting_for_fault_recovery_soc', /na een storing/],
   ['missing_battery_home_cutoff', /modus voor ontladen/],
   ['battery_home_mode_unavailable', /niet bereikbaar/],
@@ -423,6 +423,28 @@ const scrollSetup = () => {
   time = 500; document.hidden = false; handlers.visibilitychange();
   near(dom.chart.scrollLeft,280,'reopening starts at now');
   view.disconnectedCallback(); globalThis.document = realDocument;
+}
+{
+  // Looking back ends by itself, and a lost offset is noticed without an event.
+  const {dom,user,refresh} = scrollSetup(), real = {set:globalThis.setTimeout, clear:globalThis.clearTimeout, now:Date.now};
+  let clock = 1e6, id = 0; const timers = new Map();
+  const wait = ms => { clock += ms; for (const [key,{at,run}] of [...timers]) if (at <= clock) { timers.delete(key); run(); } };
+  Date.now = () => clock;
+  globalThis.setTimeout = (run,ms) => { timers.set(++id,{at:clock+ms,run}); return id; };
+  globalThis.clearTimeout = key => timers.delete(key);
+  refresh(400); dom.chart.scrollLeft = 0; wait(500);
+  near(dom.chart.scrollLeft,224,'a silently lost offset is restored');
+  user(100); wait(50000);
+  near(dom.chart.scrollLeft,100,'history stays while it is viewed');
+  dom.chart.fire('pointerdown'); refresh(410); wait(50000);
+  near(dom.chart.scrollLeft,100,'a tap extends the visit, a refresh does not end it');
+  refresh(420); wait(11000);
+  near(dom.chart.scrollLeft,420*.56,'and returns to now after a minute');
+  refresh(430);
+  near(dom.chart.scrollLeft,430*.56,'following now again');
+  user(210); wait(61000); refresh(500);
+  near(dom.chart.scrollLeft,280,'a slightly shifted tap does not pin the chart');
+  globalThis.setTimeout = real.set; globalThis.clearTimeout = real.clear; Date.now = real.now;
 }
 
 // Prices come from the price sensor; the planner only fills what it lacks.
@@ -750,7 +772,8 @@ for (const Type of [Card, Mini]) {
     const series = (id, m) => view.chartSeries(points, id, time(0),time(60),time(m));
     assert.equal(series('sensor.use',75).history[0].value,.75);
     assert.equal(series('sensor.use',75).forecast.length,0);
-    assert.equal(series('sensor.pv',75).history[0].value,0);
+    // The step just after the hour was mostly generated within it.
+    assert.equal(series('sensor.pv',75).history[0].value.toFixed(4),'0.0458');
     assert.equal(series('sensor.missing',75).history.length,0);
     const running = series('sensor.use',32);
     assert.equal(running.history[0].value,.25*60/32);
@@ -763,7 +786,7 @@ for (const Type of [Card, Mini]) {
     const curve = (svg, kind='demand') => svg.match(new RegExp('<path d="([^"]+)" class="'+kind+'-line"'))[1];
     assert.match(curve(pastChart), / C /);
     assert.doesNotMatch(curve(pastChart), /[HV]/);
-    assert.match(curve(pastChart,'solar'), /^M [\d.]+ 202\.00 C .* 202\.00$/);
+    assert.match(curve(pastChart,'solar'), / C /);
     const present = chartAt(32);
     const nowX = Number(present.match(/<line x1="([\d.]+)" [^>]+class="now-line"/)[1]);
     assert.equal(curve(present).split('M').length,2);
@@ -843,4 +866,35 @@ for (const Type of [Card, Mini]) {
     assert.ok(current >= 0 && current < 1, `${Type.name} ${clock} ${current}`);
   }
   assert.ok(Math.abs(line('17:02:00')[1] - .5) < .2);
+}
+
+// Little sun: 0.1 kWh takes 38 minutes and the last step was 50 minutes ago (29 December 2026).
+for (const Type of [Card, Mini]) {
+  const view = new Type();
+  const at = clock => new Date(`2026-12-29T${clock}:00+01:00`);
+  view.config = {solar_entity:'sensor.pv', consumption_entity:'sensor.use'};
+  view._hass = {states:{'sensor.pv':{state:'15368.3',attributes:{unit_of_measurement:'kWh',state_class:'total_increasing'}}}};
+  const history = [['06:51',15368],['10:33',15368.1],['11:11',15368.2],['11:49',15368.3]];
+  const load = rows => { view._history = {'sensor.pv':rows.map(([clock,v]) => ({last_changed:at(clock).toISOString(),state:String(v)}))}; };
+  const line = (clock, kw = .4) => {
+    const now = at(clock), forecast = [{start:at('00:00'),end:at('23:00'),estimated_kw:kw}];
+    view._historyUntil = +now;
+    view.forecastRows = (_, kind) => kind === 'solar' ? forecast : [];
+    const points = Type === Card ? view.chartSeries(forecast.map(p => ({...p,time:p.start,value:kw})),'sensor.pv',at('08:00'),at('23:00'),now).history
+      : view.miniHourlyPower({attributes:{}},now,at('08:00'),at('23:00')).filter(p => !p.future);
+    return Object.fromEntries(points.map(p => [p.start.getTime(), p.solarCurve ?? p.value]));
+  };
+  const near = (value, expected, text) => assert.ok(Math.abs(value - expected) < .005, `${Type.name} ${text} ${value}`);
+  load(history);
+  const now = line('12:39');
+  near(now[+at('08:00')], 0, 'before sunrise');
+  near(now[+at('11:00')], .1539, 'between steps');
+  near(now[+at('12:00')], .12, 'waiting for the next step');
+  near(line('12:39', 0)[+at('12:00')], 0, 'after sunset');
+  near(line('14:30')[+at('14:00')], 0, 'long silence');
+  assert.equal(view.measuredEnergy('sensor.pv',at('12:00'),at('12:39')), 0);
+  load([...history,['13:20',15368.4]]);
+  near(line('13:30')[+at('12:00')], .1 * 60 / 91, 'hour without a step');
+  load([['06:51',15368],['10:33','unavailable'],['11:40',15368.2]]);
+  assert.equal(line('12:39')[+at('11:00')], undefined);
 }

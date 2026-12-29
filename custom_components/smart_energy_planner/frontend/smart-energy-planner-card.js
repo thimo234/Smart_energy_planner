@@ -80,6 +80,7 @@ class SmartEnergyPlannerCard extends HTMLElement {
     this._lastHtml = "";
     // A reopened page starts at now, whatever was viewed before.
     this._scrollAnchor = undefined;
+    this._gestureUntil = 0;
     if (typeof ResizeObserver === 'function') {
       this._resizeObserver ||= new ResizeObserver(() => {
         // A hidden chart has no width and no scroll offset: place it again
@@ -110,6 +111,8 @@ class SmartEnergyPlannerCard extends HTMLElement {
     this._cardConnected = false;
     this._resizeObserver?.disconnect();
     clearInterval(this._timer);
+    clearTimeout(this._returnTimer);
+    clearTimeout(this._placeTimer);
     document.removeEventListener('visibilitychange', this._visibilityHandler);
   }
 
@@ -347,6 +350,37 @@ class SmartEnergyPlannerCard extends HTMLElement {
     return Number.isFinite(value) ? Math.max(0, value) : undefined;
   }
 
+  solarLinePower(entity, start, end, now, forecast, read) {
+    // A PV counter moves per 0.1 kWh. Little sun takes an hour per step, which
+    // is not zero power. Spread each step over the time since the previous one;
+    // this only shapes the line, energy figures keep the exact readings.
+    const value = this.linePower(start, end, read);
+    const series = this.recorderSeries(entity);
+    if (value === undefined || !['Wh','kWh'].includes(series[0]?.unit)) return value;
+    const steps = [];
+    let previous;
+    for (const row of series) {
+      if (row.reading === undefined) continue;
+      if (row.reading < previous) return value;
+      if (row.reading > previous) {
+        const last = steps.at(-1)?.end, scale = row.unit === 'Wh' ? .001 : 1;
+        const from = row.start - last <= STEP_SPAN ? last : row.start - MINI_HOUR;
+        steps.push({start:from, end:row.start, power:(row.reading - previous) * scale * MINI_HOUR / (row.start - from)});
+      }
+      previous = row.reading;
+    }
+    const last = steps.at(-1);
+    if (!last) return value;
+    // No step yet means less than one step since then, and nothing after sunset.
+    const until = Math.min(+now, this._historyUntil ?? +now), quiet = until - last.end;
+    const expected = this.forecastPowerStats(forecast, start, end, true);
+    if (quiet > 0 && quiet <= STEP_SPAN && !(expected.complete && expected.value === 0)) {
+      steps.push({start:last.end, end:until, power:last.power * Math.min(1, (last.end - last.start) / quiet)});
+    }
+    return steps.reduce((sum, step) => sum + step.power
+      * Math.max(0, Math.min(+end, step.end) - Math.max(+start, step.start)), 0) / (end - start);
+  }
+
   hourEnergy(state, time, now) {
     // Align on the absolute timeline so the two autumn 02:00 hours stay distinct.
     const start = new Date(+time - time.getMinutes()*60000 - time.getSeconds()*1000 - time.getMilliseconds());
@@ -451,7 +485,6 @@ class SmartEnergyPlannerCard extends HTMLElement {
     if (typeof reason !== 'string') return '';
     const messages = {
       waiting_for_fault_recovery_soc: 'Accu blijft uit na een storing. Wacht op een nieuwe accustand na herstel.',
-      scheduled_standby: 'Accu staat uit volgens plan. Bij het volgende venster beoordeelt de planner de start opnieuw.',
       missing_battery_home_cutoff: 'Beveiligde modus voor ontladen ontbreekt. Kies de Growatt-modus alleen als de omvormer ook zonder Home Assistant zelfstandig bij 20% stopt.',
       battery_home_mode_unavailable: 'De Growatt-modus is niet bereikbaar. Controleer de gekoppelde schakelaar.',
       battery_home_mode_not_off: 'De Growatt-modus staat niet op ‘Accu uit’. Geen nieuwe ontlaadstart.',
@@ -686,10 +719,13 @@ class SmartEnergyPlannerCard extends HTMLElement {
     for (let a = +from; a < until;) {
       const b = Math.min(until, (Math.floor(a / MINI_HOUR) + 1) * MINI_HOUR);
       const start = new Date(a), end = new Date(b);
-      const value = this.linePower(start, end, (from, to) => {
+      const read = (from, to) => {
         const energy = this.measuredEnergy(entity, from, to);
         return energy === undefined ? undefined : energy * MINI_HOUR / (to - from);
-      });
+      };
+      const value = entity && entity === this.historyEntities().solar
+        ? this.solarLinePower(entity, start, end, now, points.map(p => ({...p, estimated_kw:p.value})), read)
+        : this.linePower(start, end, read);
       if (value !== undefined) history.push({start, end, value});
       a = b;
     }
@@ -1564,6 +1600,7 @@ class SmartEnergyPlannerCard extends HTMLElement {
     this.attachScrollSync();
     this._gestureUntil = 0;
     this.restoreScrollPosition();
+    this.confirmScroll();
     this.restoreSelection();
   }
 
@@ -1582,6 +1619,33 @@ class SmartEnergyPlannerCard extends HTMLElement {
     return Date.now() < (this._gestureUntil || 0);
   }
 
+  // A browser can drop the offset of a chart that was only just inserted,
+  // without a scroll event. Look again once it has been painted.
+  confirmScroll() {
+    const check = () => {
+      const chart = this.querySelector(".chart-scroll");
+      if (chart?.clientWidth && !this.gestureActive()
+          && Math.abs(chart.scrollLeft - this._placedScroll) > 1) this.restoreScrollPosition();
+    };
+    requestAnimationFrame(check);
+    clearTimeout(this._placeTimer);
+    this._placeTimer = setTimeout(check, 400);
+    this._placeTimer?.unref?.();
+  }
+
+  // Looking back is temporary: a card that stays open returns to now after a
+  // minute without a touch. A tap that moved the chart slightly counts too.
+  returnToNowLater() {
+    clearTimeout(this._returnTimer);
+    if (!Number.isFinite(this._scrollAnchor)) return;
+    this._returnTimer = setTimeout(() => {
+      this._scrollAnchor = undefined;
+      this._gestureUntil = 0;
+      this.restoreScrollPosition();
+    }, SCROLL_RETURN);
+    this._returnTimer?.unref?.();
+  }
+
   // Only a gesture of the user leaves "now". The offset alone cannot tell:
   // it also reads 0 while the page is hidden or before the chart has a width.
   rememberScroll() {
@@ -1593,6 +1657,7 @@ class SmartEnergyPlannerCard extends HTMLElement {
     this._scrollAnchor = Math.abs(chart.scrollLeft - this.defaultScroll(scale)) <= 8
       ? undefined
       : scale.start + (chart.scrollLeft - this.chartPadding().left) / scale.pxPerMs;
+    this.returnToNowLater();
   }
 
   restoreScrollPosition() {
@@ -1661,6 +1726,7 @@ class SmartEnergyPlannerCard extends HTMLElement {
           // A mouse that only passes over the chart does not scroll it.
           if (event?.type === "pointermove" && !event.buttons) return;
           this._gestureUntil = Date.now() + 3000;
+          this.returnToNowLater();
         }, { passive: true, capture: true });
       }
       source.addEventListener("scroll", () => {
@@ -2267,6 +2333,9 @@ const MINI_REFRESH = 300000;
 // Visual transition from the last measurement to the forecast.
 const JOIN_EASE = 90 * 60000;
 const LINE_SPAN = 30 * 60000;
+const SCROLL_RETURN = 60000;
+// A longer pause between two PV counter steps is night, not little sun.
+const STEP_SPAN = 2 * MINI_HOUR;
 // Measured and forecast share a hue; the colour changes over half an hour after now.
 const LINE_COLORS = {demand:['#ab47bc','#dc9fe5'], solar:['#fdd835','#ffa94d']};
 const lineGradient = (id, key, x, now) => `<linearGradient id="${id}-${key}" gradientUnits="userSpaceOnUse" x1="${x(now).toFixed(2)}" x2="${x(new Date(+now + 1800000)).toFixed(2)}" y1="0" y2="0"><stop offset="0" stop-color="${LINE_COLORS[key][0]}"/><stop offset="1" stop-color="${LINE_COLORS[key][1]}"/></linearGradient>`;
@@ -2375,7 +2444,7 @@ class SmartEnergyPlannerMiniCard extends SmartEnergyPlannerCard {
         const a = new Date(boundaries[i]), b = new Date(boundaries[i+1]), future = a>=now;
         const pv = future ? this.forecastPowerStats(solarForecast,a,b,true) : this.recordedPowerStats(solar,a,b);
         const solarCurve = future ? (pv.complete ? pv.value : undefined)
-          : this.linePower(a,b,(from,to) => this.measuredCurvePower(solar,from,to)) ?? this.solarCurvePower(solar,a,b,solarForecast,pv);
+          : this.solarLinePower(solar,a,b,now,solarForecast,(from,to) => this.measuredCurvePower(solar,from,to)) ?? this.solarCurvePower(solar,a,b,solarForecast,pv);
         const used = future ? this.forecastPower(demand,a,b) : this.recordedPower(consumption,a,b);
         points.push({start:a,end:b,future,demand:used,
           demandCurve:future ? used : this.linePower(a,b,(from,to) => this.measuredCurvePower(consumption,from,to)

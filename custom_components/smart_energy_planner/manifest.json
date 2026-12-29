@@ -10,6 +10,6 @@
   "iot_class": "calculated",
   "requirements": [],
   "single_config_entry": true,
-  "version": "0.2.71",
+  "version": "0.2.72",
   "icon": "mdi:home-lightning-bolt-outline"
 }

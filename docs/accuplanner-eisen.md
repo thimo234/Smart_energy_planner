@@ -1,5 +1,13 @@
 # Eisen aan de accuplanner
 
+## Zonnelijn zonder val naar nul (29 december 2026, 0.2.72)
+
+Melding van de gebruiker: de zonnelijn werd 0 op het huidige moment. Oorzaak: de zonnemeter telt per 0,1 kWh; bij weinig zon duurt een stap bijna een uur en de kaart las "geen stap" als 0 kW. Beide kaarten verdelen nu elke stap over de tijd sinds de vorige (hooguit twee uur, anders het laatste uur). Na de laatste stap loopt de lijn langzaam af; verwacht de zonneprognose niets, dan is hij 0. De kWh-cijfers blijven exacte tellerstanden.
+
+De grote kaart stond nog vaak in de geschiedenis. Een kleine verschuiving bij een tik of veeg hield de kaart daar vast zolang hij open stond. Nu gaat hij na een minuut zonder aanraking terug naar 'Nu', en controleert hij kort na het tekenen of de positie klopt. Alleen getest met een nagebootste browser.
+
+De uitlegtekst "Accu staat uit volgens plan…" is uit de grote kaart gehaald. Meldingen bij storingen of ontbrekende gegevens blijven.
+
 ## Eén besparing door verschuiven (28 december 2026, 0.2.71)
 
 Eis van de gebruiker: haal het apparaat Slim aansturen (0.2.69) helemaal weg en houd niet per apparaat bij. In plaats daarvan één besparing bij Energieoverzicht: gemiddelde dagprijs × verbruik van vandaag, min de kosten van vandaag.
