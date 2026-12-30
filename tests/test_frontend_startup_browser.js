@@ -119,7 +119,7 @@ async function main() {
       snapshot.pastMode = large.querySelector('[data-selected-mode-pill]').textContent;
       snapshot.pastPrice = large.querySelector('[data-selected-price]').textContent;
       const slot = mini.querySelector('[data-slot="8"]');
-      slot.dispatchEvent(new PointerEvent('pointerdown', {bubbles:true}));
+      slot.dispatchEvent(new MouseEvent('click', {bubbles:true}));
       snapshot.miniTooltip = mini.querySelector('[data-tooltip]').textContent;
       const bar = mini.querySelectorAll('[data-price-bar="past"]')[8].getBBox();
       const clip = mini.querySelector('clipPath[id$="-past"] rect').getBBox();
@@ -183,7 +183,7 @@ async function main() {
       large.querySelector('.chart-scroll').scrollLeft = 0;
       large.querySelector(`.price-bar[data-window-start-ms="${Date.parse(at(32))}"]`)
         .dispatchEvent(new MouseEvent('click',{bubbles:true}));
-      mini.querySelector('[data-slot="8"]').dispatchEvent(new PointerEvent('pointerdown',{bubbles:true}));
+      mini.querySelector('[data-slot="8"]').dispatchEvent(new MouseEvent('click',{bubbles:true}));
       const past = summary(), tooltip = mini.querySelector('[data-tooltip]').textContent;
       const block = large.querySelector('.mode-history.mode-ontladen');
       const span = [+block.dataset.modeStartMs,+block.dataset.modeEndMs].map(ms=>(ms-Date.parse(at(0)))/900000);

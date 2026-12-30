@@ -1,5 +1,15 @@
 # Eisen aan de accuplanner
 
+## Kaarten: openen bij nu, kleine kaart scrollen (30 december 2026, 0.2.73)
+
+Meldingen van de gebruiker: de grote kaart opent nog steeds niet bij nu, de kleine kaart moet ook kunnen scrollen, en verticaal scrollen over de kleine kaart opent ongewild het infovak.
+
+Oorzaak van de eerste: op een breed scherm paste de hele dag in beeld. Er viel niets te scrollen en de grafiek begon bij 0 uur. De uren worden nu zo breed dat nu links past, met hooguit 120 pixels per uur. Laat op de avond zonder prijzen voor morgen blijft er daardoor op een breed scherm nog wat geschiedenis in beeld.
+
+De kleine kaart heeft de optie `scrollable`: 24 uur tegelijk in beeld, scrollen over de hele dag en alle bekende prijzen, openen bij nu met de gekozen uren geschiedenis ervoor, en na een minuut zonder aanraking terug. Zonder de optie verandert er niets.
+
+Het infovak reageert op een tik in plaats van op het aanraken zelf. Gemeten in Chromium met nagebootste aanrakingen.
+
 ## Zonnelijn zonder val naar nul (29 december 2026, 0.2.72)
 
 Melding van de gebruiker: de zonnelijn werd 0 op het huidige moment. Oorzaak: de zonnemeter telt per 0,1 kWh; bij weinig zon duurt een stap bijna een uur en de kaart las "geen stap" als 0 kW. Beide kaarten verdelen nu elke stap over de tijd sinds de vorige (hooguit twee uur, anders het laatste uur). Na de laatste stap loopt de lijn langzaam af; verwacht de zonneprognose niets, dan is hij 0. De kWh-cijfers blijven exacte tellerstanden.

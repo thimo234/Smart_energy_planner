@@ -87,7 +87,10 @@ class SmartEnergyPlannerCard extends HTMLElement {
         // once it is laid out, but leave a chart alone that only grew taller.
         const width = this.querySelector(".chart-scroll")?.clientWidth;
         if (!width) this._placedWidth = 0;
-        else if (width !== this._placedWidth) this.restoreScrollPosition();
+        else if (width !== this._placedWidth) {
+          this.render();
+          this.restoreScrollPosition();
+        }
       });
       this._resizeObserver.observe(this);
     }
@@ -199,13 +202,13 @@ class SmartEnergyPlannerCard extends HTMLElement {
   }
 
   async loadHistory(now = new Date()) {
-    if (!this._hass || !this.config || (this.config.rolling_window === true && !this.config.history_hours)) return false;
+    if (!this._hass || !this.config || (this.config.rolling_window === true && !this.config.history_hours && !this.scrollable)) return false;
     const generation = this._historyGeneration;
     if (this._loadingGeneration === generation) return false;
     const {start} = this.miniRange(now);
     const ids = this.historyEntityIds();
     if (!ids.length) return false;
-    const key = `${this.config.rolling_window === true ? 'rolling' : start.toISOString()}:${ids.join(',')}`;
+    const key = `${this.scrollable ? `scroll:${now.toDateString()}` : this.config.rolling_window === true ? 'rolling' : start.toISOString()}:${ids.join(',')}`;
     if (key === this._historyKey && +now - this._lastHistoryRequest < MINI_REFRESH) return false;
     this._historyKey = key;
     this._lastHistoryRequest = +now;
@@ -409,6 +412,8 @@ class SmartEnergyPlannerCard extends HTMLElement {
       .map(b => ({...b,historical:true}));
   }
 
+  get scrollable() { return false; }
+
   getCardSize() {
     return 4;
   }
@@ -460,7 +465,7 @@ class SmartEnergyPlannerCard extends HTMLElement {
     // The published plan describes current/future modes, not recorded history.
     const modeSchedule = this.extractModeSchedule(plannerState, now, horizonEnd);
     const modeBands = [...this.recordedBands(midnight, now), ...this.modeBands(modeSchedule, now, horizonEnd)];
-    const chartWidth = this.chartWidth(priceWindows, horizonStart, horizonEnd);
+    const chartWidth = this.chartWidth(priceWindows, horizonStart, horizonEnd, now);
 
     this.updateHtml(`
       <ha-card>
@@ -623,10 +628,19 @@ class SmartEnergyPlannerCard extends HTMLElement {
     return { left: 88, right: 10 };
   }
 
-  chartWidth(priceWindows, horizonStart, horizonEnd) {
+  chartWidth(priceWindows, horizonStart, horizonEnd, now) {
     const horizonHours = Math.max(1, (horizonEnd.getTime() - horizonStart.getTime()) / (60 * 60 * 1000));
     const pad = this.chartPadding();
-    return Math.max(430, Math.ceil(pad.left + pad.right + (horizonHours * 28)));
+    // On a wide screen the whole day would fit, leaving nothing to scroll and
+    // midnight at the left edge. Widen the hours until now can be there.
+    const ahead = (horizonEnd - now) / MINI_HOUR;
+    const fit = ahead > 0 ? (this.viewWidth() - pad.left - pad.right) / ahead : 0;
+    const perHour = Math.max(28, Math.min(MAX_HOUR_WIDTH, fit || 0));
+    return Math.max(430, Math.ceil(pad.left + pad.right + (horizonHours * perHour)));
+  }
+
+  viewWidth() {
+    return this.querySelector?.(".chart-scroll")?.clientWidth || this.clientWidth || 0;
   }
 
   hourLabel(values) {
@@ -1704,13 +1718,13 @@ class SmartEnergyPlannerCard extends HTMLElement {
   attachScrollSync() {
     const chartScroll = this.querySelector(".chart-scroll");
     const modeScroll = this.querySelector(".mode-scroll");
-    if (!chartScroll || !modeScroll) {
+    if (!chartScroll) {
       return;
     }
 
     let syncing = false;
     const sync = (source, target) => {
-      if (syncing) {
+      if (syncing || !target) {
         return;
       }
       syncing = true;
@@ -1720,7 +1734,7 @@ class SmartEnergyPlannerCard extends HTMLElement {
       });
     };
 
-    for (const [source, target] of [[chartScroll, modeScroll], [modeScroll, chartScroll]]) {
+    for (const [source, target] of [[chartScroll, modeScroll], [modeScroll, chartScroll]].filter(([source]) => source)) {
       for (const gesture of ["pointerdown", "pointermove", "touchstart", "touchmove", "wheel", "keydown"]) {
         source.addEventListener(gesture, (event) => {
           // A mouse that only passes over the chart does not scroll it.
@@ -2334,6 +2348,8 @@ const MINI_REFRESH = 300000;
 const JOIN_EASE = 90 * 60000;
 const LINE_SPAN = 30 * 60000;
 const SCROLL_RETURN = 60000;
+// Pixels per hour; only close to the end of the known prices is this not enough.
+const MAX_HOUR_WIDTH = 120;
 // A longer pause between two PV counter steps is night, not little sun.
 const STEP_SPAN = 2 * MINI_HOUR;
 // Measured and forecast share a hue; the colour changes over half an hour after now.
@@ -2352,6 +2368,26 @@ class SmartEnergyPlannerMiniCard extends SmartEnergyPlannerCard {
   static getConfigElement() { return document.createElement('smart-energy-planner-mini-card-editor'); }
   formatTime(date) { return `${String(date.getHours()).padStart(2,'0')}:${String(date.getMinutes()).padStart(2,'0')}`; }
   getCardSize() { return 2; }
+  get scrollable() { return this.config?.scrollable === true; }
+
+  // Scrolling adds the whole day and every known price around the same 24 hours.
+  miniRange(now) {
+    if (!this.scrollable) return super.miniRange(now);
+    const from = +now - this.config.history_hours * MINI_HOUR;
+    const midnight = new Date(now); midnight.setHours(0, 0, 0, 0);
+    const state = this.readyPlannerState?.();
+    const prices = state ? this.extractAllPriceWindows(state, this._hass.states[this.config.price_entity]) : [];
+    return {start:new Date(Math.min(+midnight, from)),
+      end:new Date(Math.max(from + 24 * MINI_HOUR, ...prices.map(price => +price.end)))};
+  }
+
+  // The drawing scales with the card, unlike the large card.
+  chartScrollScale(chart) {
+    const start = Number(chart?.dataset.startMs), span = Number(chart?.dataset.endMs) - start;
+    const width = chart?.scrollWidth * Number(chart?.dataset.plotShare);
+    return span > 0 && width > 0 ? {start, pxPerMs:width / span} : undefined;
+  }
+  chartPadding() { return {left:0, right:0}; }
 
   *miniIntervals(start, end, minutes) {
     const step = minutes * 60000;
@@ -2465,7 +2501,9 @@ class SmartEnergyPlannerMiniCard extends SmartEnergyPlannerCard {
     }
     const now = new Date(), {start, end, slots, schedule} = this.miniSlots(state, now);
     const selectedWindows = this.selectedPriceWindows();
-    const left = 8, right = 470, top = 12, bottom = 126;
+    const scrollable = this.scrollable;
+    const share = scrollable ? Math.max(1, (end - start) / (24 * MINI_HOUR)) : 1;
+    const left = 8, right = left + 462 * share, width = right + 10, top = 12, bottom = 126;
     const x = t => left + (+t - +start) / (+end - +start) * (right - left);
     const values = slots.map(s => s.price).filter(v => Number.isFinite(v));
     let min = Math.min(0, ...values), max = Math.max(0.01, ...values);
@@ -2524,8 +2562,18 @@ class SmartEnergyPlannerMiniCard extends SmartEnergyPlannerCard {
     const curvePaths = {demand:curve('demandCurve'),solar:curve('solarCurve')};
     const rolling = this.config.rolling_window === true;
     const middle = new Date((+start + +end) / 2);
-    const label = rolling ? 'Energie in een rollend venster van 24 uur' : 'Energie vandaag, 00:00 tot 23:59';
-    this.innerHTML = `<ha-card style="display:block;overflow:hidden;background:transparent;border:0;box-shadow:none;color:var(--primary-text-color,#222)"><svg viewBox="0 0 480 150" preserveAspectRatio="none" style="display:block;width:100%;height:${height}px;touch-action:pan-y" role="img" aria-label="${label}${this._historyError ? ' · Meetgeschiedenis niet beschikbaar' : ''}">
+    const label = scrollable ? 'Energie, horizontaal te scrollen' : rolling ? 'Energie in een rollend venster van 24 uur' : 'Energie vandaag, 00:00 tot 23:59';
+    if (scrollable) {
+      this.rememberScroll();
+      this._scrollDefault = +now - this.config.history_hours * MINI_HOUR;
+    }
+    const ticks = [];
+    if (scrollable) for (const [at] of this.miniIntervals(start, end, 60)) {
+      if (new Date(at).getHours() % 6 === 0 && at > +start + 2 * MINI_HOUR && x(at) < right - 14) ticks.push(at);
+    }
+    const label6 = at => `<text x="${x(at)}" y="145" text-anchor="middle">${this.formatTime(new Date(at))}</text>`;
+    const open = scrollable ? `<div class="chart-scroll" data-start-ms="${+start}" data-end-ms="${+end}" data-plot-share="${(right - left) / width}" style="overflow-x:auto;overflow-y:hidden;overscroll-behavior-x:contain;scrollbar-width:none">` : '';
+    this.innerHTML = `<ha-card style="display:block;overflow:hidden;background:transparent;border:0;box-shadow:none;color:var(--primary-text-color,#222)">${open}<svg viewBox="0 0 ${width} 150" preserveAspectRatio="none" style="display:block;width:${(width / 4.8).toFixed(3)}%;height:${height}px;touch-action:${scrollable ? 'pan-x pan-y' : 'pan-y'}" role="img" aria-label="${label}${this._historyError ? ' · Meetgeschiedenis niet beschikbaar' : ''}">
       <defs><clipPath id="${clipId}-past"><rect x="${left}" y="0" width="${splitX-left}" height="132"/></clipPath><clipPath id="${clipId}-future"><rect x="${splitX}" y="0" width="${right-splitX}" height="132"/></clipPath>
       ${['demand','solar'].map(key => lineGradient(clipId,key,x,now)).join('')}</defs>
       ${backgrounds.map(s => `<rect data-mode-band${s.preview ? ' data-preview stroke="currentColor" stroke-dasharray="4 3"' : ''} rx="3" x="${x(s.start)}" y="${top}" width="${x(s.end)-x(s.start)}" height="${bottom-top}" fill="${colors[s.mode] || '#888'}" opacity="${s.preview ? '.18' : colors[s.mode] ? '.28' : '.08'}"/>`).join('')}
@@ -2546,17 +2594,26 @@ class SmartEnergyPlannerMiniCard extends SmartEnergyPlannerCard {
       }).join('')}
       <path d="M${x(now)} 12V126" stroke="var(--primary-text-color,#222)" stroke-width="1.5" stroke-linecap="round" stroke-dasharray="2 3"/>
       <g fill="var(--primary-text-color,#222)" font-size="9"><text x="${Math.min(right-18,x(now)+4)}" y="20">Nu</text>
-      <text x="${left}" y="145">${this.formatTime(start)}</text><text x="${x(middle)}" y="145" text-anchor="middle">${rolling ? this.formatTime(middle) : '12:00'}</text><text x="${right}" y="145" text-anchor="end">${rolling ? this.formatTime(end) : '23:59'}</text></g>
+      ${scrollable ? `<text x="${left}" y="145">${this.formatTime(start)}</text>${ticks.map(label6).join('')}</g>` : `<text x="${left}" y="145">${this.formatTime(start)}</text><text x="${x(middle)}" y="145" text-anchor="middle">${rolling ? this.formatTime(middle) : '12:00'}</text><text x="${right}" y="145" text-anchor="end">${rolling ? this.formatTime(end) : '23:59'}</text></g>`}
       <g data-selected-column></g>
       ${columns.map((s,i) => `<rect data-slot="${i}" x="${x(s.start)}" y="0" width="${x(s.end)-x(s.start)}" height="132" fill="transparent"/>`).join('')}
       <g data-tooltip style="cursor:pointer"></g>
-      </svg></ha-card>`;
+      </svg>${scrollable ? '</div>' : ''}</ha-card>`;
+    if (scrollable) {
+      this.attachScrollSync();
+      this._gestureUntil = 0;
+      this.restoreScrollPosition();
+      this.confirmScroll();
+    }
     const select = index => {
       this._miniSelected = index;
       const s = columns[index], pos = x(s.start), boxWidth = 196;
       const column = s;
       const columnX = x(column.start), columnEndX = x(column.end);
-      const bx = pos > (left+right)/2 ? Math.max(left,columnX-boxWidth-5) : Math.min(right-boxWidth,columnEndX+5);
+      const view = scrollable ? this.querySelector('.chart-scroll') : undefined;
+      const unit = view?.scrollWidth ? width / view.scrollWidth : 0;
+      const center = unit ? (view.scrollLeft + view.clientWidth / 2) * unit : (left+right)/2;
+      const bx = pos > center ? Math.max(left,columnX-boxWidth-5) : Math.min(right-boxWidth,columnEndX+5);
       const energy = this.hourEnergy(state, s.start, now);
       const heading = energy.future ? 'verwacht' : `verwacht / ${energy.running ? 'tot nu' : 'gemeten'}`;
       const pair = (expected,actual) => this.formatSelectedValue(expected)
@@ -2587,7 +2644,8 @@ class SmartEnergyPlannerMiniCard extends SmartEnergyPlannerCard {
       this.querySelector('[data-selected-column]').innerHTML = column.price === undefined ? '' : `<rect x="${columnX+1.5}" y="${Math.min(yp(0),yp(column.price))}" width="${Math.max(1,columnEndX-columnX-3)}" height="${Math.max(2,Math.abs(yp(0)-yp(column.price)))}" rx="5" fill="none" stroke="#fff" stroke-width="2"/>`;
       this.querySelector('[data-tooltip]').innerHTML = `<rect x="${bx}" y="${boxY}" width="${boxWidth}" height="${boxHeight}" rx="5" fill="#15294a" fill-opacity=".72" stroke="#8fa9c4" stroke-opacity=".4"/>${lines.map((line,i) => `<text x="${bx+7}" y="${boxY+15+i*step}" font-size="10" fill="${i === 2 ? '#dc8be1' : i === 3 ? '#ffda37' : '#e8eef8'}">${this.escape(line)}</text>`).join('')}`;
     };
-    this.querySelector('ha-card').addEventListener('pointerdown', event => {
+    // A click only follows a real tap, not a finger that scrolls the page.
+    this.querySelector('ha-card').addEventListener('click', event => {
       if (this._miniSelected !== undefined) {
         this._miniSelected = undefined;
         this.querySelector('[data-tooltip]').innerHTML = '';
@@ -2606,16 +2664,19 @@ class SmartEnergyPlannerMiniCardEditor extends SmartEnergyPlannerCardEditor {
     if (!this._hass || !this.config) return;
     if (!this.querySelector('[data-planner-device]')) {
       this.innerHTML = `<div style="display:grid;gap:16px">${PLANNER_DEVICE_FIELD}
-        <label><input data-key="rolling_window" type="checkbox"> Rollend venster van 24 uur</label>
+        <label><input data-key="scrollable" type="checkbox"> Horizontaal scrollen, zoals de grote kaart</label>
+        <label data-rolling><input data-key="rolling_window" type="checkbox"> Rollend venster van 24 uur</label>
         <label data-history-hours>Uren geschiedenis <select data-key="history_hours">${Array.from({length:25}, (_, hours) =>
           `<option value="${hours}">${hours} uur</option>`).join('')}</select></label>
-        <p>Zonder rollend venster toont de grafiek de kalenderdag. Historische gegevens komen alleen uit metingen die Recorder heeft opgeslagen.</p></div>`;
+        <p>Met scrollen opent de grafiek bij nu met de gekozen uren geschiedenis ervoor. Zonder scrollen en zonder rollend venster toont de grafiek de kalenderdag. Historische gegevens komen alleen uit metingen die Recorder heeft opgeslagen.</p></div>`;
       this.bindPlannerDeviceField();
-      this.querySelector('[data-key="rolling_window"]').addEventListener('change', event => {
-        event.stopPropagation();
-        this.updateConfig({rolling_window:event.target.checked});
-        this.render();
-      });
+      for (const key of ['scrollable', 'rolling_window']) {
+        this.querySelector(`[data-key="${key}"]`).addEventListener('change', event => {
+          event.stopPropagation();
+          this.updateConfig({[key]:event.target.checked});
+          this.render();
+        });
+      }
       this.querySelector('[data-key="history_hours"]').addEventListener('change', event => {
         event.stopPropagation();
         this.updateConfig({history_hours:miniHistoryHours(event.target.value)});
@@ -2623,8 +2684,11 @@ class SmartEnergyPlannerMiniCardEditor extends SmartEnergyPlannerCardEditor {
     }
     this.syncPlannerDeviceField();
     const rolling = this.config.rolling_window === true;
+    const scrollable = this.config.scrollable === true;
+    this.querySelector('[data-key="scrollable"]').checked = scrollable;
     this.querySelector('[data-key="rolling_window"]').checked = rolling;
-    this.querySelector('[data-history-hours]').hidden = !rolling;
+    this.querySelector('[data-rolling]').hidden = scrollable;
+    this.querySelector('[data-history-hours]').hidden = !rolling && !scrollable;
     const hours = this.querySelector('[data-key="history_hours"]');
     const value = String(miniHistoryHours(this.config.history_hours));
     if (hours.value !== value) hours.value = value;

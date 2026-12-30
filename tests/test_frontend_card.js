@@ -104,18 +104,46 @@ rolling.setConfig({planner_entity:'sensor.planner', rolling_window:true, history
 assert.equal(+rolling.miniSlots({attributes:{}},midnightNow).start, +midnightNow);
 rolling.setConfig({planner_entity:'sensor.planner', rolling_window:true, history_hours:24});
 assert.equal(+rolling.miniSlots({attributes:{}},midnightNow).end, +midnightNow);
+{
+  // Scrollable: the whole day and all known prices, opening like the rolling window.
+  const view = new Mini(), hour = 3600000;
+  view.setConfig({planner_entity:'sensor.planner', scrollable:true, history_hours:2});
+  const at = value => new Date(`2026-12-${value}:00+01:00`);
+  const range = now => view.miniRange(now);
+  assert.equal(+range(at('30T15:40')).start, +at('30T00:00'));
+  assert.equal(+range(at('30T15:40')).end, +at('31T13:40'), 'without prices still 24 hours after the opening view');
+  assert.equal(+range(at('30T01:00')).start, +at('29T23:00'), 'history before midnight can be shown');
+  view._hass = {states:{'sensor.planner':{state:'accu_uit',attributes:{planned_battery_mode_windows:[],
+    upcoming_energy_price_windows:Array.from({length:48},(_,i) => ({start:new Date(+at('30T00:00')+i*hour).toISOString(),end:new Date(+at('30T00:00')+(i+1)*hour).toISOString(),price:.2}))}}}};
+  assert.equal(+range(at('30T15:40')).end, +at('30T00:00') + 48*hour, 'all known prices can be reached');
+  const scale = view.chartScrollScale({scrollWidth:980,dataset:{startMs:'0',endMs:'1000',plotShare:'0.5'}});
+  assert.equal(scale.pxPerMs, .49);
+}
+{
+  // Wide screens get wider hours, so now fits at the left edge.
+  const view = new Card(), at = hour => new Date(+new Date('2026-12-30T00:00:00+01:00') + hour*3600000);
+  for (const [width, now, end] of [[360,9,24],[770,9,24],[1250,9,24],[1870,9,24],[1870,15.5,48]]) {
+    view.viewWidth = () => width;
+    const total = view.chartWidth([], at(0), at(end), at(now)), {left, right} = view.chartPadding();
+    assert.ok((total-left-right)/end*now <= total-width+1, `now can be at the left edge at ${width}`);
+  }
+  view.viewWidth = () => 1870;
+  assert.equal(view.chartWidth([], at(0), at(24), at(23.9)), 98+24*120, 'the hours stay limited late in the evening');
+}
 const MiniEditor = registered.get('smart-energy-planner-mini-card-editor');
 const editor = new MiniEditor();
 const picker = new EventTarget();
 picker.replaceChildren = (...options) => { picker.options = options; };
 const toggle = new EventTarget();
 const historySelect = new EventTarget();
-const historyLabel = {};
+const historyLabel = {}, rollingLabel = {}, scrollToggle = new EventTarget();
 const editorNodes = {
   '[data-planner-device]': picker,
   '[data-key="rolling_window"]': toggle,
   '[data-key="history_hours"]': historySelect,
   '[data-history-hours]': historyLabel,
+  '[data-key="scrollable"]': scrollToggle,
+  '[data-rolling]': rollingLabel,
 };
 editor.querySelector = key => editor.innerHTML ? editorNodes[key] : null;
 editor.ownerDocument = {activeElement: historySelect, createElement: () => ({})};
@@ -147,6 +175,12 @@ assert.equal(changes.length, 4);
 assert.equal(changes.at(-1).consumption_entity, 'sensor.house');
 editor.setConfig({...editor.config, history_hours: 8});
 assert.equal(historySelect.value, '8', 'a focused select must reflect the saved config');
+scrollToggle.checked = true;
+scrollToggle.dispatchEvent(new Event('change'));
+assert.equal(changes.at(-1).scrollable, true);
+assert.equal(changes.at(-1).consumption_entity, 'sensor.house');
+assert.equal(rollingLabel.hidden, true, 'scrolling replaces the rolling window');
+assert.equal(historyLabel.hidden, false);
 mini._hass.states['sensor.energy'] = {attributes:{unit_of_measurement:'kWh',state_class:'total_increasing'}};
 mini._history['sensor.energy'] = [
   {state:'100',last_changed:'2026-08-07T10:00:00Z'},
