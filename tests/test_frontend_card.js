@@ -125,10 +125,10 @@ assert.equal(+rolling.miniSlots({attributes:{}},midnightNow).end, +midnightNow);
   for (const [width, now, end] of [[360,9,24],[770,9,24],[1250,9,24],[1870,9,24],[1870,15.5,48]]) {
     view.viewWidth = () => width;
     const total = view.chartWidth([], at(0), at(end), at(now)), {left, right} = view.chartPadding();
-    assert.ok((total-left-right)/end*(now-3) <= total-width+1, `the opening view can be at the left edge at ${width}`);
+    assert.ok(left+(total-left-right)/end*(now-3) <= total-width+1, `the opening view can be at the left edge at ${width}`);
   }
   view.viewWidth = () => 1870;
-  assert.equal(view.chartWidth([], at(0), at(24), at(23.9)), 98+24*120, 'the hours stay limited late in the evening');
+  assert.equal(view.chartWidth([], at(0), at(24), at(23.9)), 26+24*120, 'the hours stay limited late in the evening');
 }
 const MiniEditor = registered.get('smart-energy-planner-mini-card-editor');
 const editor = new MiniEditor();
@@ -261,8 +261,10 @@ const priceBars = [{start:horizonStart,end:hourBoundary,price:.2},{start:hourBou
 const chart = card.renderChart(priceBars,[],[],[],{attributes:{}},horizonStart,horizonEnd,new Date(+horizonStart-1),430);
 const units = [...chart.matchAll(/<text x="([\d.]+)" y="([\d.]+)" class="([^"]+)">(&euro;|kW)<\/text>/g)];
 assert.deepEqual(units.map(unit => unit[4]), ['&euro;', 'kW']);
+assert.ok(chart.indexOf('&euro;') < chart.indexOf('class="chart-scroll"'), 'the scale stays outside the scrolling part');
+assert.equal(chart.match(/&euro;/g).length, 1);
 assert.equal(units[0][1], units[1][1], 'scale units share the same horizontal anchor');
-assert.equal(Number(units[1][2]) - Number(units[0][2]), 16, 'scale units have fixed vertical spacing');
+assert.equal(Number(units[1][2]) - Number(units[0][2]), 12, 'power stands below the price');
 assert.doesNotMatch(units[0][3], /axis-kwh/);
 assert.match(units[1][3], /axis-kwh/);
 
@@ -386,6 +388,7 @@ globalThis.requestAnimationFrame = callback => callback();
 const near = (actual, expected, message) => assert.ok(Math.abs(actual-expected) < .01, `${message}: ${actual} != ${expected}`);
 const scrollSetup = () => {
   const view = new Card(), dom = {visible:true,start:0};
+  view.chartPadding = () => ({left:0,right:0});
   view.querySelector = selector => selector === '.chart-scroll' ? dom.chart : selector === '.mode-scroll' ? dom.mode : null;
   Object.defineProperty(view,'innerHTML',{set(){dom.chart = track(dom.visible,dom.start);dom.mode = track(dom.visible,dom.start);}});
   view.attachSelectionHandlers = view.restoreSelection = () => {};
@@ -482,15 +485,15 @@ const scrollSetup = () => {
   globalThis.clearTimeout = key => timers.delete(key);
   refresh(400); dom.chart.scrollLeft = 0; wait(500);
   near(dom.chart.scrollLeft,224,'a silently lost offset is restored');
-  user(100); wait(50000);
+  user(100); wait(15000);
   near(dom.chart.scrollLeft,100,'history stays while it is viewed');
-  dom.chart.fire('pointerdown'); refresh(410); wait(50000);
+  dom.chart.fire('pointerdown'); refresh(410); wait(15000);
   near(dom.chart.scrollLeft,100,'a tap extends the visit, a refresh does not end it');
-  refresh(420); wait(11000);
-  near(dom.chart.scrollLeft,420*.56,'and returns to now after a minute');
+  refresh(420); wait(6000);
+  near(dom.chart.scrollLeft,420*.56,'and returns to now after twenty seconds');
   refresh(430);
   near(dom.chart.scrollLeft,430*.56,'following now again');
-  user(210); wait(61000); refresh(500);
+  user(210); wait(21000); refresh(500);
   near(dom.chart.scrollLeft,280,'a slightly shifted tap does not pin the chart');
   globalThis.setTimeout = real.set; globalThis.clearTimeout = real.clear; Date.now = real.now;
 }

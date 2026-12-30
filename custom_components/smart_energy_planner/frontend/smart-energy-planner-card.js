@@ -624,7 +624,7 @@ class SmartEnergyPlannerCard extends HTMLElement {
   }
 
   chartPadding() {
-    return { left: 88, right: 10 };
+    return { left: 16, right: 10 };
   }
 
   chartWidth(priceWindows, horizonStart, horizonEnd, now) {
@@ -633,7 +633,7 @@ class SmartEnergyPlannerCard extends HTMLElement {
     // On a wide screen the whole day would fit, leaving nothing to scroll and
     // midnight at the left edge. Widen the hours until the opening view fits.
     const ahead = (horizonEnd - now) / MINI_HOUR + LOOKBACK_HOURS;
-    const fit = ahead > 0 ? (this.viewWidth() - pad.left - pad.right) / ahead : 0;
+    const fit = ahead > 0 ? (this.viewWidth() - pad.right) / ahead : 0;
     const perHour = Math.max(28, Math.min(MAX_HOUR_WIDTH, fit || 0));
     return Math.max(430, Math.ceil(pad.left + pad.right + (horizonHours * perHour)));
   }
@@ -842,7 +842,9 @@ class SmartEnergyPlannerCard extends HTMLElement {
     const hoursToShow = (horizonEnd.getTime() - horizonStart.getTime()) / (60 * 60 * 1000);
     const ticks = this.timeTicks(horizonStart, horizonEnd, hoursToShow);
     const priceTicks = this.valueTicks(minPrice, maxPrice, 4);
-    const energyTicks = this.valueTicks(0, maxEnergy, 4);
+    // The power at the height of each price line, plus the top of the chart.
+    const powerTicks = [...priceTicks.map(yPrice), pad.top]
+      .map(y => ({y, value: maxEnergy * (1 - (y - pad.top) / plotHeight)}));
     const sortedKnownPrices = [...knownPriceValues].sort((left, right) => left - right);
     const lowThreshold = this.quantileThreshold(sortedKnownPrices, 1 / 3, minPrice);
     const highThreshold = this.quantileThreshold(sortedKnownPrices, 2 / 3, maxPrice);
@@ -852,6 +854,12 @@ class SmartEnergyPlannerCard extends HTMLElement {
 
     return `
       <div class="chart-wrap">
+        <svg class="chart-scale" width="${SCALE_WIDTH}" height="${height}" viewBox="0 0 ${SCALE_WIDTH} ${height}" aria-hidden="true">
+          ${priceTicks.map((tick) => `<text x="${SCALE_WIDTH - 3}" y="${yPrice(tick) - 1}" class="axis label-right">${this.formatNumber(tick)}</text>`).join("")}
+          ${powerTicks.map(({y, value}) => `<text x="${SCALE_WIDTH - 3}" y="${y + 10}" class="axis axis-kwh label-right">${this.formatNumber(value)}</text>`).join("")}
+          <text x="${SCALE_WIDTH - 3}" y="${height - 40}" class="axis axis-unit label-right">&euro;</text>
+          <text x="${SCALE_WIDTH - 3}" y="${height - 28}" class="axis axis-unit axis-kwh label-right">kW</text>
+        </svg>
         <div class="chart-scroll" data-start-ms="${+horizonStart}" data-end-ms="${+horizonEnd}" data-plot-width="${plotWidth}">
           <svg
             class="chart"
@@ -870,17 +878,11 @@ class SmartEnergyPlannerCard extends HTMLElement {
             <rect x="0" y="0" width="${width}" height="${height}" class="chart-bg"></rect>
             ${priceTicks.map((tick) => `
               <line x1="${pad.left}" y1="${yPrice(tick)}" x2="${width - pad.right}" y2="${yPrice(tick)}" class="grid"></line>
-              <text x="${pad.left - 48}" y="${yPrice(tick) + 4}" class="axis label-right">${this.formatNumber(tick)}</text>
-            `).join("")}
-            ${energyTicks.map((tick) => `
-              <text x="${pad.left - 40}" y="${yDemand(tick) + 4}" class="axis axis-kwh">${this.formatNumber(tick)}</text>
             `).join("")}
             ${ticks.map((tick) => `
               <line x1="${x(tick)}" y1="${pad.top}" x2="${x(tick)}" y2="${height - pad.bottom}" class="grid vertical"></line>
               <text x="${x(tick)}" y="${height - 45}" class="axis label-center">${this.formatTime(tick)}</text>
             `).join("")}
-            <text x="${pad.left - 48}" y="${height - 36}" class="axis axis-unit label-right">&euro;</text>
-            <text x="${pad.left - 48}" y="${height - 20}" class="axis axis-unit axis-kwh label-right">kW</text>
             ${displayPriceWindows.map((window) => {
               const xStart = x(window.start);
               const xEnd = x(window.end);
@@ -1634,7 +1636,7 @@ class SmartEnergyPlannerCard extends HTMLElement {
   }
 
   defaultScroll(scale) {
-    return (this._scrollDefault - scale.start) * scale.pxPerMs;
+    return this.chartPadding().left + (this._scrollDefault - scale.start) * scale.pxPerMs;
   }
 
   gestureActive() {
@@ -1658,8 +1660,8 @@ class SmartEnergyPlannerCard extends HTMLElement {
     this._placeTimer?.unref?.();
   }
 
-  // Looking back is temporary: a card that stays open returns to now after a
-  // minute without a touch. A tap that moved the chart slightly counts too.
+  // Looking back is temporary: a card that stays open returns to now after
+  // twenty seconds without a touch. A tap that moved the chart slightly counts too.
   returnToNowLater() {
     clearTimeout(this._returnTimer);
     if (!Number.isFinite(this._scrollAnchor)) return;
@@ -1978,6 +1980,21 @@ class SmartEnergyPlannerCard extends HTMLElement {
         }
         .chart-wrap {
           position: relative;
+          display: flex;
+          align-items: flex-start;
+        }
+        .chart-wrap .chart-scroll {
+          flex: 1 1 0;
+          min-width: 0;
+        }
+        .chart-scale {
+          flex: none;
+        }
+        .chart-scale .axis {
+          font-size: 10px;
+        }
+        .mode-scroll {
+          margin-left: ${SCALE_WIDTH}px;
         }
         .chart-scroll,
         .mode-scroll {
@@ -2359,9 +2376,11 @@ const MINI_REFRESH = 300000;
 // Visual transition from the last measurement to the forecast.
 const JOIN_EASE = 90 * 60000;
 const LINE_SPAN = 30 * 60000;
-const SCROLL_RETURN = 60000;
-// A scrollable chart opens this many hours before now.
+const SCROLL_RETURN = 20000;
+// Hours before now at the left edge when a scrollable chart opens.
 const LOOKBACK_HOURS = 3;
+// Room for the fixed price and power scale beside the scrolling chart.
+const SCALE_WIDTH = 32;
 // Pixels per hour; only close to the end of the known prices is this not enough.
 const MAX_HOUR_WIDTH = 120;
 // A longer pause between two PV counter steps is night, not little sun.

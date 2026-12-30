@@ -402,7 +402,8 @@ async function main() {
       const hours = await view.evaluate(() => [...document.querySelectorAll('.chart-scroll')].map(chart => {
         const {startMs, endMs, plotWidth, plotShare} = chart.dataset;
         const plot = Number(plotWidth) || chart.scrollWidth * Number(plotShare);
-        return (Date.now() - startMs - chart.scrollLeft / plot * (endMs - startMs)) / 3600000;
+        // The large card keeps 16 px free before its first hour.
+        return (Date.now() - startMs - (chart.scrollLeft - (plotWidth ? 16 : 0)) / plot * (endMs - startMs)) / 3600000;
       }));
       assert.equal(hours.length, 2);
       for (const value of hours) assert.ok(Math.abs(value - 3) < .1, `opens three hours before now at ${width}px: ${hours}`);

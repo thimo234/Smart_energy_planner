@@ -1,5 +1,13 @@
 # Eisen aan de accuplanner
 
+## Grote kaart echt 3 uur voor nu, terug na 20 seconden (30 december 2026, 0.2.75)
+
+Meldingen van de gebruiker: de grote kaart begon nog te ver in het verleden, en beide kaarten moeten na 20 seconden zonder aanraking terugspringen.
+
+Oorzaak: de schaal links schoof mee uit beeld, maar de beginpositie rekende die 88 pixels als bezet. Op een telefoon was daardoor ruim 6 uur geschiedenis zichtbaar in plaats van 3.
+
+Eis erbij: de schaal moet zichtbaar blijven en mag compacter. De prijs- en kW-schaal staat nu vast naast de grafiek en is 32 pixels breed: per lijn de prijs met het vermogen op die hoogte eronder. De linkerrand van de grafiek is precies 3 uur vóór nu. De terugkeertijd ging van 60 naar 20 seconden (`SCROLL_RETURN`).
+
 ## Kaarten beginnen 3 uur voor nu (30 december 2026, 0.2.74)
 
 Melding van de gebruiker: na 0.2.73 begonnen beide kaarten nog steeds bij 0 uur. Eis: open 3 uur vóór nu, zodat ook het recente verleden zichtbaar is.

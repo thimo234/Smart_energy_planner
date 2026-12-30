@@ -1,4 +1,4 @@
-# Architectuur (stand 0.2.74)
+# Architectuur (stand 0.2.75)
 
 ## Levend pad van de accu
 1. `coordinator._async_update_data` start elke verversing.
