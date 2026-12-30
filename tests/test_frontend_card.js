@@ -107,12 +107,12 @@ assert.equal(+rolling.miniSlots({attributes:{}},midnightNow).end, +midnightNow);
 {
   // Scrollable: the whole day and all known prices, opening like the rolling window.
   const view = new Mini(), hour = 3600000;
-  view.setConfig({planner_entity:'sensor.planner', scrollable:true, history_hours:2});
+  view.setConfig({planner_entity:'sensor.planner', scrollable:true});
   const at = value => new Date(`2026-12-${value}:00+01:00`);
   const range = now => view.miniRange(now);
   assert.equal(+range(at('30T15:40')).start, +at('30T00:00'));
-  assert.equal(+range(at('30T15:40')).end, +at('31T13:40'), 'without prices still 24 hours after the opening view');
-  assert.equal(+range(at('30T01:00')).start, +at('29T23:00'), 'history before midnight can be shown');
+  assert.equal(+range(at('30T15:40')).end, +at('31T12:40'), 'without prices still 24 hours after the opening view');
+  assert.equal(+range(at('30T01:00')).start, +at('29T22:00'), 'history before midnight can be shown');
   view._hass = {states:{'sensor.planner':{state:'accu_uit',attributes:{planned_battery_mode_windows:[],
     upcoming_energy_price_windows:Array.from({length:48},(_,i) => ({start:new Date(+at('30T00:00')+i*hour).toISOString(),end:new Date(+at('30T00:00')+(i+1)*hour).toISOString(),price:.2}))}}}};
   assert.equal(+range(at('30T15:40')).end, +at('30T00:00') + 48*hour, 'all known prices can be reached');
@@ -131,56 +131,62 @@ assert.equal(+rolling.miniSlots({attributes:{}},midnightNow).end, +midnightNow);
   assert.equal(view.chartWidth([], at(0), at(24), at(23.9)), 26+24*120, 'the hours stay limited late in the evening');
 }
 const MiniEditor = registered.get('smart-energy-planner-mini-card-editor');
-const editor = new MiniEditor();
-const picker = new EventTarget();
-picker.replaceChildren = (...options) => { picker.options = options; };
-const toggle = new EventTarget();
-const historySelect = new EventTarget();
-const historyLabel = {}, rollingLabel = {}, scrollToggle = new EventTarget();
-const editorNodes = {
-  '[data-planner-device]': picker,
-  '[data-key="rolling_window"]': toggle,
-  '[data-key="history_hours"]': historySelect,
-  '[data-history-hours]': historyLabel,
-  '[data-key="scrollable"]': scrollToggle,
-  '[data-rolling]': rollingLabel,
+const formOwner = {createElement: () => new EventTarget()};
+const makeEditor = Type => {
+  const view = new Type(), saved = [];
+  view.ownerDocument = formOwner;
+  view.append = form => { view.form = form; };
+  view.dispatchEvent = event => {
+    assert.equal(event.type, 'config-changed');
+    saved.push(event.detail.config);
+    // The dashboard can immediately feed the saved config back to the editor.
+    view.setConfig({...event.detail.config});
+  };
+  const fill = changes => view.form.dispatchEvent(new CustomEvent('value-changed', {detail:{value:{...view.form.data,...changes}}}));
+  return {view, saved, fill, fields: () => view.form.schema.map(field => field.name)};
 };
-editor.querySelector = key => editor.innerHTML ? editorNodes[key] : null;
-editor.ownerDocument = {activeElement: historySelect, createElement: () => ({})};
-const changes = [];
-editor.dispatchEvent = event => {
-  assert.equal(event.type, 'config-changed');
-  changes.push(event.detail.config);
-  // The dashboard can immediately feed the saved config back to the editor.
-  editor.setConfig({...event.detail.config});
-};
-editor.setConfig({planner_entity:'sensor.planner', consumption_entity:'sensor.house'});
-editor.hass = {states:{}};
-assert.match(editor.innerHTML, /<select data-key="history_hours">/);
-assert.deepEqual([...editor.innerHTML.matchAll(/<option value="(\d+)">/g)].map(match => Number(match[1])),
-  Array.from({length:25}, (_, value) => value));
-assert.equal(historyLabel.hidden, true);
-toggle.checked = true;
-toggle.dispatchEvent(new Event('change'));
-assert.equal(historyLabel.hidden, false);
-assert.equal(historySelect.value, '6');
-for (const value of [8, 24, 0]) {
-  historySelect.value = String(value);
-  historySelect.dispatchEvent(new Event('change'));
-  editor.hass = {states:{}};
-  assert.equal(historySelect.value, String(value));
-  assert.equal(changes.at(-1).history_hours, value);
+{
+  const {view, saved, fill, fields} = makeEditor(MiniEditor);
+  view.setConfig({planner_entity:'sensor.planner', consumption_entity:'sensor.house'});
+  view.hass = {states:{}};
+  assert.deepEqual(fields(), ['planner_entry','scrollable','rolling_window']);
+  fill({rolling_window:true});
+  assert.deepEqual(fields(), ['planner_entry','scrollable','rolling_window','history_hours']);
+  assert.equal(view.form.data.history_hours, 6);
+  for (const value of [8, 24, 0]) { fill({history_hours:value}); assert.equal(saved.at(-1).history_hours, value); }
+  assert.equal(saved.length, 4);
+  fill({});
+  assert.equal(saved.length, 4, 'nothing changed, nothing saved');
+  assert.equal(saved.at(-1).consumption_entity, 'sensor.house');
+  assert.equal(saved.at(-1).planner_entity, 'sensor.planner', 'an existing link stays until another planner is chosen');
+  fill({scrollable:true});
+  assert.deepEqual(fields(), ['planner_entry','scrollable'], 'scrolling needs no hours');
+  assert.equal(saved.at(-1).scrollable, true);
+  const card = new Mini(); card.setConfig(saved.at(-1).scrollable && {...saved.at(-1), history_hours:12});
+  assert.equal(card.config.history_hours, 3, 'scrolling always opens three hours before now');
 }
-assert.equal(changes.length, 4);
-assert.equal(changes.at(-1).consumption_entity, 'sensor.house');
-editor.setConfig({...editor.config, history_hours: 8});
-assert.equal(historySelect.value, '8', 'a focused select must reflect the saved config');
-scrollToggle.checked = true;
-scrollToggle.dispatchEvent(new Event('change'));
-assert.equal(changes.at(-1).scrollable, true);
-assert.equal(changes.at(-1).consumption_entity, 'sensor.house');
-assert.equal(rollingLabel.hidden, true, 'scrolling replaces the rolling window');
-assert.equal(historyLabel.hidden, false);
+{
+  // A card is linked to the home; its battery planning is found through the devices.
+  const platform = 'smart_energy_planner', strategy = {state:'accu_uit',attributes:{planned_battery_mode_windows:[],source_entities:{}}};
+  const hass = {devices:{house:{model:'Household',config_entries:['home'],identifiers:[[platform,'home']]},
+      battery:{model:'battery',config_entries:['home'],primary_config_entry:'home',identifiers:[[platform,'b']]},
+      other:{model:'battery',config_entries:['away'],identifiers:[[platform,'o']]}},
+    entities:{'sensor.forecast':{device_id:'house',platform},'sensor.away':{device_id:'other',platform},'sensor.strategy':{device_id:'battery',platform}},
+    states:{'sensor.forecast':{state:'1',attributes:{}},'sensor.away':strategy,'sensor.strategy':strategy}};
+  for (const [config, expected] of [[{planner_entry:'home'},'sensor.strategy'],[{planner_entry:'away'},'sensor.away'],
+    [{planner_device:'battery'},'sensor.strategy'],[{planner_entry:'gone'},undefined]]) {
+    const card = new Card(); card.setConfig(config); card._hass = hass;
+    assert.equal(card.plannerEntity, expected);
+  }
+  assert.deepEqual(Card.getStubConfig(hass), {planner_entry:'home'});
+  const {view, saved, fill} = makeEditor(registered.get('smart-energy-planner-card-editor'));
+  view.setConfig({planner_device:'battery', title:'Prijzen', solar_entity:'sensor.old'}); view.hass = hass;
+  assert.equal(view.form.data.planner_entry, 'home', 'a card linked to the battery shows its home');
+  fill({title:undefined});
+  assert.deepEqual(saved.at(-1), {planner_device:'battery', title:'', solar_entity:'sensor.old'});
+  fill({planner_entry:'away'});
+  assert.deepEqual(saved.at(-1), {planner_entry:'away', title:''});
+}
 mini._hass.states['sensor.energy'] = {attributes:{unit_of_measurement:'kWh',state_class:'total_increasing'}};
 mini._history['sensor.energy'] = [
   {state:'100',last_changed:'2026-08-07T10:00:00Z'},

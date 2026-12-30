@@ -383,8 +383,8 @@ type: module
 
 Then add the card:
 
-In either visual card editor, choose your battery planner device under
-**Smart Energy Planner**. You do not need to select the Battery Strategy sensor
+In either visual card editor, choose your home under **Smart Energy Planner**.
+The card finds its battery planner. You do not need to select the Battery Strategy sensor
 or individual forecast sensors. Configure those sources in the battery planner.
 Battery Strategy exposes the price series, the plan, `status` and
 `source_entities`. Download the integration diagnostics when sharing a planning
@@ -393,17 +393,18 @@ problem; they contain the inputs and the resulting plan.
 ```yaml
 type: custom:smart-energy-planner-card
 title: Energieprijs planning
-planner_device: YOUR_BATTERY_PLANNER_DEVICE_ID
+planner_entry: YOUR_SMART_ENERGY_PLANNER_ENTRY_ID
 ```
 
-The cards find the Battery Strategy sensor on `planner_device` using Home
-Assistant's entity registry. Existing cards using `planner_entity` still work
+The cards find the Battery Strategy sensor of `planner_entry` using Home
+Assistant's registries. Existing cards using `planner_device` (the battery
+planner device) or `planner_entity` still work
 without changes. Old separate price/forecast selections are ignored. The card reads
 `planned_battery_mode_windows` from that
 planner entity, and prices and both forecasts from the sensors in its
 `source_entities`. The planner only publishes what those sensors lack, such as
 expected prices after the last known one. By default
-the graph opens one hour before the current slot and continues to the last
+the graph opens three hours before now and continues to the last
 known energy price. Scroll left for earlier prices from today. The rolling mini
 card also shows yesterday's prices.
 `max_hours_to_show` caps the horizon from the default starting point, not the
@@ -436,22 +437,22 @@ Assistant and refresh the browser or reopen the app if an old placeholder remain
 ## Compacte kaart voor NSPanel Pro
 
 Kies **Smart Energy Planner Mini** bij het toevoegen van een dashboardkaart.
-In de visuele configuratie kies je alleen je accuplanner bij **Smart Energy
-Planner**. De kaart gebruikt voor de geschiedenis de gekoppelde verbruiksmeter
+In de visuele configuratie kies je alleen je **Smart Energy Planner**. De kaart gebruikt voor de geschiedenis de gekoppelde verbruiksmeter
 (zo nodig via de verbruiksplanner) en de ingestelde accupercentagesensor. Een
 zonneprognose geldt niet als meting: zonder meter blijft de historische zonnelijn
-leeg. Bestaande YAML met `planner_entity`, `consumption_entity`, `solar_entity`
-of `soc_entity` blijft werken. Bij een nieuwe apparaatkeuze vervangt de editor
+leeg. Bestaande YAML met `planner_device`, `planner_entity`, `consumption_entity`, `solar_entity`
+of `soc_entity` blijft werken. Bij een nieuwe keuze vervangt de editor
 die losse entiteitsinstellingen; desgewenst kun je een meter zoals `solar_entity`
 via YAML blijven opgeven.
 
 ```yaml
 type: custom:smart-energy-planner-mini-card
-planner_device: YOUR_BATTERY_PLANNER_DEVICE_ID
+planner_entry: YOUR_SMART_ENERGY_PLANNER_ENTRY_ID
 ```
 
 De grafiek is 150 px hoog en toont de lokale kalenderdag van 00:00 tot 23:59.
-Zet in de kaartbewerker **Rollend venster van 24 uur** aan en kies bij
+Met **Horizontaal scrollen** opent de grafiek 3 uur vóór nu en kun je door de hele
+dag en alle bekende prijzen scrollen. Zonder scrollen: zet in de kaartbewerker **Rollend venster van 24 uur** aan en kies bij
 **Uren geschiedenis** hoeveel uur vóór nu begint (0–24, standaard 6).
 De rest van het venster toont de beschikbare prognose. In YAML gebruik je
 `rolling_window: true` en bijvoorbeeld `history_hours: 6`.

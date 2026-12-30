@@ -6,7 +6,6 @@ function plannerOnlyConfig(config) {
 
 const PLANNER_DOMAIN = 'smart_energy_planner';
 const HISTORY_ENTITY_KEYS = ['consumption_entity', 'solar_entity', 'soc_entity'];
-const PLANNER_DEVICE_FIELD = '<label>Smart Energy Planner <select data-planner-device></select></label>';
 
 function isBatteryStrategy(state) {
   const attrs = state?.attributes;
@@ -18,10 +17,19 @@ function plannerDevices(hass) {
     device.model === 'battery' && device.identifiers?.some(([domain]) => domain === PLANNER_DOMAIN));
 }
 
-function strategyEntity(hass, deviceId) {
+function deviceEntry(device) {
+  return device?.primary_config_entry || device?.config_entries?.[0];
+}
+
+// The home (config entry) is what a card is linked to; it owns the battery device.
+// Cards linked to the battery device itself keep working.
+function strategyEntity(hass, {planner_entry: entryId, planner_device: deviceId}) {
+  const linked = id => entryId
+    ? deviceEntry(hass.devices?.[id]) === entryId || hass.devices?.[id]?.config_entries?.includes(entryId)
+    : id === deviceId;
   return Object.keys(hass?.entities || {}).find(id => {
     const entry = hass.entities[id];
-    return entry.device_id === deviceId && entry.platform === PLANNER_DOMAIN
+    return entry.platform === PLANNER_DOMAIN && linked(entry.device_id)
       && id.startsWith('sensor.') && isBatteryStrategy(hass.states?.[id]);
   });
 }
@@ -33,7 +41,7 @@ class SmartEnergyPlannerCard extends HTMLElement {
 
   static getStubConfig(hass) {
     const [device] = plannerDevices(hass);
-    if (device) return {planner_device: device[0]};
+    if (device) return deviceEntry(device[1]) ? {planner_entry: deviceEntry(device[1])} : {planner_device: device[0]};
     const states = Object.keys(hass?.states || {});
     const plannerEntity = states.find((entityId) => {
       const attributes = hass.states[entityId]?.attributes || {};
@@ -46,8 +54,8 @@ class SmartEnergyPlannerCard extends HTMLElement {
   }
 
   setConfig(config) {
-    if (!config.planner_device && !config.planner_entity) {
-      throw new Error("Selecteer een Smart Energy Planner-apparaat");
+    if (!config.planner_entry && !config.planner_device && !config.planner_entity) {
+      throw new Error("Kies een Smart Energy Planner");
     }
     // These cards render into light DOM, so :host would not constrain the grid item.
     Object.assign(this.style, {display:'block', width:'100%', minWidth:'0', maxWidth:'100%', contain:'inline-size'});
@@ -61,7 +69,7 @@ class SmartEnergyPlannerCard extends HTMLElement {
     this._selectedTimestamp = undefined;
     this._selectedRangeStart = undefined;
     this._selectedRangeEnd = undefined;
-    this.config.history_hours = miniHistoryHours(config.history_hours ?? (config.scrollable === true ? LOOKBACK_HOURS : undefined));
+    this.config.history_hours = config.scrollable === true ? LOOKBACK_HOURS : miniHistoryHours(config.history_hours);
     this._history = {};
     this._historyUntil = undefined;
     this._historyError = false;
@@ -419,8 +427,8 @@ class SmartEnergyPlannerCard extends HTMLElement {
   }
 
   get plannerEntity() {
-    return this.config?.planner_device
-      ? strategyEntity(this._hass, this.config.planner_device)
+    return this.config?.planner_entry || this.config?.planner_device
+      ? strategyEntity(this._hass, this.config)
       : this.config?.planner_entity;
   }
 
@@ -2291,6 +2299,17 @@ class SmartEnergyPlannerCard extends HTMLElement {
   }
 }
 
+const PLANNER_FIELD = {name: 'planner_entry', required: true, selector: {config_entry: {integration: PLANNER_DOMAIN}}};
+const EDITOR_LABELS = {
+  planner_entry: 'Smart Energy Planner', title: 'Titel', show_title: 'Titel tonen',
+  scrollable: 'Horizontaal scrollen', rolling_window: 'Rollend venster van 24 uur', history_hours: 'Uren geschiedenis',
+};
+const EDITOR_HELPERS = {
+  scrollable: 'Opent 3 uur voor nu. Scroll naar eerdere uren en alle bekende prijzen.',
+  rolling_window: 'Uit: de kalenderdag van 00:00 tot 23:59.',
+};
+
+// Uses Home Assistant's own form, so the fields look like those of standard cards.
 class SmartEnergyPlannerCardEditor extends HTMLElement {
   setConfig(config) {
     this.config = plannerOnlyConfig(config);
@@ -2302,72 +2321,61 @@ class SmartEnergyPlannerCardEditor extends HTMLElement {
     this.render();
   }
 
+  schema() {
+    return [PLANNER_FIELD, {name: 'title', selector: {text: {}}}, {name: 'show_title', selector: {boolean: {}}}];
+  }
+
+  data() {
+    const {planner_entry, planner_device, planner_entity} = this.config;
+    const device = planner_device || this._hass.entities?.[planner_entity]?.device_id;
+    return {
+      planner_entry: planner_entry || deviceEntry(this._hass.devices?.[device]),
+      title: this.config.title ?? '',
+      show_title: this.config.show_title !== false,
+      scrollable: this.config.scrollable === true,
+      rolling_window: this.config.rolling_window === true,
+      history_hours: miniHistoryHours(this.config.history_hours),
+    };
+  }
+
   render() {
     if (!this._hass || !this.config) return;
-    if (!this.querySelector('[data-planner-device]')) {
-      this.innerHTML = `<div style="display:grid;gap:16px">${PLANNER_DEVICE_FIELD}
-        <ha-textfield label="Titel"></ha-textfield><ha-formfield label="Titel tonen"><ha-switch></ha-switch></ha-formfield></div>`;
-      this.bindPlannerDeviceField();
-      this.querySelector('ha-textfield').addEventListener('input', event => this.updateConfig({title: event.target.value}));
-      this.querySelector('ha-switch').addEventListener('change', event => this.updateConfig({show_title: event.target.checked}));
+    if (!this._form) {
+      this._form = this.ownerDocument.createElement('ha-form');
+      this._form.computeLabel = field => EDITOR_LABELS[field.name];
+      this._form.computeHelper = field => EDITOR_HELPERS[field.name];
+      this._form.addEventListener('value-changed', event => {
+        event.stopPropagation();
+        this.change(event.detail.value);
+      });
+      this.append(this._form);
     }
-    this.syncPlannerDeviceField();
-    this.querySelector('ha-textfield').value = this.config.title ?? '';
-    this.querySelector('ha-switch').checked = this.config.show_title !== false;
+    this._form.hass = this._hass;
+    this._form.schema = this.schema();
+    this._form.data = this.data();
   }
 
-  bindPlannerDeviceField() {
-    this.querySelector('[data-planner-device]').addEventListener('change', event => {
-      event.stopPropagation();
-      const device = event.target.value;
-      if (!device) return;
+  // Store only what was changed; everything else in the card's YAML stays as it is.
+  change(value) {
+    const shown = this.data(), changes = {};
+    for (const {name} of this.schema()) {
+      const next = name === 'title' ? value[name] ?? '' : value[name];
+      if (next !== undefined && next !== shown[name]) changes[name] = next;
+    }
+    if (!Object.keys(changes).length) return;
+    if (changes.planner_entry) {
       const config = {...this.config};
-      delete config.planner_entity;
-      for (const key of HISTORY_ENTITY_KEYS) delete config[key];
+      for (const key of ['planner_entity', 'planner_device', ...HISTORY_ENTITY_KEYS]) delete config[key];
       this.config = config;
-      this.updateConfig({planner_device: device});
-    });
+    }
+    this.updateConfig(changes);
+    this.render();
   }
 
-  syncPlannerDeviceField() {
-    const select = this.querySelector('[data-planner-device]');
-    const devices = plannerDevices(this._hass).map(([id, device]) => [id, device.name_by_user || device.name || id]);
-    devices.sort((a, b) => a[1].localeCompare(b[1]));
-    const legacy = this.config.planner_entity;
-    const selected = this.config.planner_device || '';
-    const entries = [['', legacy ? `Bestaande entiteit: ${legacy}` : 'Kies een planner'], ...devices];
-    if (this.config.planner_device && !devices.some(([id]) => id === selected)) {
-      entries.push([selected, 'Geselecteerde planner niet beschikbaar']);
-    }
-    const optionsKey = JSON.stringify(entries);
-    if (this._plannerOptionsKey !== optionsKey) {
-      select.replaceChildren(...entries.map(([value, label]) => {
-        const option = this.ownerDocument.createElement('option');
-        option.value = value;
-        option.textContent = label;
-        option.disabled = !value;
-        return option;
-      }));
-      this._plannerOptionsKey = optionsKey;
-    }
-    const value = entries.some(([id]) => id === selected) ? selected : '';
-    if (select.value !== value) select.value = value;
-  }
-
-  updateConfig(changedConfig) {
-    this.config = {
-      ...this.config,
-      ...changedConfig,
-    };
-    this.config = plannerOnlyConfig(this.config);
+  updateConfig(changes) {
+    this.config = plannerOnlyConfig({...this.config, ...changes});
     delete this.config.hours_to_show;
-    this.dispatchEvent(
-      new CustomEvent("config-changed", {
-        bubbles: true,
-        composed: true,
-        detail: { config: this.config },
-      }),
-    );
+    this.dispatchEvent(new CustomEvent('config-changed', {bubbles: true, composed: true, detail: {config: this.config}}));
   }
 }
 
@@ -2694,42 +2702,12 @@ class SmartEnergyPlannerMiniCard extends SmartEnergyPlannerCard {
 }
 
 class SmartEnergyPlannerMiniCardEditor extends SmartEnergyPlannerCardEditor {
-  render() {
-    if (!this._hass || !this.config) return;
-    if (!this.querySelector('[data-planner-device]')) {
-      this.innerHTML = `<div style="display:grid;gap:16px">${PLANNER_DEVICE_FIELD}
-        <label><input data-key="scrollable" type="checkbox"> Horizontaal scrollen, zoals de grote kaart</label>
-        <label data-rolling><input data-key="rolling_window" type="checkbox"> Rollend venster van 24 uur</label>
-        <label data-history-hours>Uren geschiedenis <select data-key="history_hours">${Array.from({length:25}, (_, hours) =>
-          `<option value="${hours}">${hours} uur</option>`).join('')}</select></label>
-        <p>Met scrollen opent de grafiek bij nu met de gekozen uren geschiedenis ervoor. Zonder scrollen en zonder rollend venster toont de grafiek de kalenderdag. Historische gegevens komen alleen uit metingen die Recorder heeft opgeslagen.</p></div>`;
-      this.bindPlannerDeviceField();
-      for (const key of ['scrollable', 'rolling_window']) {
-        this.querySelector(`[data-key="${key}"]`).addEventListener('change', event => {
-          event.stopPropagation();
-          this.updateConfig({[key]:event.target.checked});
-          this.render();
-        });
-      }
-      this.querySelector('[data-key="history_hours"]').addEventListener('change', event => {
-        event.stopPropagation();
-        this.updateConfig({history_hours:miniHistoryHours(event.target.value)});
-      });
-    }
-    this.syncPlannerDeviceField();
-    const rolling = this.config.rolling_window === true;
-    const scrollable = this.config.scrollable === true;
-    this.querySelector('[data-key="scrollable"]').checked = scrollable;
-    this.querySelector('[data-key="rolling_window"]').checked = rolling;
-    this.querySelector('[data-rolling]').hidden = scrollable;
-    this.querySelector('[data-history-hours]').hidden = !rolling && !scrollable;
-    const hours = this.querySelector('[data-key="history_hours"]');
-    const value = String(miniHistoryHours(this.config.history_hours ?? (scrollable ? LOOKBACK_HOURS : undefined)));
-    if (hours.value !== value) hours.value = value;
-  }
-  updateConfig(changes) {
-    this.config = plannerOnlyConfig({...this.config, ...changes});
-    this.dispatchEvent(new CustomEvent('config-changed', {bubbles:true, composed:true, detail:{config:this.config}}));
+  schema() {
+    const {scrollable, rolling_window: rolling} = this.config;
+    return [PLANNER_FIELD, {name: 'scrollable', selector: {boolean: {}}},
+      ...(scrollable === true ? [] : [{name: 'rolling_window', selector: {boolean: {}}}]),
+      ...(scrollable !== true && rolling === true
+        ? [{name: 'history_hours', selector: {number: {min: 0, max: 24, step: 1, mode: 'slider', unit_of_measurement: 'uur'}}}] : [])];
   }
 }
 

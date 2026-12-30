@@ -244,12 +244,14 @@ async function main() {
       editor.setConfig(config);
       editor.addEventListener('config-changed', event => card.setConfig(event.detail.config));
     });
-    const editor = page.locator('smart-energy-planner-mini-card-editor');
+    // Home Assistant's ha-form is not available here; answer in its place.
+    const fill = (selector, changes) => page.locator(selector).evaluate((view, changes) => {
+      const form = view.querySelector('ha-form');
+      form.dispatchEvent(new CustomEvent('value-changed', {detail:{value:{...form.data,...changes}}}));
+    }, changes);
+    const editor = 'smart-energy-planner-mini-card-editor';
     const mini = page.locator('smart-energy-planner-mini-card');
-    const hours = editor.getByLabel('Uren geschiedenis');
-    assert.equal(await hours.isVisible(), false);
-    await editor.getByLabel('Rollend venster van 24 uur').check();
-    assert.equal(await hours.inputValue(), '6');
+    await fill(editor, {rolling_window:true});
     const labels = () => mini.locator('text[y="145"]').allTextContents();
     assert.deepEqual(await labels(), ['18:07','06:07','18:07']);
     assert.ok((await page.evaluate(() => historyCalls.at(-1))).includes('2026-11-28T16%3A07%3A00.000Z'));
@@ -261,12 +263,11 @@ async function main() {
     assert.equal((await mini.boundingBox()).height, 105);
     await page.clock.runFor(5 * 60000);
     assert.deepEqual(await labels(), ['18:12','06:12','18:12']);
-    assert.equal(await hours.locator('option').count(), 25);
-    await hours.selectOption('8');
+    await fill(editor, {history_hours:8});
     assert.deepEqual(await labels(), ['16:12','04:12','16:12']);
-    await hours.selectOption('24');
+    await fill(editor, {history_hours:24});
     assert.deepEqual(await labels(), ['00:12','12:12','00:12']);
-    await hours.selectOption('0');
+    await fill(editor, {history_hours:0});
     assert.deepEqual(await labels(), ['00:12','12:12','00:12']);
     assert.equal(await mini.locator('clipPath[id$="-past"] rect').getAttribute('width'), '0');
     const historyCallCount = await page.evaluate(() => historyCalls.length);
@@ -277,8 +278,8 @@ async function main() {
 
     await page.evaluate(() => {
       const platform = 'smart_energy_planner';
-      const devices = {a:{name:'Accuplanner A',model:'battery',identifiers:[[platform,'a']]},
-        b:{name:'Accuplanner B',model:'battery',identifiers:[[platform,'b']]},
+      const devices = {a:{name:'Accuplanner A',model:'battery',config_entries:['home_a'],identifiers:[[platform,'a']]},
+        b:{name:'Accuplanner B',model:'battery',config_entries:['home_b'],identifiers:[[platform,'b']]},
         demand:{name:'Verbruiksplanner',model:'demand',identifiers:[[platform,'demand']]}};
       const entities = {'sensor.renamed_a':{device_id:'a',platform}, 'sensor.renamed_b':{device_id:'b',platform},
         'sensor.b_profit':{device_id:'b',platform}, 'sensor.forecast':{device_id:'demand',platform}};
@@ -303,14 +304,10 @@ async function main() {
       }
     });
     for (const suffix of ['', '-mini']) {
-      const picker = page.locator(`#device-editor${suffix}`).getByLabel('Smart Energy Planner');
-      assert.deepEqual((await picker.locator('option').allTextContents()).filter(name => name.startsWith('Accu')), ['Accuplanner A','Accuplanner B']);
-      assert.equal(await picker.locator('option', {hasText:'Verbruiksplanner'}).count(), 0);
-      assert.equal(await picker.inputValue(), '');
-      await picker.selectOption('a');
-      assert.deepEqual(await page.evaluate(() => deviceConfigs.at(-1)), {planner_device:'a'});
-      await picker.selectOption('b');
-      assert.deepEqual(await page.evaluate(() => deviceConfigs.at(-1)), {planner_device:'b'});
+      const id = `#device-editor${suffix}`;
+      assert.equal(await page.locator(id).evaluate(view => view.querySelector('ha-form').data.planner_entry), 'home_a');
+      await fill(id, {planner_entry:'home_b'});
+      assert.deepEqual(await page.evaluate(() => deviceConfigs.at(-1)), {planner_entry:'home_b'});
       assert.ok(await page.locator(`smart-energy-planner${suffix}-card`).evaluate(card => card.readyPlannerState() === deviceHass.states['sensor.renamed_b']));
     }
     const historyIds = () => page.evaluate(() => new URL(historyCalls.at(-1), 'http://localhost/').searchParams.get('filter_entity_id').split(',').sort());
@@ -322,7 +319,7 @@ async function main() {
     });
     assert.deepEqual(await historyIds(), ['sensor.b_soc','sensor.new_meter','sensor.renamed_b']);
     assert.deepEqual(errors, []);
-    console.log('Chromium device selection: both visual editors select only battery planner devices; mini Recorder follows the selected planner.');
+    console.log('Chromium device selection: both visual editors link a card to a home; mini Recorder follows the selected planner.');
     for (const width of [390,1280]) {
       await page.setViewportSize({width,height:900});
       const check = await page.evaluate(() => {

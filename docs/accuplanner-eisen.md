@@ -1,5 +1,11 @@
 # Eisen aan de accuplanner
 
+## Kaartinstellingen met standaardvelden (30 december 2026, 0.2.76)
+
+Eisen van de gebruiker: geen urenkeuze bij een scrollbare kleine kaart, grotere velden zoals bij standaardkaarten, en de Smart Energy Planner (het huis) kiezen in plaats van de accu.
+
+Beide kaartbewerkers gebruiken nu `ha-form` van Home Assistant. De kaart wordt gekoppeld aan de integratie (`planner_entry`) en zoekt daar zelf de accuplanning bij. Bestaande kaarten met `planner_device` of `planner_entity` blijven werken en tonen in de bewerker het bijbehorende huis. Met scrollen aan geldt altijd 3 uur; een opgeslagen `history_hours` telt dan niet mee.
+
 ## Grote kaart echt 3 uur voor nu, terug na 20 seconden (30 december 2026, 0.2.75)
 
 Meldingen van de gebruiker: de grote kaart begon nog te ver in het verleden, en beide kaarten moeten na 20 seconden zonder aanraking terugspringen.
