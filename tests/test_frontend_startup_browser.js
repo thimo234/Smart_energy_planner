@@ -372,6 +372,43 @@ async function main() {
       console.log(`Chromium ${width}px: measured curve, Now join, gaps and zero solar passed`);
     }
     assert.deepEqual(errors, []);
+
+    // Home Assistant's own ha-card shows its content only after its first render:
+    // until then the chart has no width and cannot be placed.
+    for (const width of [390, 1280]) {
+      const view = await browser.newPage({viewport:{width,height:900},timezoneId:'Europe/Amsterdam',locale:'nl-NL'});
+      await view.clock.install({time: new Date('2026-12-30T15:40:00+01:00')});
+      await view.setContent('<main></main>');
+      await view.addScriptTag({path:path.resolve(__dirname,'../custom_components/smart_energy_planner/frontend/smart-energy-planner-card.js')});
+      await view.evaluate(() => {
+        customElements.define('ha-card', class extends HTMLElement {
+          constructor() {
+            super();
+            const root = this.attachShadow({mode:'open'});
+            Promise.resolve().then(() => { root.innerHTML = '<style>:host{display:block}</style><slot></slot>'; });
+          }
+        });
+        const at = q => new Date(+new Date('2026-12-30T00:00:00+01:00') + q*900000).toISOString();
+        const attributes = {price_resolution:'quarter_hourly', planned_battery_mode_windows:[],
+          upcoming_energy_price_windows:Array.from({length:192},(_,i)=>({start:at(i),end:at(i+1),price:.17}))};
+        for (const [name, config] of [['smart-energy-planner-card',{}],['smart-energy-planner-mini-card',{scrollable:true}]]) {
+          const card = document.createElement(name);
+          card.setConfig({planner_entity:'sensor.plan',...config});
+          card.hass = {states:{'sensor.plan':{state:'accu_uit',attributes}},callApi:async()=>[]};
+          document.querySelector('main').append(card);
+        }
+      });
+      await view.clock.runFor(1000);
+      const hours = await view.evaluate(() => [...document.querySelectorAll('.chart-scroll')].map(chart => {
+        const {startMs, endMs, plotWidth, plotShare} = chart.dataset;
+        const plot = Number(plotWidth) || chart.scrollWidth * Number(plotShare);
+        return (Date.now() - startMs - chart.scrollLeft / plot * (endMs - startMs)) / 3600000;
+      }));
+      assert.equal(hours.length, 2);
+      for (const value of hours) assert.ok(Math.abs(value - 3) < .1, `opens three hours before now at ${width}px: ${hours}`);
+      await view.close();
+    }
+    console.log('Chromium with a real ha-card: both cards open three hours before now.');
   } finally {
     await browser.close();
   }

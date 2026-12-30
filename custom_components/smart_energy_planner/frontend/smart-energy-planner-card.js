@@ -61,7 +61,7 @@ class SmartEnergyPlannerCard extends HTMLElement {
     this._selectedTimestamp = undefined;
     this._selectedRangeStart = undefined;
     this._selectedRangeEnd = undefined;
-    this.config.history_hours = miniHistoryHours(config.history_hours);
+    this.config.history_hours = miniHistoryHours(config.history_hours ?? (config.scrollable === true ? LOOKBACK_HOURS : undefined));
     this._history = {};
     this._historyUntil = undefined;
     this._historyError = false;
@@ -205,10 +205,10 @@ class SmartEnergyPlannerCard extends HTMLElement {
     if (!this._hass || !this.config || (this.config.rolling_window === true && !this.config.history_hours && !this.scrollable)) return false;
     const generation = this._historyGeneration;
     if (this._loadingGeneration === generation) return false;
-    const {start} = this.miniRange(now);
+    const start = this.historyStart(now);
     const ids = this.historyEntityIds();
     if (!ids.length) return false;
-    const key = `${this.scrollable ? `scroll:${now.toDateString()}` : this.config.rolling_window === true ? 'rolling' : start.toISOString()}:${ids.join(',')}`;
+    const key = `${this.scrollable ? `scroll:${new Date(+start).toDateString()}:${now.toDateString()}` : this.config.rolling_window === true ? 'rolling' : start.toISOString()}:${ids.join(',')}`;
     if (key === this._historyKey && +now - this._lastHistoryRequest < MINI_REFRESH) return false;
     this._historyKey = key;
     this._lastHistoryRequest = +now;
@@ -453,9 +453,8 @@ class SmartEnergyPlannerCard extends HTMLElement {
     const fallbackHorizonEnd = this.getFallbackHorizonEnd(plannerState, demandState, defaultStart);
     const horizonEnd = this.getHorizonEnd(allPriceWindows, defaultStart, fallbackHorizonEnd);
     // Extend only the scrollback, not the configured forward horizon.
-    const midnight = new Date(now);
-    midnight.setHours(0, 0, 0, 0);
-    const horizonStart = midnight;
+    // Shortly after midnight the opening view starts yesterday, on a whole hour.
+    const horizonStart = this.scrollbackStart(now);
     let priceWindows = this.clipPriceWindows(allPriceWindows, horizonStart, horizonEnd);
     if (!priceWindows.length) {
       priceWindows = this.neutralPriceWindows(plannerState, horizonStart, horizonEnd);
@@ -464,7 +463,7 @@ class SmartEnergyPlannerCard extends HTMLElement {
     const solarPoints = this.extractSolarPoints(plannerState, horizonStart, horizonEnd);
     // The published plan describes current/future modes, not recorded history.
     const modeSchedule = this.extractModeSchedule(plannerState, now, horizonEnd);
-    const modeBands = [...this.recordedBands(midnight, now), ...this.modeBands(modeSchedule, now, horizonEnd)];
+    const modeBands = [...this.recordedBands(horizonStart, now), ...this.modeBands(modeSchedule, now, horizonEnd)];
     const chartWidth = this.chartWidth(priceWindows, horizonStart, horizonEnd, now);
 
     this.updateHtml(`
@@ -479,7 +478,7 @@ class SmartEnergyPlannerCard extends HTMLElement {
         </div>
       </ha-card>
       ${this.renderStyles()}
-    `, +now);
+    `, +now - LOOKBACK_HOURS * MINI_HOUR);
   }
 
   dispatchNotice(plannerState) {
@@ -632,12 +631,21 @@ class SmartEnergyPlannerCard extends HTMLElement {
     const horizonHours = Math.max(1, (horizonEnd.getTime() - horizonStart.getTime()) / (60 * 60 * 1000));
     const pad = this.chartPadding();
     // On a wide screen the whole day would fit, leaving nothing to scroll and
-    // midnight at the left edge. Widen the hours until now can be there.
-    const ahead = (horizonEnd - now) / MINI_HOUR;
+    // midnight at the left edge. Widen the hours until the opening view fits.
+    const ahead = (horizonEnd - now) / MINI_HOUR + LOOKBACK_HOURS;
     const fit = ahead > 0 ? (this.viewWidth() - pad.left - pad.right) / ahead : 0;
     const perHour = Math.max(28, Math.min(MAX_HOUR_WIDTH, fit || 0));
     return Math.max(430, Math.ceil(pad.left + pad.right + (horizonHours * perHour)));
   }
+
+  scrollbackStart(now) {
+    const midnight = new Date(now), from = new Date(+now - LOOKBACK_HOURS * MINI_HOUR);
+    midnight.setHours(0, 0, 0, 0);
+    from.setMinutes(0, 0, 0);
+    return new Date(Math.min(+midnight, +from));
+  }
+
+  historyStart(now) { return this.scrollbackStart(now); }
 
   viewWidth() {
     return this.querySelector?.(".chart-scroll")?.clientWidth || this.clientWidth || 0;
@@ -1638,8 +1646,11 @@ class SmartEnergyPlannerCard extends HTMLElement {
   confirmScroll() {
     const check = () => {
       const chart = this.querySelector(".chart-scroll");
-      if (chart?.clientWidth && !this.gestureActive()
-          && Math.abs(chart.scrollLeft - this._placedScroll) > 1) this.restoreScrollPosition();
+      if (!chart?.clientWidth) return;
+      // The real ha-card shows its content only after its own first render, so
+      // a chart that was just inserted has no width yet and is not placed.
+      if (!this._placedWidth || (!this.gestureActive()
+          && Math.abs(chart.scrollLeft - this._placedScroll) > 1)) this.restoreScrollPosition();
     };
     requestAnimationFrame(check);
     clearTimeout(this._placeTimer);
@@ -1665,7 +1676,7 @@ class SmartEnergyPlannerCard extends HTMLElement {
   rememberScroll() {
     const chart = this.querySelector(".chart-scroll");
     const scale = this.chartScrollScale(chart);
-    if (!this.gestureActive() || !scale || !chart.clientWidth) return;
+    if (!this.gestureActive() || !scale || !chart.clientWidth || !this._placedWidth) return;
     if (Math.abs(chart.scrollLeft - this._placedScroll) <= 1) return;
     this._placedScroll = chart.scrollLeft;
     this._scrollAnchor = Math.abs(chart.scrollLeft - this.defaultScroll(scale)) <= 8
@@ -1677,7 +1688,8 @@ class SmartEnergyPlannerCard extends HTMLElement {
   restoreScrollPosition() {
     const chart = this.querySelector(".chart-scroll");
     const scale = this.chartScrollScale(chart);
-    if (!scale) return;
+    this._placedWidth = 0;
+    if (!scale || !chart.clientWidth) return;
     // A time chosen yesterday is no longer on the chart.
     if (this._scrollAnchor < scale.start - this.chartPadding().left / scale.pxPerMs - 1) this._scrollAnchor = undefined;
     const wanted = Number.isFinite(this._scrollAnchor)
@@ -2348,6 +2360,8 @@ const MINI_REFRESH = 300000;
 const JOIN_EASE = 90 * 60000;
 const LINE_SPAN = 30 * 60000;
 const SCROLL_RETURN = 60000;
+// A scrollable chart opens this many hours before now.
+const LOOKBACK_HOURS = 3;
 // Pixels per hour; only close to the end of the known prices is this not enough.
 const MAX_HOUR_WIDTH = 120;
 // A longer pause between two PV counter steps is night, not little sun.
@@ -2369,6 +2383,7 @@ class SmartEnergyPlannerMiniCard extends SmartEnergyPlannerCard {
   formatTime(date) { return `${String(date.getHours()).padStart(2,'0')}:${String(date.getMinutes()).padStart(2,'0')}`; }
   getCardSize() { return 2; }
   get scrollable() { return this.config?.scrollable === true; }
+  historyStart(now) { return this.miniRange(now).start; }
 
   // Scrolling adds the whole day and every known price around the same 24 hours.
   miniRange(now) {
@@ -2690,7 +2705,7 @@ class SmartEnergyPlannerMiniCardEditor extends SmartEnergyPlannerCardEditor {
     this.querySelector('[data-rolling]').hidden = scrollable;
     this.querySelector('[data-history-hours]').hidden = !rolling && !scrollable;
     const hours = this.querySelector('[data-key="history_hours"]');
-    const value = String(miniHistoryHours(this.config.history_hours));
+    const value = String(miniHistoryHours(this.config.history_hours ?? (scrollable ? LOOKBACK_HOURS : undefined)));
     if (hours.value !== value) hours.value = value;
   }
   updateConfig(changes) {

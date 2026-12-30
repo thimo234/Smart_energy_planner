@@ -120,12 +120,12 @@ assert.equal(+rolling.miniSlots({attributes:{}},midnightNow).end, +midnightNow);
   assert.equal(scale.pxPerMs, .49);
 }
 {
-  // Wide screens get wider hours, so now fits at the left edge.
+  // Wide screens get wider hours, so the opening view fits: three hours before now.
   const view = new Card(), at = hour => new Date(+new Date('2026-12-30T00:00:00+01:00') + hour*3600000);
   for (const [width, now, end] of [[360,9,24],[770,9,24],[1250,9,24],[1870,9,24],[1870,15.5,48]]) {
     view.viewWidth = () => width;
     const total = view.chartWidth([], at(0), at(end), at(now)), {left, right} = view.chartPadding();
-    assert.ok((total-left-right)/end*now <= total-width+1, `now can be at the left edge at ${width}`);
+    assert.ok((total-left-right)/end*(now-3) <= total-width+1, `the opening view can be at the left edge at ${width}`);
   }
   view.viewWidth = () => 1870;
   assert.equal(view.chartWidth([], at(0), at(24), at(23.9)), 98+24*120, 'the hours stay limited late in the evening');
@@ -443,6 +443,20 @@ const scrollSetup = () => {
   dom.start = 1000; refresh(1400);
   near(dom.chart.scrollLeft,224,'a time chosen yesterday returns to now');
   Date.now = realNow;
+}
+{
+  // A chart that has no width directly after insertion is placed once it has one.
+  const {view,dom,refresh} = scrollSetup(), realFrame = globalThis.requestAnimationFrame;
+  const frames = []; globalThis.requestAnimationFrame = callback => frames.push(callback);
+  const paint = () => { dom.chart.visible = dom.mode.visible = true; frames.splice(0).forEach(run => run()); };
+  dom.visible = false; refresh(400); paint();
+  near(dom.chart.scrollLeft,224,'placed as soon as ha-card shows its content');
+  refresh(450); view._gestureUntil = Date.now() + 3000; paint();
+  near(dom.chart.scrollLeft,252,'also when touched meanwhile');
+  globalThis.requestAnimationFrame = realFrame;
+  const card = new Card(), start = text => +card.scrollbackStart(new Date(text));
+  assert.equal(start('2026-12-30T15:40:00+01:00'), +new Date('2026-12-30T00:00:00+01:00'));
+  assert.equal(start('2026-12-30T01:10:00+01:00'), +new Date('2026-12-29T22:00:00+01:00'));
 }
 {
   // Reopening an app that stayed in the background starts at now.

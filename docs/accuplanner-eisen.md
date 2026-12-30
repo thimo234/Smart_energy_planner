@@ -1,5 +1,13 @@
 # Eisen aan de accuplanner
 
+## Kaarten beginnen 3 uur voor nu (30 december 2026, 0.2.74)
+
+Melding van de gebruiker: na 0.2.73 begonnen beide kaarten nog steeds bij 0 uur. Eis: open 3 uur vóór nu, zodat ook het recente verleden zichtbaar is.
+
+Echte oorzaak, nagebootst in een losse Home Assistant met de echte dashboardopbouw: `ha-card` toont zijn inhoud pas na zijn eigen eerste tekening. Direct na `innerHTML` is de grafiek daardoor 0 breed, en de positie werd daarna niet meer hersteld. `confirmScroll` plaatst een nog niet geplaatste grafiek nu bij het eerstvolgende beeld. Eerdere tests gebruikten geen echt `ha-card`; de browsertest nu wel.
+
+De grote kaart gebruikt altijd 3 uur (`LOOKBACK_HOURS`), de scrollbare kleine kaart 3 uur zolang er geen ander aantal is gekozen. Vóór 3 uur 's nachts begint de grafiek daarvoor op de vorige dag. Zonder scrollen verandert de kleine kaart niet.
+
 ## Kaarten: openen bij nu, kleine kaart scrollen (30 december 2026, 0.2.73)
 
 Meldingen van de gebruiker: de grote kaart opent nog steeds niet bij nu, de kleine kaart moet ook kunnen scrollen, en verticaal scrollen over de kleine kaart opent ongewild het infovak.
