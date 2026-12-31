@@ -388,8 +388,11 @@ class SmartEnergyPlannerCard extends HTMLElement {
     if (quiet > 0 && quiet <= STEP_SPAN && !(expected.complete && expected.value === 0)) {
       steps.push({start:last.end, end:until, power:last.power * Math.min(1, (last.end - last.start) / quiet)});
     }
+    // Average only the part Recorder has answered for. An hour that started after
+    // the last request has no readings yet; that is not zero power.
+    const to = Math.min(+end, until), from = to > +start ? +start : to - MINI_REFRESH;
     return steps.reduce((sum, step) => sum + step.power
-      * Math.max(0, Math.min(+end, step.end) - Math.max(+start, step.start)), 0) / (end - start);
+      * Math.max(0, Math.min(to, step.end) - Math.max(from, step.start)), 0) / (to - from);
   }
 
   hourEnergy(state, time, now) {

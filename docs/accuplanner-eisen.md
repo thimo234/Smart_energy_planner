@@ -1,5 +1,11 @@
 # Eisen aan de accuplanner
 
+## Zonnelijn niet naar 0 net na het hele uur (31 december 2026, 0.2.77)
+
+Melding van de gebruiker: in de kleine kaart zakte de zonnelijn bij nu weer naar 0, terwijl de zon ruim 2 kW leverde.
+
+Oorzaak: de meetgeschiedenis wordt elke vijf minuten opgehaald. Begon er in die tijd een nieuw uur, dan had dat uur nog geen metingen en rekende `solarLinePower` met 0. Nu telt alleen het opgehaalde deel van het uur; is er nog niets, dan geldt het gemiddelde van de laatste vijf minuten ervoor. Energiecijfers in kWh veranderen niet.
+
 ## Kaartinstellingen met standaardvelden (30 december 2026, 0.2.76)
 
 Eisen van de gebruiker: geen urenkeuze bij een scrollbare kleine kaart, grotere velden zoals bij standaardkaarten, en de Smart Energy Planner (het huis) kiezen in plaats van de accu.

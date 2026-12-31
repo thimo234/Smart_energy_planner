@@ -955,3 +955,18 @@ for (const Type of [Card, Mini]) {
   load([['06:51',15368],['10:33','unavailable'],['11:40',15368.2]]);
   assert.equal(line('12:39')[+at('11:00')], undefined);
 }
+
+// Een net begonnen uur zonder opgehaalde meting is geen nul (0.2.77).
+{
+  const at = time => new Date(`2026-12-31T${time}+01:00`), pv = 'sensor.pv_total', view = new Mini();
+  view.config = {planner_entity:'sensor.p'};
+  view._hass = {states:{[pv]:{state:'9', attributes:{unit_of_measurement:'kWh', state_class:'total_increasing'}}}};
+  view._history = {[pv]:['10:00','10:10','10:20','10:30','10:40','10:50','10:58'].map((t, i) => ({last_changed:at(`${t}:00`).toISOString(), state:String(5 + i * .4)}))};
+  view._historyUntil = +at('10:59:30');
+  const expected = [{start:at('08:00:00'), end:at('16:00:00'), estimated_kw:2}];
+  const line = (from, now) => view.solarLinePower(pv, at(from), at(now), at(now), expected, (a, b) => view.measuredCurvePower(pv, a, b));
+  assert.ok(line('11:00:00', '11:01:00') > 1.5, `${line('11:00:00', '11:01:00')}`);
+  // Alleen het opgehaalde deel telt; de paar minuten daarna verdunnen het gemiddelde niet.
+  view._historyUntil = +at('11:01:00');
+  assert.ok(line('11:00:00', '11:04:00') > 1.5, `${line('11:00:00', '11:04:00')}`);
+}
