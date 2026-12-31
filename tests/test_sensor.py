@@ -258,6 +258,7 @@ class BatteryStrategyBoundaryTest(unittest.IsolatedAsyncioTestCase):
                 else:
                     replay.near_full(grid=mode == GRID)
                 self.now = replay.start
+                self.entity._running = True
                 self.coordinator.data = replay.tick(0, 94)
                 self.coordinator._config = {'battery_soc_sensor': 'sensor.soc'}
                 self.coordinator.standby_soc = replay.c.standby_soc
@@ -583,13 +584,58 @@ class BatteryStrategyBoundaryTest(unittest.IsolatedAsyncioTestCase):
         ]
         await self.entity.async_added_to_hass()
         self.assertEqual(self.entity.native_value, "accu_uit")
-        for at in ("07:45", "08:00", "08:30"):
+        for at in ("07:45", "07:45:30", "08:00", "08:30"):
             self.assertEqual(self.track.call_args.args[2], datetime.fromisoformat(f"2026-11-30T{at}+01:00"))
             self.fire_at(f"2026-11-30T{at}+01:00")
-        self.assertEqual(self.writes, ["ontladen", "laden_van_net", "accu_uit"])
-        self.assertEqual(self.track.call_count, 3)
+        self.assertEqual(self.writes, ["accu_uit", "ontladen", "laden_van_net", "accu_uit"])
+        self.assertEqual(self.track.call_count, 4)
         self.assertEqual(self.data.battery_strategy, "accu_uit")
         self.coordinator.async_request_refresh.assert_not_called()
+
+    async def planned_solar_start(self, engine_start="2026-11-30T07:45+01:00"):
+        self.data.planned_battery_mode_windows = [
+            self.window(engine_start, "2026-11-30T08:15+01:00", "laden_met_zonne_energie")]
+        await self.entity.async_added_to_hass()
+        return self.coordinator.async_add_listener.call_args.args[0]
+
+    def update_at(self, listener, at, *windows):
+        self.now = datetime.fromisoformat(f"2026-11-30T{at}+01:00")
+        self.data.planned_battery_mode_windows = [self.window(*w) for w in windows]
+        listener()
+
+    async def test_start_withdrawn_by_first_plan_of_the_quarter_never_reaches_the_inverter(self):
+        # 31-12-2026 09:30: the plan of 09:30:00.2 started, the plan of 09:30:15.7 stopped again.
+        solar = ("2026-11-30T07:45+01:00", "2026-11-30T08:00+01:00", "laden_met_zonne_energie")
+        listener = await self.planned_solar_start()
+        self.fire_at("2026-11-30T07:45:00.005+01:00")
+        self.update_at(listener, "07:45:00.190", solar)
+        self.assertEqual(self.track.call_args.args[2], datetime.fromisoformat("2026-11-30T07:45:30+01:00"))
+        self.update_at(listener, "07:45:15.678")
+        self.assertEqual(set(self.writes), {"accu_uit"})
+
+    async def test_start_follows_as_soon_as_a_plan_with_new_sources_confirms_it(self):
+        solar = ("2026-11-30T07:45+01:00", "2026-11-30T08:00+01:00", "laden_met_zonne_energie")
+        listener = await self.planned_solar_start()
+        self.fire_at("2026-11-30T07:45:00.005+01:00")
+        self.update_at(listener, "07:45:15.678", solar)
+        self.assertEqual(self.writes, ["accu_uit", "laden_met_zonne_energie"])
+        # A running command is not held at the next quarter, nor is its stop.
+        self.update_at(listener, "08:00:00.190", ("2026-11-30T08:00+01:00", "2026-11-30T08:15+01:00", "ontladen"))
+        self.update_at(listener, "08:00:01")
+        self.assertEqual(self.writes[2:], ["ontladen", "accu_uit"])
+
+    async def test_start_without_a_new_plan_waits_thirty_seconds_at_most(self):
+        await self.planned_solar_start()
+        self.fire_at("2026-11-30T07:45+01:00")
+        self.assertEqual(self.writes, ["accu_uit"])
+        self.assertEqual(self.track.call_args.args[2], datetime.fromisoformat("2026-11-30T07:45:30+01:00"))
+        self.fire_at("2026-11-30T07:45:30+01:00")
+        self.assertEqual(self.writes[-1], "laden_met_zonne_energie")
+
+    async def test_start_halfway_a_quarter_is_not_held(self):
+        listener = await self.planned_solar_start("2026-11-30T08:00+01:00")
+        self.update_at(listener, "07:38", ("2026-11-30T07:38+01:00", "2026-11-30T07:45+01:00", "ontladen"))
+        self.assertEqual(self.writes, ["ontladen"])
 
     async def test_replacement_unavailability_and_unload_cancel_pending_callbacks(self):
         self.data.planned_battery_mode_windows = [
@@ -637,6 +683,7 @@ class BatteryStrategyBoundaryTest(unittest.IsolatedAsyncioTestCase):
         self.fire_at("2026-10-25T02:10+01:00")
         self.assertEqual(self.writes, ["accu_uit"])
         self.fire_at("2026-10-25T02:15+01:00")
+        self.fire_at("2026-10-25T02:15:30+01:00")
         self.assertEqual(self.writes[-1], "laden_met_zonne_energie")
 
     async def test_empty_replacement_plan_stops_and_cancels(self):
@@ -665,6 +712,7 @@ class BatteryStrategyBoundaryTest(unittest.IsolatedAsyncioTestCase):
         self.data.battery_remaining_capacity_kwh = 0
         self.coordinator.async_add_listener.call_args.args[0]()
         self.fire_at("2026-11-30T07:45+01:00")
+        self.fire_at("2026-11-30T07:45:30+01:00")
         self.assertEqual(self.writes[-1], "laden_met_zonne_energie")
         self.fire_at("2026-11-30T08:15+01:00")
         self.assertEqual(self.writes[-1], "ontladen")

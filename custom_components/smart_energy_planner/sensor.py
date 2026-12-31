@@ -38,6 +38,9 @@ _BATTERY_STRATEGY_OPTIONS = [
     "ontladen",
     "ontladen_naar_net",
 ]
+# Prices and demand of a new quarter arrive within a second; the replan follows after about 15.
+_SOURCES_SETTLED = timedelta(seconds=5)
+_START_WAIT = timedelta(seconds=30)
 
 
 def _planner_entity_name(entry: ConfigEntry, suffix: str) -> str:
@@ -610,6 +613,8 @@ class BatteryStrategySensor(PlannerSensor):
         self._revoked_plan = None
         self._stopped_at = None
         self._resumed: ResumedCommand | None = None
+        self._plan_at: datetime | None = None
+        self._running = True  # Unknown until the first state; never delay a resumed command.
 
     async def async_added_to_hass(self) -> None:
         # Before the first published state, which already drives the inverter.
@@ -644,6 +649,7 @@ class BatteryStrategySensor(PlannerSensor):
     @callback
     def _remember_command(self) -> None:
         """Store the published command, except while resuming or shutting down."""
+        self._running = self.available and self.native_value != "accu_uit"
         last = getattr(self.coordinator, 'last_command', None)
         if (last is None or not self.available or self._resumed_command() is not None
                 or self.hass.is_stopping):
@@ -787,6 +793,9 @@ class BatteryStrategySensor(PlannerSensor):
             (at for start, end, _ in self._execution_windows() for at in (start, end) if at > now),
             default=None,
         )
+        held_until = self._start_held_until(now)
+        if held_until is not None and (boundary is None or held_until < boundary):
+            boundary = held_until
         resumed = self._resumed_command()
         if resumed is not None:
             boundary = resumed.until
@@ -815,9 +824,30 @@ class BatteryStrategySensor(PlannerSensor):
 
     @callback
     def _handle_coordinator_update(self) -> None:
+        self._plan_at = dt_util.now().astimezone(timezone.utc)
         self._schedule_boundary()
         super()._handle_coordinator_update()
         self._remember_command()
+
+    def _planned_mode(self, now: datetime) -> str:
+        return next(
+            (mode for start, end, mode in self._execution_windows() if start <= now < end),
+            "accu_uit",
+        )
+
+    def _start_held_until(self, now: datetime) -> datetime | None:
+        """Hold a new start just after a quarter until a plan has its prices and demand.
+
+        Those sources publish shortly after the boundary, so a plan made on the
+        boundary itself can start the inverter for nothing. Stops and commands
+        that are already running are never held.
+        """
+        if self._running or self._planned_mode(now) == "accu_uit":
+            return None
+        quarter = datetime.fromtimestamp(now.timestamp() // 900 * 900, timezone.utc)
+        if now >= quarter + _START_WAIT or (self._plan_at and self._plan_at >= quarter + _SOURCES_SETTLED):
+            return None
+        return quarter + _START_WAIT
 
     @property
     def native_value(self):
@@ -825,10 +855,9 @@ class BatteryStrategySensor(PlannerSensor):
         if resumed is not None:
             return resumed.mode
         now = dt_util.now().astimezone(timezone.utc)
-        mode = next(
-            (mode for start, end, mode in self._execution_windows() if start <= now < end),
-            "accu_uit",
-        )
+        mode = self._planned_mode(now)
+        if self._start_held_until(now) is not None:
+            return "accu_uit"
         if mode != "laden_van_net":
             return mode
 

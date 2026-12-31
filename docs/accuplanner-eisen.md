@@ -1,5 +1,13 @@
 # Eisen aan de accuplanner
 
+## Nieuwe start wacht op verse cijfers (31 december 2026, 0.2.78)
+
+Op 31 december koos de planner om 09:30 en 12:15 zonneladen en 15 seconden later weer uit. De omvormer begon daardoor twee keer voor niets op te starten.
+
+Oorzaak: het plan van het hele kwartier wordt berekend vóórdat de nieuwe prijs (na 0,4 s) en de nieuwe verbruiksverwachting binnen zijn. Pas het plan van ongeveer 15 seconden later rekent met die cijfers.
+
+Staat de accu uit, dan houdt de strategiesensor een nieuwe start vast tot er een plan is van minstens 5 seconden na het kwartier, met hooguit 30 seconden wachten. Stoppen, wisselen tussen opdrachten, starten midden in een kwartier en doorlopen na een herstart veranderen niet.
+
 ## Zonnelijn niet naar 0 net na het hele uur (31 december 2026, 0.2.77)
 
 Melding van de gebruiker: in de kleine kaart zakte de zonnelijn bij nu weer naar 0, terwijl de zon ruim 2 kW leverde.
